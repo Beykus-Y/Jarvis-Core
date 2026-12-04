@@ -119,6 +119,26 @@ def _check_directory(path: Path, *, owner_uid: int, sealed: bool) -> os.stat_res
     return info
 
 
+def _check_directory_chain(path: Path, *, owner_uid: int) -> None:
+    """Reject symlinked/unowned directory components leading to a trust root."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise UpdateVerificationError("trust directory path is not canonical")
+    current = Path("/")
+    for component in path.parts:
+        current = Path("/") if component == "/" else current / component
+        try:
+            info = current.lstat()
+        except OSError as exc:
+            raise UpdateVerificationError("trust directory path is missing or inaccessible") from exc
+        trusted_owners = {0, 65534, owner_uid} if current in {Path("/"), Path("/tmp")} else {0, owner_uid}
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid not in trusted_owners:
+            raise UpdateVerificationError("trust directory path has an unexpected owner or symlink")
+        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not (
+            current == Path("/tmp") and info.st_mode & stat.S_ISVTX
+        ):
+            raise UpdateVerificationError("trust directory path is writable by group or others")
+
+
 def _check_file(path: Path, *, owner_uid: int, max_bytes: int, immutable: bool = True) -> os.stat_result:
     try:
         info = path.lstat()
@@ -335,10 +355,11 @@ class ReleaseVerifier:
     def verify(self, stage_id: str) -> VerifiedRelease:
         if not isinstance(stage_id, str) or not STAGE_ID_RE.fullmatch(stage_id):
             raise UpdateVerificationError("stage id is invalid")
+        _check_directory_chain(self.paths.stage_root, owner_uid=self.paths.expected_root_uid)
         _check_directory(self.paths.stage_root, owner_uid=self.paths.expected_root_uid, sealed=False)
         release_dir = self.paths.stage_root / stage_id
         _check_directory(release_dir, owner_uid=self.paths.expected_stage_uid, sealed=True)
-        _check_directory(self.paths.pinned_public_key.parent, owner_uid=self.paths.expected_root_uid, sealed=False)
+        _check_directory_chain(self.paths.pinned_public_key.parent, owner_uid=self.paths.expected_root_uid)
         key_data = _read_regular(
             self.paths.pinned_public_key,
             owner_uid=self.paths.expected_root_uid,
@@ -449,8 +470,8 @@ class ReplayLedger:
             ledger = _strict_state_file(ledger_path, owner_uid=self.owner_uid)
             if any(not isinstance(k, str) or not APPROVAL_ID_RE.fullmatch(k) for k in ledger):
                 raise UpdateVerificationError("replay ledger contains invalid ids")
-            if any(not isinstance(v, str) or len(v) > 32 for v in ledger.values()):
-                raise UpdateVerificationError("replay ledger contains invalid timestamps")
+            for value in ledger.values():
+                _parse_utc(value, "replay timestamp")
             if approval_id in ledger:
                 raise UpdateVerificationError("approval ticket has already been consumed")
             ledger[approval_id] = consumed_at
@@ -550,7 +571,10 @@ class UpdateCoordinator:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise UpdateVerificationError("another local update holds the target lock") from exc
-            self.ledger.consume(release.approval_id, consumed_at=datetime.now(timezone.utc).isoformat())
+            self.ledger.consume(
+                release.approval_id,
+                consumed_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            )
             previous_commit = _fake_current_commit(target.root)
             if not target.fence_writes():
                 if target.fence_state() is True:

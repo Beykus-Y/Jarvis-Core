@@ -244,9 +244,10 @@ def test_drain_timeout_does_not_stop_jobs_or_restore_backup(signed_stage):
 def test_replay_ticket_is_consumed_once(signed_stage):
     _, _, paths = signed_stage
     ledger = ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())
-    ledger.consume("approval-fixture-0001", consumed_at=NOW.isoformat())
+    consumed_at = NOW.isoformat().replace("+00:00", "Z")
+    ledger.consume("approval-fixture-0001", consumed_at=consumed_at)
     with pytest.raises(UpdateVerificationError, match="already been consumed"):
-        ledger.consume("approval-fixture-0001", consumed_at=NOW.isoformat())
+        ledger.consume("approval-fixture-0001", consumed_at=consumed_at)
 
 
 def test_unknown_fence_state_stops_for_manual_recovery(signed_stage):
