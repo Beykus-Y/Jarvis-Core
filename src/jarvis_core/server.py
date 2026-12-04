@@ -158,7 +158,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                         "simulation_only": True,
                     }
                 ],
-                "agent_runtime": runtime.agents.list_executors(),
+                "agent_runtime": runtime.agents.runtime_info(),
             },
             "security": {
                 "bind": "127.0.0.1",

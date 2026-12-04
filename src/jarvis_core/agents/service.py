@@ -74,6 +74,30 @@ class AgentControlService:
             ]
         }
 
+    def runtime_info(self) -> dict[str, Any]:
+        """Safe advertised runtime details without host paths or account names."""
+        executors = self.list_executors()["executors"]
+        return {
+            "executors": [
+                {
+                    key: entry[key]
+                    for key in (
+                        "name",
+                        "kind",
+                        "available",
+                        "availability_status",
+                        "observation_source",
+                        "worker_probe",
+                        "freshness",
+                        "version",
+                        "capabilities",
+                    )
+                    if key in entry
+                }
+                for entry in executors
+            ]
+        }
+
     def list_models(self, executor: str = "opencode") -> dict[str, Any]:
         if executor != "opencode":
             raise ExecutorUnavailable(f"Unknown executor: {executor}")
