@@ -24,6 +24,10 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+# Direct script execution puts `.github/scripts`, not the checkout root, on
+# sys.path. Import the existing verifier/installer from this exact checkout.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from deploy.updater.update_runner import (
     APPROVAL_NAME,
     APPROVAL_SIGNATURE_NAME,
