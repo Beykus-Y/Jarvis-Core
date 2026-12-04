@@ -20,6 +20,7 @@ control supervisor + отдельный executor worker под `jarvis-exec`, OA
 | `register_test_task` | Безопасная задача-имитация с задержкой 0.1–60 с | `jarvis.write` |
 | `get_task_status` | Состояние задачи и факт отправки события | `jarvis.read` |
 | `get_task_result` | Результат завершённой задачи | `jarvis.read` |
+| `get_task_event_delivery` | Терминальное событие и доставки собственных подписок | `jarvis.read` |
 | `list_agent_executors` | Доступные исполнители и версия CLI | `jarvis.read` |
 | `list_agent_models` | Разрешённые provider/model | `jarvis.read` |
 | `start_agent_task` | Асинхронный запуск реального агента | `jarvis.write` |
@@ -38,6 +39,7 @@ MCP Events:
 - `events/unsubscribe` — идемпотентная отписка;
 - подписанные webhook-доставки по Standard Webhooks;
 - серверная фильтрация по аргументам подписки;
+- read-only диагностика терминального события и доставок собственных подписок;
 - защита от SSRF, повторной постановки события и потери при перезапуске;
 - SQLite-хранилище задач, подписок, событий, доставок, OAuth-клиентов,
   токенов и метрик;

@@ -293,7 +293,55 @@ HMAC-SHA256(
 Операция идемпотентна: неизвестная/уже удалённая подписка возвращает `{}`.
 После отписки pending/delivering доставки переводятся в `cancelled`.
 
-## 7. Хранение и восстановление
+## 7. Диагностика терминальной доставки
+
+Read-only MCP-инструмент `get_task_event_delivery` принимает `task_id` и
+необязательный `run_id`. Он показывает последнее терминальное событие задачи
+(`task.completed`, `task.failed`, `task.cancelled`, `task.interrupted`) и только
+те строки `webhook_deliveries`, которые принадлежат подпискам текущего
+principal.
+
+```json
+{
+  "task_id": "agent_...",
+  "run_id": "run_...",
+  "event_found": true,
+  "event": {
+    "event_id": "evt_...",
+    "name": "task.completed",
+    "occurred_at": "2026-12-04T12:00:00.000Z",
+    "run_id": "run_..."
+  },
+  "status": "pending",
+  "deliveries": [
+    {
+      "subscription_id": "sub_...",
+      "status": "pending",
+      "attempts": 2,
+      "last_attempt_at": null,
+      "delivery_state_updated_at": "2026-12-04T12:00:01.000Z",
+      "next_attempt_at": "2026-12-04T12:00:03.000Z",
+      "delivered_at": null,
+      "reason": "http_500"
+    }
+  ]
+}
+```
+
+`status` доставки нормализуется в `pending`, `sent`, `abandoned` или
+`not-subscribed`. `event_found` различает отсутствие терминального события
+(`false`) и записанное событие без доставок собственных подписок (`true` при
+`status: "not-subscribed"`); факт наличия или ошибки чужих подписок не
+раскрывается. В схеме outbox нет отдельного времени попытки, поэтому
+`last_attempt_at` остаётся `null`; `delivery_state_updated_at` отражает любое
+изменение состояния доставки и не является временем попытки.
+Ответ не содержит callback URL, секретов, payload события, произвольных
+`last_error` и серверных путей. Диагностика не создаёт событий, не меняет
+retry/backoff и не выполняет replay. Если SQLite не поддерживает JSON1,
+инструмент завершает запрос безопасной ошибкой и не сканирует всю историю
+outbox в памяти.
+
+## 8. Хранение и восстановление
 
 Таблицы:
 
@@ -312,7 +360,7 @@ HMAC-SHA256(
 4. worker продолжает очередь;
 5. TaskService восстанавливает `scheduled` и потерянные completion-события.
 
-## 8. Ошибки
+## 9. Ошибки
 
 | Код | Значение |
 | --- | --- |
@@ -325,7 +373,7 @@ HMAC-SHA256(
 использует `-32027`; при переходе на финальную спецификацию код будет
 пересмотрен с сохранением совместимости.
 
-## 9. Совместимость с ChatGPT
+## 10. Совместимость с ChatGPT
 
 - `capabilities.events` добавлен в оба вида discovery.
 - Webhook — единственный delivery mode.
@@ -337,7 +385,7 @@ HMAC-SHA256(
 - Ответы `events/*` на MCP 2.0 содержат `resultType: complete` (требование
   протокола), на legacy — нет.
 
-## 10. Ограничения
+## 11. Ограничения
 
 - нет replay/cursor;
 - нет polling/streaming;
