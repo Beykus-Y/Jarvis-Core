@@ -46,6 +46,19 @@ schema migration fixture и подготовленный backup/rollback plan. �
 | Inbox staging | `src/jarvis_core/release_inbox.py` задаёт read-only protocol и fixture-tested staging: проверяет owner ticket, exact run/attempt, все три успешных jobs, artifact id/name/digest/expiry, bounded ZIP, wheel digest и подпись manifest; затем атомарно публикует закрытый stage directory. | Сетевой Actions adapter, credential provider и подпись/approval issuer не подключены к host. |
 | Approval | Подписанный одноразовый ticket в verifier привязывается к repository, exact commit, manifest digest и artifact digest. В apply adapter approval проверяется отдельно от CI. | Ticket issuer и однозначный UX одного owner-подтверждения ещё не подключены к доставке. Поля manifest или зелёный CI не считаются approval. |
 | Применение | В #17 есть отдельный fixed-target adapter и maintenance/health/rollback контракты; он отключён по умолчанию и не доступен MCP/worker. Inbox staging не запускает и не применяет wheel. | Отдельный owner apply ticket остаётся обязательным. Тесты работают на fixture/fake target; adapter ожидает подписанный `tar.zst`, systemd и доверенную установку. Доказанного host apply, host health/rollback и disposable VM acceptance в этом кодовом пути пока нет. |
+
+### Candidate artifact и финальное одобрение
+
+`ReleaseInbox` сначала проверяет исходный Actions artifact, owner ticket и точные
+run/attempt/jobs, сохраняя его `release-manifest.json` неизменным в `inbox-*`.
+Кандидатная sidecar декларация (включая `ci.conclusion=unknown`) не является
+подтверждённым release manifest. Для strict verifier staging требуется отдельная
+`publish_owner_finalization`: owner подписывает финальный manifest, отдельный
+apply approval ticket и binding, связывающий оба с digest исходного артефакта,
+SHA, run и attempt. В тесте эти документы подписаны временным fixture key;
+автоматической подписи, реального owner ticket или разрешения на apply нет.
+Обычный Actions artifact сейчас содержит только wheel и manifest, без wheel
+dependencies; это не self-contained offline bundle и не ожидаемый updater `tar.zst`.
 | Итоговое событие | Runtime знает нативный `update.terminal` и стабильный `eventId`; доставка умеет дедупликацию с оговорённым at-least-once crash window. #15 пишет immutable записи как `root:jarvis-control 0440` в `root:jarvis-control 0750`; reader #17 требует ту же выделенную группу и только чтение. | UID/GID/mode контракт согласован кодом и fixture-тестами; GitHub-hosted systemd acceptance всё ещё failed, нужен успешный disposable VM run. На host права не менялись. |
 
 Для будущих обновлений узкий SSH-free транспорт может быть private release

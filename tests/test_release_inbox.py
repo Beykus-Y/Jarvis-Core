@@ -4,12 +4,15 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import stat
+import sys
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from jarvis_core.release_inbox import (
@@ -201,6 +204,117 @@ def test_required_package_job_and_manifest_signature_are_hard_gates(tmp_path):
     with pytest.raises(ReleaseInboxError, match="manifest signature"):
         inbox.stage_approved(ticket, private_key.sign(ticket), b"x" * 64)
     assert not (root / "inbox-approved-915").exists()
+
+
+def test_unrelated_jobs_do_not_hide_a_missing_package_job(tmp_path):
+    private_key, _, source, inbox, ticket, manifest_sig, root, _ = make_fixture(tmp_path)
+    source.jobs = [job for job in source.jobs if job["name"] != "package-candidate"]
+    source.jobs.append({"name": "unrelated-docs", "status": "completed", "conclusion": "success"})
+    with pytest.raises(ReleaseInboxError, match="missing required jobs"):
+        inbox.stage_approved(ticket, private_key.sign(ticket), manifest_sig)
+    assert not any(call[0] == "download" for call in source.calls)
+    assert not (root / "inbox-approved-915").exists()
+
+
+def test_owner_finalized_artifact_stages_and_passes_strict_verifier_dry_run(tmp_path):
+    private_key, public_key, source, inbox, candidate_ticket, candidate_sig, root, wheel = make_fixture(tmp_path)
+    candidate_manifest = zipfile.ZipFile(io.BytesIO(source.archive)).read("release-manifest.json")
+    candidate_sig = private_key.sign(candidate_manifest)
+    candidate_stage = inbox.stage_approved(candidate_ticket, private_key.sign(candidate_ticket), candidate_sig)
+
+    artifact_hash = hashlib.sha256(wheel).hexdigest()
+    manifest = canonical(
+        {
+            "schema_version": 1,
+            "repository": INBOX_REPOSITORY,
+            "commit": COMMIT,
+            "artifact": {"id": WHEEL_NAME, "sha256": artifact_hash},
+            "attestations": {
+                "ci": {"run_id": RUN_ID, "conclusion": "success"},
+                "schema_migration": {"from": "4", "to": "5", "fixture_result": "passed"},
+                "backup_rollback_plan": "Restore sealed fixture backup before writes are opened.",
+            },
+        }
+    )
+    now = NOW
+    final_approval = canonical(
+        {
+            "schema_version": 1,
+            "approval_id": "release-ticket-001",
+            "repository": INBOX_REPOSITORY,
+            "commit": COMMIT,
+            "artifact_sha256": artifact_hash,
+            "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+            "issued_at": "2026-12-04T11:00:00Z",
+            "expires_at": "2026-12-04T13:00:00Z",
+        }
+    )
+    candidate = json.loads(candidate_ticket)
+    binding = canonical(
+        {
+            "schema_version": 1,
+            "repository": INBOX_REPOSITORY,
+            "commit": COMMIT,
+            "run_id": RUN_ID,
+            "run_attempt": RUN_ATTEMPT,
+            "artifact_id": ARTIFACT_ID,
+            "archive_sha256": candidate["archive_sha256"],
+            "candidate_manifest_sha256": candidate["manifest_sha256"],
+            "candidate_approval_id": candidate["approval_id"],
+            "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+            "release_approval_id": "release-ticket-001",
+        }
+    )
+    destination = inbox.publish_owner_finalization(
+        candidate_stage,
+        manifest_bytes=manifest,
+        manifest_signature=private_key.sign(manifest),
+        approval_bytes=final_approval,
+        approval_signature=private_key.sign(final_approval),
+        binding_bytes=binding,
+        binding_signature=private_key.sign(binding),
+    )
+    assert destination.name == "release-release-ticket-001"
+    assert (candidate_stage / "release-manifest.json").read_bytes() != manifest
+    assert (destination / "approval-ticket.json").read_bytes() == final_approval
+
+    updater_dir = Path(__file__).resolve().parents[1] / "deploy/updater"
+    sys.path.insert(0, str(updater_dir))
+    runner = runpy.run_path(str(updater_dir / "update_runner.py"))
+    key_dir, state, outbox = (tmp_path / name for name in ("key", "state", "outbox"))
+    for path in (key_dir, state, outbox):
+        path.mkdir(mode=0o700)
+    public_pem = public_key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    pinned = key_dir / "owner.pub"
+    pinned.write_bytes(public_pem)
+    pinned.chmod(0o400)
+    run = runner["CIRun"](
+        RUN_ID,
+        INBOX_REPOSITORY,
+        INBOX_WORKFLOW,
+        COMMIT,
+        "completed",
+        "success",
+        RUN_ATTEMPT,
+        tuple(
+            runner["CIJob"](job["name"], "completed", "success")
+            for job in source.jobs
+            if job["name"] in {"test (3.10)", "test (3.12)", "package-candidate"}
+        ),
+    )
+
+    class CI:
+        def get_run(self, run_id):
+            assert run_id == RUN_ID
+            return run
+
+    paths = runner["RunnerPaths"](root, pinned, os.geteuid(), os.geteuid(), state, outbox, tmp_path / "unused-token")
+    verifier = runner["ReleaseVerifier"](paths, clock=lambda: now, ci_client=CI())
+    verified = verifier.verify(destination.name)
+    assert verified.commit == COMMIT
+    assert verified.approval_id == "release-ticket-001"
+    assert verified.ci_run.attempt == RUN_ATTEMPT
+    assert verified.artifact_path.read_bytes() == wheel
 
 
 def test_archive_path_traversal_and_wrong_commit_fail_without_publication(tmp_path):

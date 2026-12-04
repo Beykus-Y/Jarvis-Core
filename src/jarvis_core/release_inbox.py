@@ -227,7 +227,7 @@ def _check_run_and_jobs(approval: ApprovedArtifact, source: ActionsArtifactSourc
         if not isinstance(name, str) or name in jobs:
             raise ReleaseInboxError("workflow jobs are incomplete or duplicated")
         jobs[name] = job
-    if jobs.keys() < REQUIRED_JOBS:
+    if not REQUIRED_JOBS.issubset(jobs):
         raise ReleaseInboxError("workflow run is missing required jobs")
     for name in REQUIRED_JOBS:
         job = jobs[name]
@@ -516,6 +516,159 @@ class ReleaseInbox:
                 raise ReleaseInboxError(
                     "artifact was published but staging directory sync failed; inspect state before retry"
                 ) from exc
+            with suppress(OSError):
+                os.chmod(temporary, 0o700)
+            shutil.rmtree(temporary, ignore_errors=True)
+            raise
+        return destination
+
+    def publish_owner_finalization(
+        self,
+        candidate_stage: Path,
+        *,
+        manifest_bytes: bytes,
+        manifest_signature: bytes,
+        approval_bytes: bytes,
+        approval_signature: bytes,
+        binding_bytes: bytes,
+        binding_signature: bytes,
+    ) -> Path:
+        """Publish a strict updater stage only with separate owner signatures.
+
+        The signed binding carries Actions attempt data which the strict
+        updater manifest/ticket schema does not model. It links the immutable
+        CI candidate to the separately owner-approved final verifier package.
+        This is staging only and never authorizes application by itself.
+        """
+        candidate_stage = Path(candidate_stage)
+        if candidate_stage.parent != self.staging_root or not candidate_stage.name.startswith("inbox-"):
+            raise ReleaseInboxError("candidate stage is outside the fixed inbox root")
+        try:
+            candidate_info = os.lstat(candidate_stage)
+        except OSError as exc:
+            raise ReleaseInboxError("verified candidate stage is unavailable") from exc
+        if (
+            stat.S_ISLNK(candidate_info.st_mode)
+            or not stat.S_ISDIR(candidate_info.st_mode)
+            or candidate_info.st_uid != self.expected_owner_uid
+            or stat.S_IMODE(candidate_info.st_mode) != 0o500
+        ):
+            raise ReleaseInboxError("verified candidate stage has unsafe ownership or mode")
+        candidate_ticket_raw = (candidate_stage / "inbox-approval.json").read_bytes()
+        candidate_ticket_sig = (candidate_stage / "inbox-approval.sig").read_bytes()
+        candidate = verify_approval_ticket(candidate_ticket_raw, candidate_ticket_sig, self.owner_key, now=self.clock())
+        candidate_names = [name for name in os.listdir(candidate_stage) if _WHEEL.fullmatch(name)]
+        if len(candidate_names) != 1:
+            raise ReleaseInboxError("candidate stage must contain exactly one wheel")
+        wheel_name = candidate_names[0]
+        wheel_path = candidate_stage / wheel_name
+        wheel_info = os.lstat(wheel_path)
+        if stat.S_ISLNK(wheel_info.st_mode) or not stat.S_ISREG(wheel_info.st_mode):
+            raise ReleaseInboxError("candidate wheel is not a regular file")
+        wheel = wheel_path.read_bytes()
+        if hashlib.sha256(wheel).hexdigest() != candidate.wheel_sha256:
+            raise ReleaseInboxError("candidate wheel digest changed after verification")
+
+        manifest = _decode_canonical_object(manifest_bytes, "final release manifest", MAX_MANIFEST_BYTES)
+        try:
+            self.owner_key.verify(manifest_signature, manifest_bytes)
+        except (InvalidSignature, ValueError, TypeError) as exc:
+            raise ReleaseInboxError("final release manifest signature is invalid") from exc
+        artifact = manifest.get("artifact")
+        attestations = manifest.get("attestations")
+        ci = attestations.get("ci") if isinstance(attestations, dict) else None
+        migration = attestations.get("schema_migration") if isinstance(attestations, dict) else None
+        if (
+            set(manifest) != {"schema_version", "repository", "commit", "artifact", "attestations"}
+            or type(manifest.get("schema_version")) is not int
+            or manifest.get("schema_version") != 1
+            or manifest.get("repository") != INBOX_REPOSITORY
+            or manifest.get("commit") != candidate.commit
+            or not isinstance(artifact, dict)
+            or artifact != {"id": wheel_name, "sha256": candidate.wheel_sha256}
+            or not isinstance(ci, dict)
+            or ci != {"run_id": candidate.run_id, "conclusion": "success"}
+            or not isinstance(migration, dict)
+            or migration != {"from": "4", "to": "5", "fixture_result": "passed"}
+            or not isinstance(attestations.get("backup_rollback_plan"), str)
+            or not attestations["backup_rollback_plan"].strip()
+        ):
+            raise ReleaseInboxError("final manifest does not bind the verified candidate")
+
+        approval = _decode_canonical_object(approval_bytes, "final approval ticket", MAX_TICKET_BYTES)
+        try:
+            self.owner_key.verify(approval_signature, approval_bytes)
+        except (InvalidSignature, ValueError, TypeError) as exc:
+            raise ReleaseInboxError("final approval signature is invalid") from exc
+        manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+        if (
+            approval.get("approval_id") == candidate.approval_id
+            or set(approval)
+            != {
+                "schema_version",
+                "approval_id",
+                "repository",
+                "commit",
+                "artifact_sha256",
+                "manifest_sha256",
+                "issued_at",
+                "expires_at",
+            }
+            or approval.get("schema_version") != 1
+            or not isinstance(approval.get("approval_id"), str)
+            or not _APPROVAL_ID.fullmatch(approval["approval_id"])
+            or approval.get("repository") != INBOX_REPOSITORY
+            or approval.get("commit") != candidate.commit
+            or approval.get("artifact_sha256") != candidate.wheel_sha256
+            or approval.get("manifest_sha256") != manifest_hash
+        ):
+            raise ReleaseInboxError("final approval must be distinct and bind the final release")
+
+        binding = _decode_canonical_object(binding_bytes, "release binding", MAX_TICKET_BYTES)
+        try:
+            self.owner_key.verify(binding_signature, binding_bytes)
+        except (InvalidSignature, ValueError, TypeError) as exc:
+            raise ReleaseInboxError("release binding signature is invalid") from exc
+        expected_binding = {
+            "schema_version": 1,
+            "repository": INBOX_REPOSITORY,
+            "commit": candidate.commit,
+            "run_id": candidate.run_id,
+            "run_attempt": candidate.run_attempt,
+            "artifact_id": candidate.artifact_id,
+            "archive_sha256": candidate.archive_sha256,
+            "candidate_manifest_sha256": candidate.manifest_sha256,
+            "candidate_approval_id": candidate.approval_id,
+            "manifest_sha256": manifest_hash,
+            "release_approval_id": approval.get("approval_id"),
+        }
+        if set(binding) != set(expected_binding) or binding != expected_binding:
+            raise ReleaseInboxError("signed release binding does not match exact candidate and attempt")
+
+        stage_name = f"release-{approval['approval_id']}"
+        destination = self.staging_root / stage_name
+        if destination.exists() or destination.is_symlink():
+            raise ReleaseInboxError("final release has already been staged")
+        temporary = Path(tempfile.mkdtemp(prefix=".release-", dir=self.staging_root))
+        try:
+            _write_file(temporary, wheel_name, wheel)
+            _write_file(temporary, "release-manifest.json", manifest_bytes)
+            _write_file(temporary, "release-manifest.sig", manifest_signature)
+            _write_file(temporary, "approval-ticket.json", approval_bytes)
+            _write_file(temporary, "approval-ticket.sig", approval_signature)
+            os.chmod(temporary, 0o500)
+            directory_fd = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            os.rename(temporary, destination)
+            root_fd = os.open(self.staging_root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(root_fd)
+            finally:
+                os.close(root_fd)
+        except Exception:
             with suppress(OSError):
                 os.chmod(temporary, 0o700)
             shutil.rmtree(temporary, ignore_errors=True)
