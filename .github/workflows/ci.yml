@@ -102,10 +102,10 @@ jobs:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Build deterministic offline bundle and install from its wheelhouse
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           test "$(uname -s)" = Linux
           test "$(uname -m)" = x86_64
-          grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          grep -Eq '^VERSION_ID="24\.04(\.[0-9]+)?"$' /etc/os-release
           test "$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = 3.12
           RUNTIME_PYTHON=/usr/bin/python3
           test -x "$RUNTIME_PYTHON"
