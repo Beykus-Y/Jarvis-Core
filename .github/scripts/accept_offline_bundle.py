@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from deploy.updater.update_runner import (
     MANIFEST_SIGNATURE_NAME,
     CIJob,
     CIRun,
+    MAX_ARTIFACT_BYTES,
     ReleaseVerifier,
     RunnerPaths,
 )
@@ -66,6 +68,17 @@ def _remove_readonly(func, path: str, _exc_info) -> None:
     func(path)
 
 
+def _sha256_file(path: Path) -> str:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ARTIFACT_BYTES:
+        raise ValueError("CI bundle is not a bounded regular file")
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
     os_release = Path("/etc/os-release").read_text(encoding="utf-8")
     pretty_name = next(
@@ -85,9 +98,10 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
     artifacts = list(artifact_dir.glob("*.tar.zst"))
     if len(artifacts) != 1 or artifacts[0].name != expected_name:
         raise ValueError("download did not contain exactly the expected CI tar.zst")
-    artifact = artifacts[0].resolve(strict=True)
+    artifact = artifacts[0]
+    artifact.resolve(strict=True)
     evidence = json.loads((artifact_dir / "candidate-evidence.json").read_text(encoding="utf-8"))
-    artifact_hash = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    artifact_hash = _sha256_file(artifact)
     workflow_run = evidence.get("workflow_run", {})
     if (
         evidence.get("repository") != "Beykus-Y/Jarvis-Core"
@@ -180,8 +194,18 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
         release_root.mkdir(mode=0o700)
         installed = ZstdReleaseInstaller().install(verified, release_root)
         launcher = installed / ".venv/bin/jarvis-core"
+        target_metadata = json.loads((installed / "runtime-target.json").read_text(encoding="utf-8"))
         runtime_python = shutil.which("python3.12")
-        if not launcher.is_file() or not os.access(launcher, os.X_OK) or runtime_python is None:
+        if (
+            target_metadata.get("os") != "Ubuntu 24.04"
+            or target_metadata.get("architecture") != "x86_64"
+            or target_metadata.get("implementation") != "CPython"
+            or target_metadata.get("python") != "3.12"
+            or target_metadata.get("abi") != "cp312"
+            or not launcher.is_file()
+            or not os.access(launcher, os.X_OK)
+            or runtime_python is None
+        ):
             raise RuntimeError("installed bundle does not expose its fixed CLI/runtime")
         env = os.environ.copy()
         env["PATH"] = f"{Path(runtime_python).parent}:{env.get('PATH', '')}"
