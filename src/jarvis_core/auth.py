@@ -323,6 +323,8 @@ class SQLiteOAuthProvider:
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
         now = utcnow()
+        token_error: TokenError | None = None
+        tokens: OAuthToken | None = None
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM oauth_authorization_codes WHERE code_hash=?",
@@ -334,19 +336,24 @@ class SQLiteOAuthProvider:
                 or parse_iso(row["expires_at"]) <= now
                 or row["client_id"] != client.client_id
             ):
-                raise TokenError("invalid_grant", "Authorization code is invalid or already used")
-            conn.execute(
-                "UPDATE oauth_authorization_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL",
-                (isoformat(now), _sha256(authorization_code.code)),
-            )
-            return self._issue_tokens(
-                conn,
-                client_id=client.client_id,
-                scopes=json.loads(row["scopes_json"]),
-                resource=row["resource"] or self.resource,
-                subject=row["subject"],
-                now=now,
-            )
+                token_error = TokenError("invalid_grant", "Authorization code is invalid or already used")
+            else:
+                conn.execute(
+                    "UPDATE oauth_authorization_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL",
+                    (isoformat(now), _sha256(authorization_code.code)),
+                )
+                tokens = self._issue_tokens(
+                    conn,
+                    client_id=client.client_id,
+                    scopes=json.loads(row["scopes_json"]),
+                    resource=row["resource"] or self.resource,
+                    subject=row["subject"],
+                    now=now,
+                )
+        if token_error is not None:
+            raise token_error
+        assert tokens is not None
+        return tokens
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         row = self.db.fetchone("SELECT * FROM oauth_refresh_tokens WHERE token_hash=?", (_sha256(refresh_token),))
@@ -372,25 +379,32 @@ class SQLiteOAuthProvider:
         if not set(scopes).issubset(set(refresh_token.scopes)):
             raise TokenError("invalid_scope", "Requested scope was not granted to this refresh token")
         now = utcnow()
+        token_error: TokenError | None = None
+        tokens: OAuthToken | None = None
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM oauth_refresh_tokens WHERE token_hash=?",
                 (_sha256(refresh_token.token),),
             ).fetchone()
             if row is None or row["revoked_at"] is not None or float(row["expires_at"]) <= time.time():
-                raise TokenError("invalid_grant", "Refresh token is invalid or already used")
-            conn.execute(
-                "UPDATE oauth_refresh_tokens SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
-                (isoformat(now), _sha256(refresh_token.token)),
-            )
-            return self._issue_tokens(
-                conn,
-                client_id=client.client_id,
-                scopes=scopes,
-                resource=row["resource"] or self.resource,
-                subject=row["subject"],
-                now=now,
-            )
+                token_error = TokenError("invalid_grant", "Refresh token is invalid or already used")
+            else:
+                conn.execute(
+                    "UPDATE oauth_refresh_tokens SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
+                    (isoformat(now), _sha256(refresh_token.token)),
+                )
+                tokens = self._issue_tokens(
+                    conn,
+                    client_id=client.client_id,
+                    scopes=scopes,
+                    resource=row["resource"] or self.resource,
+                    subject=row["subject"],
+                    now=now,
+                )
+        if token_error is not None:
+            raise token_error
+        assert tokens is not None
+        return tokens
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         row = self.db.fetchone("SELECT * FROM oauth_access_tokens WHERE token_hash=?", (_sha256(token),))
