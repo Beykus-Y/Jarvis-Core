@@ -74,6 +74,11 @@ def _build_parser() -> argparse.ArgumentParser:
     info.add_argument("--data-dir", help="State directory")
     info.add_argument("--db-path", help="SQLite path")
 
+    supervisor = subparsers.add_parser("supervisor", help="Run the independent agent supervisor")
+    supervisor.add_argument("--data-dir", help="State directory")
+    supervisor.add_argument("--db-path", help="SQLite path")
+    supervisor.add_argument("--log-level", choices=LOG_LEVELS, default=None)
+
     subparsers.add_parser("hash-password", help="Generate a scrypt hash for JARVIS_OAUTH_PASSWORD_HASH")
 
     return parser
@@ -123,6 +128,24 @@ def main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 2
         return 0
+
+    if args.command == "supervisor":
+        import asyncio
+
+        from .agents.supervisor import run_supervisor
+
+        base = Settings.from_env()
+        settings = replace(
+            base,
+            data_dir=Path(args.data_dir).expanduser() if args.data_dir else base.data_dir,
+            db_path=Path(args.db_path).expanduser() if args.db_path else None,
+            log_level=(args.log_level or base.log_level).upper(),
+        )
+        logging.basicConfig(
+            level=getattr(logging, settings.log_level),
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+        return asyncio.run(run_supervisor(settings))
 
     if args.command == "init-db":
         base = Settings.from_env()

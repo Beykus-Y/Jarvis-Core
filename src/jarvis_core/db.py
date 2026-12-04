@@ -17,7 +17,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -176,6 +176,61 @@ CREATE INDEX IF NOT EXISTS ix_oauth_refresh_grant ON oauth_refresh_tokens(grant_
 CREATE INDEX IF NOT EXISTS ix_oauth_refresh_expiry ON oauth_refresh_tokens(expires_at);
 """
 
+AGENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_tasks (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE,
+    request_hash TEXT NOT NULL,
+    project TEXT NOT NULL,
+    project_path TEXT NOT NULL,
+    executor TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    reasoning TEXT,
+    subscription TEXT,
+    prompt TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL,
+    branch TEXT,
+    worktree TEXT,
+    workdir TEXT,
+    status TEXT NOT NULL CHECK (
+        status IN ('queued','starting','running','completed','failed','cancelled','interrupted')
+    ),
+    created_at TEXT NOT NULL,
+    queued_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    pid INTEGER,
+    pgid INTEGER,
+    session_id TEXT,
+    exit_code INTEGER,
+    stop_reason TEXT,
+    result_available INTEGER NOT NULL DEFAULT 0 CHECK (result_available IN (0,1)),
+    result_summary TEXT,
+    artifact_dir TEXT,
+    stdout_path TEXT,
+    stderr_path TEXT,
+    session_export_path TEXT,
+    heartbeat_at TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0,1)),
+    started_event_emitted INTEGER NOT NULL DEFAULT 0 CHECK (started_event_emitted IN (0,1)),
+    terminal_event_emitted INTEGER NOT NULL DEFAULT 0 CHECK (terminal_event_emitted IN (0,1)),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    metrics_json TEXT,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_agent_tasks_status ON agent_tasks(status, queued_at);
+CREATE INDEX IF NOT EXISTS ix_agent_tasks_heartbeat ON agent_tasks(status, heartbeat_at);
+
+CREATE TABLE IF NOT EXISTS agent_executor_state (
+    name TEXT PRIMARY KEY,
+    version TEXT,
+    available INTEGER NOT NULL DEFAULT 0 CHECK (available IN (0,1)),
+    checked_at TEXT,
+    details_json TEXT
+);
+"""
+
 
 class Database:
     def __init__(self, path: Path | str) -> None:
@@ -217,9 +272,11 @@ class Database:
         if version == 0:
             self.connection.executescript(SCHEMA)
             self.connection.executescript(AUTH_SCHEMA)
+            self.connection.executescript(AGENT_SCHEMA)
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 1:
             self.connection.executescript(AUTH_SCHEMA)
+            self.connection.executescript(AGENT_SCHEMA)
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 2:
             self.connection.execute("ALTER TABLE oauth_access_tokens ADD COLUMN grant_id TEXT")
@@ -228,6 +285,10 @@ class Database:
             self.connection.execute(
                 "CREATE INDEX IF NOT EXISTS ix_oauth_refresh_grant ON oauth_refresh_tokens(grant_id)"
             )
+            self.connection.executescript(AGENT_SCHEMA)
+            self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        elif version == 3:
+            self.connection.executescript(AGENT_SCHEMA)
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")

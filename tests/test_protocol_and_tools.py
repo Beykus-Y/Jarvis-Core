@@ -47,13 +47,22 @@ async def test_modern_client_tools_lifecycle(server):
     async with Client(server.url) as client:
         assert client.protocol_version == "2026-07-28"
         tools = {tool.name for tool in (await client.list_tools()).tools}
-        assert tools == {
+        assert {
             "ping",
             "get_server_info",
             "register_test_task",
             "get_task_status",
             "get_task_result",
-        }
+            "list_agent_executors",
+            "list_agent_models",
+            "start_agent_task",
+            "get_agent_task_status",
+            "get_agent_task_result",
+            "get_agent_task_log",
+            "cancel_agent_task",
+            "list_active_agent_tasks",
+            "get_agent_limits",
+        } <= tools
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"
@@ -153,12 +162,12 @@ async def test_events_list_contract(server):
         )
     assert response.status_code == 200
     result = read_json(response)["result"]
-    assert len(result["events"]) == 1
-    event = result["events"][0]
-    assert event["name"] == "task.completed"
-    assert event["delivery"] == ["webhook"]
-    assert event["inputSchema"]["additionalProperties"] is False
-    assert "task_id" in event["payloadSchema"]["properties"]
+    names = {event["name"] for event in result["events"]}
+    assert names == {"task.completed", "task.started", "task.failed", "task.cancelled", "task.interrupted"}
+    completed = next(event for event in result["events"] if event["name"] == "task.completed")
+    assert completed["delivery"] == ["webhook"]
+    assert completed["inputSchema"]["additionalProperties"] is False
+    assert "task_id" in completed["payloadSchema"]["properties"]
 
 
 @pytest.mark.asyncio

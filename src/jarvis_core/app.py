@@ -13,6 +13,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
 from . import __version__
+from .agents.tools import register_agent_tools
 from .auth import ALLOWED_SCOPES, build_auth_settings, register_login_route
 from .capabilities import (
     AuthorizationResponseIssuerMiddleware,
@@ -105,6 +106,7 @@ def create_application(settings: Settings) -> JarvisApplication:
         auth_server_provider=runtime.oauth_provider,
     )
     register_tools(mcp, runtime)
+    register_agent_tools(mcp, runtime)
     register_event_methods(mcp, runtime)
     if runtime.oauth_provider is not None:
         register_login_route(mcp, runtime.oauth_provider)

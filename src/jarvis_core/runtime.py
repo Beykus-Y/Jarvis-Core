@@ -6,6 +6,7 @@ import logging
 import time
 from typing import Any
 
+from .agents.service import AgentControlService
 from .auth import SQLiteOAuthProvider, create_oauth_provider
 from .config import Settings
 from .db import Database
@@ -35,6 +36,7 @@ class JarvisRuntime:
             principal=PRINCIPAL_LOCAL,
         )
         self.tasks = TaskService(self.db, self.events, settings)
+        self.agents = AgentControlService(settings, self.db, self.events)
         self._started = False
         self._started_monotonic: float | None = None
 
@@ -88,6 +90,21 @@ class JarvisRuntime:
                     ),
                     "deliveries_abandoned": int(
                         self.db.scalar("SELECT COUNT(*) FROM webhook_deliveries WHERE status='abandoned'") or 0
+                    ),
+                },
+                "agents": {
+                    "active": int(
+                        self.db.scalar(
+                            "SELECT COUNT(*) FROM agent_tasks WHERE status IN ('queued','starting','running')"
+                        )
+                        or 0
+                    ),
+                    "terminal": int(
+                        self.db.scalar(
+                            "SELECT COUNT(*) FROM agent_tasks WHERE status IN "
+                            "('completed','failed','cancelled','interrupted')"
+                        )
+                        or 0
                     ),
                 },
             }

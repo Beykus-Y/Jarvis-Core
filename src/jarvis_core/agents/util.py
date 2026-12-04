@@ -1,0 +1,147 @@
+"""Path, environment, and small utility helpers for agent execution."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from ..config import Settings
+from ..errors import AgentValidationError, ProjectNotAllowed
+
+SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SAFE_PROJECT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SAFE_BRANCH = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+SAFE_VARIANT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+PROVIDER_SUBSCRIPTIONS = {
+    "opencode": "OpenCode Free",
+    "opencode-go": "OpenCode Go",
+    "alibaba-token-plan": "Alibaba Token Plan",
+}
+_BASE_ENV_KEYS = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL")
+
+
+def provider_for_model(model: str) -> str:
+    return model.split("/", 1)[0]
+
+
+def subscription_for_model(model: str) -> str | None:
+    return PROVIDER_SUBSCRIPTIONS.get(provider_for_model(model))
+
+
+def validate_task_id(value: str) -> str:
+    if not SAFE_ID.fullmatch(value):
+        raise AgentValidationError("task_id must match [A-Za-z0-9._-]{1,64}")
+    return value
+
+
+def validate_branch(value: str) -> str:
+    if (
+        not SAFE_BRANCH.fullmatch(value)
+        or value.startswith(("-", "/", "."))
+        or value.endswith(("/", "."))
+        or ".." in value
+        or "@{" in value
+        or "//" in value
+    ):
+        raise AgentValidationError("branch is not a safe git ref")
+    return value
+
+
+def validate_variant(value: str) -> str:
+    if not SAFE_VARIANT.fullmatch(value):
+        raise AgentValidationError("reasoning variant must match [A-Za-z0-9._-]{1,64}")
+    return value
+
+
+def resolve_project(settings: Settings, project: str) -> Path:
+    root = settings.resolved_projects_root
+    if root is None:
+        raise ProjectNotAllowed("JARVIS_PROJECTS_ROOT is not configured")
+    if not SAFE_PROJECT.fullmatch(project) or project in {".", ".."}:
+        raise ProjectNotAllowed("project name is not allowed")
+    candidate = (root / project).resolve()
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError as exc:
+        raise ProjectNotAllowed("project escapes the configured projects root") from exc
+    if not candidate.is_dir():
+        raise ProjectNotAllowed(f"project not found: {project}")
+    return candidate
+
+
+def safe_child_path(root: Path, *parts: str) -> Path:
+    candidate = root.joinpath(*parts).resolve()
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError as exc:
+        raise AgentValidationError("path escapes the configured root") from exc
+    return candidate
+
+
+def child_environment(*, home: str | None = None, tmpdir: str | None = None) -> dict[str, str]:
+    """Build a minimal environment that never forwards Jarvis secrets or user tokens."""
+
+    env = {key: os.environ[key] for key in _BASE_ENV_KEYS if key in os.environ}
+    if home:
+        env["HOME"] = home
+    if tmpdir:
+        env["TMPDIR"] = tmpdir
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def request_fingerprint(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def strip_ansi(value: str) -> str:
+    return ANSI.sub("", value)
+
+
+def read_tail(path: Path, limit: int) -> str:
+    if not path.exists() or not path.is_file():
+        return ""
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        handle.seek(max(0, size - limit))
+        return strip_ansi(handle.read().decode("utf-8", errors="replace"))
+
+
+def read_slice(path: Path, *, offset: int, limit: int) -> tuple[str, int, bool]:
+    if not path.exists() or not path.is_file():
+        return "", 0, False
+    size = path.stat().st_size
+    offset = max(0, min(offset, size))
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        data = handle.read(limit)
+    next_offset = offset + len(data)
+    return strip_ansi(data.decode("utf-8", errors="replace")), next_offset, next_offset < size
+
+
+def disk_usage(root: Path, *, max_entries: int = 200_000) -> int | None:
+    if not root.exists():
+        return 0
+    total = 0
+    seen = 0
+    try:
+        for directory, _dirnames, filenames in os.walk(root, followlinks=False):
+            for name in filenames:
+                seen += 1
+                if seen > max_entries:
+                    return None
+                try:
+                    total += os.lstat(os.path.join(directory, name)).st_size
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    return total

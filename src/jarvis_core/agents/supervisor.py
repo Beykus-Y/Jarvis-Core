@@ -1,0 +1,574 @@
+"""Independent agent supervisor.
+
+The supervisor is a separate process from the MCP server. It owns the child
+process group, heartbeat, timeout, cancellation, resource sampling, final
+classification, and event emission. The MCP request only creates a queued row.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import logging
+import os
+import signal
+import subprocess
+import time
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+from ..config import Settings
+from ..db import Database
+from ..events import EventService
+from ..secrets import SecretBox
+from ..timeutil import isoformat, utcnow
+from ..webhooks import WebhookPolicy, WebhookSender
+from .opencode import OpenCodeAdapter, parse_jsonl_stdout
+from .publisher import AgentEventPublisher
+from .repository import AgentRepository
+from .resources import ProcessTracker, ResourceGovernor
+from .util import (
+    disk_usage,
+    read_tail,
+    resolve_project,
+    safe_child_path,
+)
+from .worktrees import WorktreeManager
+
+logger = logging.getLogger(__name__)
+
+
+class AgentSupervisor:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.db = Database(settings.database_path)
+        self.secret_box = SecretBox(settings.secret_key_path)
+        policy = WebhookPolicy(allow_loopback_http=settings.allow_loopback_http_webhooks)
+        sender = WebhookSender(policy, timeout_seconds=settings.webhook_timeout_seconds)
+        self.events = EventService(self.db, self.secret_box, sender, settings)
+        self.repository = AgentRepository(self.db)
+        self.publisher = AgentEventPublisher(self.db, self.events, self.repository)
+        self.adapter = OpenCodeAdapter(settings)
+        self.worktrees = WorktreeManager(settings)
+        self.governor = ResourceGovernor(
+            cpu_limit=settings.agent_cpu_limit,
+            memory_limit_mb=settings.agent_memory_limit_mb,
+        )
+        self._stop = asyncio.Event()
+        self._active: dict[str, asyncio.Task[None]] = {}
+        self._trackers: dict[str, ProcessTracker] = {}
+        self._memory_violation = False
+        self._lock_handle = None
+        self._monitor_task: asyncio.Task[None] | None = None
+        self._last_state_update = 0.0
+
+    # --------------------------------------------------------------------- lifecycle
+
+    async def run(self) -> int:
+        if not self._acquire_lock():
+            logger.error("Another Jarvis Core supervisor already holds the lock")
+            return 1
+        self.db.open()
+        self.secret_box.load()
+        await self.events.start_worker()
+        await self._recover()
+        await self._update_executor_state()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with suppress(NotImplementedError):
+                loop.add_signal_handler(sig, self._stop.set)
+        self._monitor_task = asyncio.create_task(self._monitor_loop(), name="jarvis-agent-monitor")
+        logger.info("Agent supervisor started")
+        try:
+            while not self._stop.is_set():
+                self._reap_finished()
+                while len(self._active) < self.settings.agent_max_concurrency:
+                    task = self.repository.claim_next()
+                    if task is None:
+                        break
+                    worker = asyncio.create_task(self._run_task(task), name=f"agent-task-{task['id']}")
+                    self._active[task["id"]] = worker
+                await asyncio.sleep(self.settings.supervisor_poll_seconds)
+        finally:
+            await self._shutdown_active()
+            if self._monitor_task is not None:
+                self._monitor_task.cancel()
+                await asyncio.gather(self._monitor_task, return_exceptions=True)
+            await self.events.stop_worker()
+            self.db.close()
+            self._release_lock()
+            logger.info("Agent supervisor stopped")
+        return 0
+
+    def _acquire_lock(self) -> bool:
+        self.settings.data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        lock_path = self.settings.data_dir / "supervisor.lock"
+        handle = open(lock_path, "a+", encoding="ascii")  # noqa: SIM115 - held for the process lifetime
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        with suppress(OSError):
+            os.chmod(lock_path, 0o600)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        self._lock_handle = handle
+        return True
+
+    def _release_lock(self) -> None:
+        if self._lock_handle is not None:
+            try:
+                fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._lock_handle.close()
+                self._lock_handle = None
+
+    def _reap_finished(self) -> None:
+        for task_id, task in list(self._active.items()):
+            if not task.done():
+                continue
+            self._active.pop(task_id, None)
+            try:
+                task.result()
+            except Exception:  # noqa: BLE001 - supervisor must keep serving
+                logger.exception("Agent task worker crashed: %s", task_id)
+
+    async def _shutdown_active(self) -> None:
+        self._stop.set()
+        if not self._active:
+            return
+        logger.info("Stopping %d active agent task(s)", len(self._active))
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*list(self._active.values()), return_exceptions=True),
+                timeout=self.settings.agent_cancel_grace_seconds + 15,
+            )
+        except asyncio.TimeoutError:
+            for task in self._active.values():
+                task.cancel()
+            await asyncio.gather(*self._active.values(), return_exceptions=True)
+
+    # ------------------------------------------------------------------ recovery
+
+    async def _recover(self) -> None:
+        for row in self.repository.list_unfinished():
+            task_id = row["id"]
+            pgid = row.get("pgid")
+            if pgid:
+                try:
+                    os.killpg(int(pgid), signal.SIGTERM)
+                    await asyncio.sleep(0.2)
+                    os.killpg(int(pgid), signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
+            metrics = self._stored_metrics(row)
+            metrics["interrupted_by"] = "supervisor_restart"
+            finished_at = isoformat(utcnow())
+            metrics["finished_at"] = finished_at
+            metrics["stop_reason"] = "supervisor_restart"
+            metrics["exit_code"] = None
+            metrics["unknown_metrics"] = sorted(
+                set(metrics.get("unknown_metrics", [])) | {"exit_code", "session_tokens"}
+            )
+            summary = (
+                read_tail(Path(row["stdout_path"]), self.settings.agent_log_tail_bytes)
+                if row.get("stdout_path")
+                else ""
+            )
+            finished = self.repository.finish(
+                task_id,
+                status="interrupted",
+                finished_at=finished_at,
+                exit_code=None,
+                stop_reason="supervisor_restart",
+                result_available=bool(summary),
+                result_summary=summary or None,
+                metrics=metrics,
+                error="supervisor restarted while task was active",
+            )
+            self.publisher.emit_terminal(finished)
+            logger.warning("Recovered active task as interrupted: %s", task_id)
+
+        for row in self.repository.list_started_event_backlog():
+            self.publisher.emit_started(row)
+        for row in self.repository.list_terminal_event_backlog():
+            self.publisher.emit_terminal(row)
+
+    @staticmethod
+    def _stored_metrics(row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return json.loads(row.get("metrics_json") or "{}")
+        except ValueError:
+            return {}
+
+    # -------------------------------------------------------------------- runtime
+
+    async def _monitor_loop(self) -> None:
+        while not self._stop.is_set():
+            total_rss = 0
+            for tracker in list(self._trackers.values()):
+                sample = tracker.observe()
+                total_rss += sample.rss_bytes
+            self._memory_violation = total_rss > self.governor.memory_limit_bytes and bool(self._trackers)
+            if self._memory_violation:
+                logger.error(
+                    "Agent memory limit exceeded: %s > %s bytes",
+                    total_rss,
+                    self.governor.memory_limit_bytes,
+                )
+            if not self._trackers:
+                self._memory_violation = False
+            now = time.monotonic()
+            if now - self._last_state_update > 10:
+                await self._update_executor_state()
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+
+    async def _update_executor_state(self) -> None:
+        version, available, error = await asyncio.to_thread(self.adapter.version)
+        details = self.adapter.describe()
+        if error:
+            details["error"] = error
+        self.repository.set_executor_state(
+            name="opencode",
+            version=version,
+            available=available,
+            details=details,
+        )
+        self._last_state_update = time.monotonic()
+
+    async def _run_task(self, task: dict[str, Any]) -> None:
+        task_id = task["id"]
+        stdout_handle = None
+        stderr_handle = None
+        tracker: ProcessTracker | None = None
+        process: subprocess.Popen[bytes] | None = None
+        pgid = 0
+        reason = "unknown"
+        timed_out = False
+        active_started = time.monotonic()
+        started_at: str | None = None
+        workdir: Path | None = None
+        session_id: str | None = None
+        artifact_dir = safe_child_path(self.settings.resolved_artifacts_root, task_id)
+        stdout_path = artifact_dir / "stdout.log"
+        stderr_path = artifact_dir / "stderr.log"
+        session_export_path = artifact_dir / "session.json"
+        tmpdir = artifact_dir / "tmp"
+        try:
+            artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmpdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.repository.update_paths(
+                task_id,
+                artifact_dir=str(artifact_dir),
+                stdout_path=str(stdout_path),
+                stderr_path=str(stderr_path),
+            )
+            for path in (stdout_path, stderr_path):
+                path.touch(mode=0o600, exist_ok=True)
+                os.chmod(path, 0o600)
+
+            if task["cancel_requested"]:
+                await self._finish_without_process(task, status="cancelled", stop_reason="cancelled")
+                return
+            if self._stop.is_set():
+                await self._finish_without_process(task, status="interrupted", stop_reason="supervisor_shutdown")
+                return
+
+            try:
+                project_path = resolve_project(self.settings, task["project"])
+                workdir, _branch = await asyncio.to_thread(
+                    self.worktrees.prepare,
+                    task_id=task_id,
+                    project_path=project_path,
+                    branch=task.get("branch"),
+                    worktree_label=task.get("worktree"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                await self._finish_without_process(
+                    task,
+                    status="failed",
+                    stop_reason="worktree_error",
+                    error=str(exc)[:1000],
+                )
+                return
+
+            launch = self.adapter.build_launch(task=task, workdir=workdir, tmpdir=tmpdir)
+            stdout_handle = open(stdout_path, "wb")  # noqa: SIM115 - closed in finally
+            stderr_handle = open(stderr_path, "wb")  # noqa: SIM115 - closed in finally
+            try:
+                process = subprocess.Popen(
+                    launch.argv,
+                    cwd=launch.cwd,
+                    env=launch.env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_handle,
+                    stderr=stderr_handle,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except (OSError, ValueError) as exc:
+                await self._finish_without_process(
+                    task,
+                    status="failed",
+                    stop_reason="start_failed",
+                    error=str(exc)[:1000],
+                )
+                return
+            pgid = process.pid
+            with suppress(OSError):
+                pgid = os.getpgid(process.pid)
+            self.governor.apply_affinity(process.pid)
+            tracker = ProcessTracker(process.pid)
+            self._trackers[task_id] = tracker
+            tracker.observe()
+            started_at = isoformat(utcnow())
+            session_id = await self._wait_for_session(stdout_path, process)
+            running = self.repository.mark_running(
+                task_id,
+                workdir=str(workdir),
+                session_id=session_id,
+                pid=process.pid,
+                pgid=pgid,
+                started_at=started_at,
+            )
+            self.publisher.emit_started(running)
+            tracker.observe()
+            deadline = active_started + int(task["timeout_seconds"])
+            last_heartbeat = 0.0
+            last_metrics = 0.0
+            cancelled = False
+            while True:
+                now = time.monotonic()
+                if self._stop.is_set():
+                    reason = "supervisor_shutdown"
+                    break
+                if self._memory_violation:
+                    reason = "memory_limit"
+                    break
+                if now >= deadline:
+                    timed_out = True
+                    reason = "timeout"
+                    break
+                fresh = self.repository.get(task_id)
+                if fresh["cancel_requested"]:
+                    cancelled = True
+                    reason = "cancelled"
+                    break
+                if process.poll() is not None:
+                    reason = "exit"
+                    break
+                if now - last_heartbeat >= self.settings.agent_heartbeat_seconds:
+                    self.repository.heartbeat(task_id)
+                    last_heartbeat = now
+                if now - last_metrics >= 2:
+                    snapshot = tracker.metrics(active_seconds=now - active_started)
+                    self.repository.update_metrics(
+                        task_id,
+                        {
+                            "duration_ms": int((now - active_started) * 1000),
+                            "resource_usage": snapshot,
+                            "unknown_metrics": ["tokens", "limits", "requests"],
+                        },
+                    )
+                    last_metrics = now
+                await asyncio.sleep(min(self.settings.supervisor_poll_seconds, 0.5))
+
+            if process.poll() is None:
+                await self._terminate(process, pgid)
+            else:
+                self.governor.terminate_group(pgid, signal.SIGKILL)
+            exit_code = process.returncode
+            if cancelled:
+                status, stop_reason = "cancelled", "cancelled"
+            elif reason == "supervisor_shutdown":
+                status, stop_reason = "interrupted", "supervisor_shutdown"
+            elif timed_out:
+                status, stop_reason = "failed", "timeout"
+            elif reason == "memory_limit":
+                status, stop_reason = "failed", "memory_limit"
+            elif exit_code == 0:
+                status, stop_reason = "completed", "exit_0"
+            else:
+                status, stop_reason = "failed", "exit_nonzero"
+
+            parsed = parse_jsonl_stdout(stdout_path)
+            session_id = parsed.session_id or session_id
+            summary = parsed.summary or read_tail(stdout_path, self.settings.agent_log_tail_bytes)
+            if status != "completed" and not summary:
+                summary = read_tail(stderr_path, self.settings.agent_log_tail_bytes)
+            if session_id and self.settings.agent_export_session:
+                exported = await asyncio.to_thread(
+                    self.adapter.export_session,
+                    session_id=session_id,
+                    workdir=workdir,
+                    output=session_export_path,
+                )
+                if exported:
+                    with suppress(OSError):
+                        os.chmod(session_export_path, 0o600)
+            finished_at = isoformat(utcnow())
+            active_seconds = time.monotonic() - active_started
+            resource_usage = tracker.metrics(active_seconds=active_seconds)
+            resource_usage["disk_bytes"] = disk_usage(workdir)
+            usage = {
+                "input_tokens": parsed.input_tokens,
+                "output_tokens": parsed.output_tokens,
+                "cache_tokens": parsed.cache_tokens,
+                "reasoning_tokens": parsed.reasoning_tokens,
+                "requests": parsed.requests,
+                "steps": parsed.steps,
+                "cost_usd": parsed.cost_usd,
+            }
+            unknown = [key for key, value in usage.items() if value is None]
+            metrics = {
+                "task_id": task_id,
+                "run_id": task["run_id"],
+                "provider": task["provider"],
+                "subscription": task["subscription"],
+                "model": task["model"],
+                "requested_reasoning": task.get("reasoning"),
+                "actual_reasoning": None,
+                "session_id": session_id,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "duration_ms": int(active_seconds * 1000),
+                "active_seconds": round(active_seconds, 3),
+                "usage": usage,
+                "resource_usage": resource_usage,
+                "exit_code": exit_code,
+                "stop_reason": stop_reason,
+                "provider_stop_reason": parsed.provider_stop_reason,
+                "retries": max(0, int(task.get("attempts", 1)) - 1),
+                "attempts": int(task.get("attempts", 1)),
+                "unknown_metrics": sorted(unknown + ["limits", "actual_reasoning"]),
+            }
+            if parsed.errors:
+                metrics["provider_errors"] = parsed.errors
+            finished = self.repository.finish(
+                task_id,
+                status=status,
+                finished_at=finished_at,
+                exit_code=exit_code,
+                stop_reason=stop_reason,
+                result_available=bool(summary),
+                result_summary=summary[: self.settings.agent_log_tail_bytes],
+                metrics=metrics,
+                artifact_dir=str(artifact_dir),
+                stdout_path=str(stdout_path),
+                stderr_path=str(stderr_path),
+                session_export_path=str(session_export_path) if session_export_path.exists() else None,
+                error=None if status == "completed" else (parsed.errors[0] if parsed.errors else None),
+                session_id=session_id,
+            )
+            self.publisher.emit_terminal(finished)
+        except asyncio.CancelledError:
+            if process is not None and process.poll() is None:
+                await self._terminate(process, pgid)
+            raise
+        except Exception as exc:  # noqa: BLE001 - always persist a terminal state
+            logger.exception("Agent task crashed in supervisor: %s", task_id)
+            finished_at = isoformat(utcnow())
+            await self._finish_without_process(
+                task,
+                status="failed",
+                stop_reason="supervisor_error",
+                error=str(exc)[:1000],
+            )
+            logger.info("Recorded supervisor_error for %s at %s", task_id, finished_at)
+        finally:
+            self._trackers.pop(task_id, None)
+            if stdout_handle is not None:
+                stdout_handle.close()
+            if stderr_handle is not None:
+                stderr_handle.close()
+
+    async def _wait_for_session(self, stdout_path: Path, process: subprocess.Popen[bytes]) -> str | None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            parsed = parse_jsonl_stdout(stdout_path, tail_bytes=64 * 1024)
+            if parsed.session_id:
+                return parsed.session_id
+            if process.poll() is not None:
+                return parsed.session_id
+            await asyncio.sleep(0.2)
+        return None
+
+    async def _terminate(self, process: subprocess.Popen[bytes], pgid: int) -> None:
+        if process.poll() is None:
+            self.governor.terminate_group(pgid, signal.SIGTERM)
+            try:
+                await asyncio.to_thread(process.wait, self.settings.agent_cancel_grace_seconds)
+            except subprocess.TimeoutExpired:
+                self.governor.terminate_group(pgid, signal.SIGKILL)
+                with suppress(subprocess.TimeoutExpired):
+                    await asyncio.to_thread(process.wait, 5)
+        # Clean up any grandchildren that outlived the leader.
+        self.governor.terminate_group(pgid, signal.SIGKILL)
+
+    async def _finish_without_process(
+        self,
+        task: dict[str, Any],
+        *,
+        status: str,
+        stop_reason: str,
+        error: str | None = None,
+    ) -> None:
+        finished_at = isoformat(utcnow())
+        active_seconds = 0.0
+        metrics = {
+            "task_id": task["id"],
+            "run_id": task["run_id"],
+            "provider": task["provider"],
+            "subscription": task["subscription"],
+            "model": task["model"],
+            "requested_reasoning": task.get("reasoning"),
+            "actual_reasoning": None,
+            "session_id": task.get("session_id"),
+            "started_at": task.get("started_at"),
+            "finished_at": finished_at,
+            "duration_ms": 0,
+            "active_seconds": active_seconds,
+            "usage": {
+                "input_tokens": None,
+                "output_tokens": None,
+                "cache_tokens": None,
+                "reasoning_tokens": None,
+                "requests": None,
+                "steps": None,
+                "cost_usd": None,
+            },
+            "resource_usage": {
+                "cpu_peak_percent": None,
+                "ram_peak_bytes": None,
+                "disk_bytes": None,
+                "active_seconds": active_seconds,
+            },
+            "exit_code": None,
+            "stop_reason": stop_reason,
+            "retries": 0,
+            "attempts": int(task.get("attempts", 1)),
+            "unknown_metrics": ["tokens", "limits", "actual_reasoning", "exit_code"],
+            "error": error,
+        }
+        row = self.repository.finish(
+            task["id"],
+            status=status,
+            finished_at=finished_at,
+            exit_code=None,
+            stop_reason=stop_reason,
+            result_available=False,
+            result_summary=None,
+            metrics=metrics,
+            error=error,
+        )
+        self.publisher.emit_terminal(row)
+
+
+async def run_supervisor(settings: Settings) -> int:
+    return await AgentSupervisor(settings).run()

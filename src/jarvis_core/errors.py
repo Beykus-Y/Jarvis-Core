@@ -60,3 +60,27 @@ class SubscriptionLimitReached(JarvisError):
     def __init__(self, limit: int) -> None:
         super().__init__("subscription limit reached")
         self.limit = limit
+
+
+class AgentTaskNotFound(JarvisError):
+    """A real agent task does not exist."""
+
+
+class AgentTaskConflict(JarvisError):
+    """A task ID already exists with a different request."""
+
+
+class AgentValidationError(JarvisError):
+    """Invalid agent task input or configuration."""
+
+
+class ProjectNotAllowed(AgentValidationError):
+    """The requested project is not in the configured allowlist root."""
+
+
+class ExecutorUnavailable(AgentValidationError):
+    """The requested executor or binary is not available."""
+
+
+class WorktreeError(AgentValidationError):
+    """An isolated git worktree could not be prepared."""

@@ -50,40 +50,191 @@ class EventDefinition:
         }
 
 
+_TASK_FILTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "task_id": {
+            "type": "string",
+            "description": "Optional task identifier. Omit to receive every matching task.",
+            "minLength": 1,
+            "maxLength": 128,
+        }
+    },
+    "additionalProperties": False,
+}
+
+_USAGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "input_tokens": {"type": ["integer", "null"]},
+        "output_tokens": {"type": ["integer", "null"]},
+        "cache_tokens": {"type": ["integer", "null"]},
+        "reasoning_tokens": {"type": ["integer", "null"]},
+        "requests": {"type": ["integer", "null"]},
+        "steps": {"type": ["integer", "null"]},
+        "cost_usd": {"type": ["number", "null"]},
+    },
+    "additionalProperties": False,
+}
+
+_RESOURCE_USAGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "cpu_peak_percent": {"type": ["number", "null"]},
+        "ram_peak_bytes": {"type": ["integer", "null"]},
+        "disk_bytes": {"type": ["integer", "null"]},
+        "active_seconds": {"type": ["number", "null"]},
+    },
+    "additionalProperties": False,
+}
+
+_AGENT_PROPERTIES = {
+    "task_id": {"type": "string"},
+    "run_id": {"type": "string"},
+    "executor": {"type": "string"},
+    "provider": {"type": "string"},
+    "subscription": {"type": ["string", "null"]},
+    "model": {"type": "string"},
+    "reasoning": {"type": ["string", "null"]},
+    "session_id": {"type": ["string", "null"]},
+    "status": {"type": "string"},
+    "started_at": {"type": ["string", "null"], "format": "date-time"},
+    "finished_at": {"type": "string", "format": "date-time"},
+    "duration_ms": {"type": ["integer", "null"]},
+    "exit_code": {"type": ["integer", "null"]},
+    "result_available": {"type": "boolean"},
+    "stop_reason": {"type": "string"},
+    "message": {"type": "string"},
+    "usage": _USAGE_SCHEMA,
+    "resource_usage": _RESOURCE_USAGE_SCHEMA,
+}
+
+
 TASK_COMPLETED = EventDefinition(
     name="task.completed",
     description=(
-        "A safe simulated Jarvis test task finished. Subscribe with an optional task_id "
-        "filter to receive only that task's completion."
+        "A Jarvis task finished successfully. Simulated tasks and real executor tasks share this "
+        "event; use task_id to scope a subscription. Large logs and results are retrieved via MCP tools."
     ),
-    input_schema={
-        "type": "object",
-        "properties": {
-            "task_id": {
-                "type": "string",
-                "description": "Optional task identifier. Omit to receive every completed test task.",
-                "minLength": 1,
-                "maxLength": 128,
-            }
-        },
-        "additionalProperties": False,
-    },
+    input_schema=_TASK_FILTER_SCHEMA,
     payload_schema={
         "type": "object",
         "properties": {
-            "task_id": {"type": "string"},
-            "status": {"type": "string", "enum": ["completed"]},
+            **_AGENT_PROPERTIES,
             "label": {"type": ["string", "null"]},
             "completed_at": {"type": "string", "format": "date-time"},
-            "result_available": {"type": "boolean"},
-            "message": {"type": "string"},
         },
         "required": ["task_id", "status", "label", "completed_at", "result_available", "message"],
         "additionalProperties": False,
     },
 )
 
-EVENTS: tuple[EventDefinition, ...] = (TASK_COMPLETED,)
+TASK_STARTED = EventDefinition(
+    name="task.started",
+    description="A real executor process started. The payload carries stable task/run/session identifiers.",
+    input_schema=_TASK_FILTER_SCHEMA,
+    payload_schema={
+        "type": "object",
+        "properties": _AGENT_PROPERTIES,
+        "required": [
+            "task_id",
+            "run_id",
+            "executor",
+            "provider",
+            "model",
+            "status",
+            "started_at",
+            "stop_reason",
+        ],
+        "additionalProperties": False,
+    },
+)
+
+TASK_FAILED = EventDefinition(
+    name="task.failed",
+    description="A real executor process failed, timed out, or could not be started.",
+    input_schema=_TASK_FILTER_SCHEMA,
+    payload_schema={
+        "type": "object",
+        "properties": _AGENT_PROPERTIES,
+        "required": [
+            "task_id",
+            "run_id",
+            "executor",
+            "provider",
+            "model",
+            "status",
+            "started_at",
+            "finished_at",
+            "duration_ms",
+            "exit_code",
+            "result_available",
+            "stop_reason",
+            "message",
+        ],
+        "additionalProperties": False,
+    },
+)
+
+TASK_CANCELLED = EventDefinition(
+    name="task.cancelled",
+    description="A real executor task was cancelled before or during execution.",
+    input_schema=_TASK_FILTER_SCHEMA,
+    payload_schema={
+        "type": "object",
+        "properties": _AGENT_PROPERTIES,
+        "required": [
+            "task_id",
+            "run_id",
+            "executor",
+            "provider",
+            "model",
+            "status",
+            "started_at",
+            "finished_at",
+            "duration_ms",
+            "exit_code",
+            "result_available",
+            "stop_reason",
+            "message",
+        ],
+        "additionalProperties": False,
+    },
+)
+
+TASK_INTERRUPTED = EventDefinition(
+    name="task.interrupted",
+    description="A task was interrupted by supervisor shutdown, restart, or an unknown process outcome.",
+    input_schema=_TASK_FILTER_SCHEMA,
+    payload_schema={
+        "type": "object",
+        "properties": _AGENT_PROPERTIES,
+        "required": [
+            "task_id",
+            "run_id",
+            "executor",
+            "provider",
+            "model",
+            "status",
+            "started_at",
+            "finished_at",
+            "duration_ms",
+            "exit_code",
+            "result_available",
+            "stop_reason",
+            "message",
+        ],
+        "additionalProperties": False,
+    },
+)
+
+EVENTS: tuple[EventDefinition, ...] = (
+    TASK_COMPLETED,
+    TASK_STARTED,
+    TASK_FAILED,
+    TASK_CANCELLED,
+    TASK_INTERRUPTED,
+)
 _EVENTS_BY_NAME = {event.name: event for event in EVENTS}
 
 

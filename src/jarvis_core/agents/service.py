@@ -1,0 +1,322 @@
+"""MCP-facing control plane for real agent tasks."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ..config import Settings
+from ..db import Database
+from ..errors import (
+    AgentValidationError,
+    ExecutorUnavailable,
+)
+from ..events import EventService
+from ..timeutil import parse_iso, utcnow
+from .opencode import OpenCodeAdapter
+from .publisher import AgentEventPublisher
+from .repository import AgentRepository
+from .util import (
+    PROVIDER_SUBSCRIPTIONS,
+    provider_for_model,
+    read_slice,
+    read_tail,
+    request_fingerprint,
+    resolve_project,
+    subscription_for_model,
+    validate_branch,
+    validate_task_id,
+    validate_variant,
+)
+
+
+class AgentControlService:
+    def __init__(self, settings: Settings, db: Database, events: EventService) -> None:
+        self.settings = settings
+        self.db = db
+        self.events = events
+        self.repository = AgentRepository(db)
+        self.publisher = AgentEventPublisher(db, events, self.repository)
+        self.adapter = OpenCodeAdapter(settings)
+
+    # ------------------------------------------------------------------ catalog
+
+    def list_executors(self) -> dict[str, Any]:
+        states = self.repository.get_executor_states()
+        state = states.get("opencode", {})
+        checked = state.get("checked_at")
+        stale = True
+        if checked:
+            stale = (utcnow() - parse_iso(checked)).total_seconds() > self.settings.agent_stale_after_seconds
+        return {
+            "executors": [
+                {
+                    "name": "opencode",
+                    "kind": "local-cli",
+                    "available": bool(state.get("available")) and not stale,
+                    "version": state.get("version"),
+                    "checked_at": checked,
+                    "supervisor_running": not stale,
+                    "capabilities": self.adapter.describe(),
+                }
+            ]
+        }
+
+    def list_models(self, executor: str = "opencode") -> dict[str, Any]:
+        if executor != "opencode":
+            raise ExecutorUnavailable(f"Unknown executor: {executor}")
+        models = []
+        for model in self.settings.opencode_allowed_models:
+            models.append(
+                {
+                    "id": model,
+                    "provider": provider_for_model(model),
+                    "subscription": subscription_for_model(model),
+                    "executor": "opencode",
+                    "reasoning_parameter": "opencode_model_variant",
+                }
+            )
+        return {"executor": "opencode", "models": models}
+
+    def limits(self) -> dict[str, Any]:
+        states = self.repository.get_executor_states()
+        checked = states.get("opencode", {}).get("checked_at")
+        stale = True
+        if checked:
+            stale = (utcnow() - parse_iso(checked)).total_seconds() > self.settings.agent_stale_after_seconds
+        providers: dict[str, dict[str, Any]] = {}
+        for model in self.settings.opencode_allowed_models:
+            provider = provider_for_model(model)
+            entry = providers.setdefault(
+                provider,
+                {
+                    "provider": provider,
+                    "subscription": PROVIDER_SUBSCRIPTIONS.get(provider),
+                    "models": [],
+                    "limit_status": "not_exposed_by_opencode_cli",
+                    "limits_before": None,
+                    "limits_after": None,
+                    "reset_at": None,
+                },
+            )
+            entry["models"].append(model)
+        projects = self._project_names()
+        active = len(self.repository.list_active())
+        return {
+            "resource_limits": {
+                "cpu_limit": self.settings.agent_cpu_limit,
+                "memory_limit_mb": self.settings.agent_memory_limit_mb,
+                "max_concurrency": self.settings.agent_max_concurrency,
+                "scope": "shared across all executors",
+                "enforcement": [
+                    "systemd MemoryMax/CPUQuota for supervisor unit",
+                    "CPU affinity for child tree",
+                    "RSS supervisor monitor",
+                ],
+            },
+            "timeouts": {
+                "default_seconds": self.settings.agent_default_timeout_seconds,
+                "min_seconds": self.settings.agent_min_timeout_seconds,
+                "max_seconds": self.settings.agent_max_timeout_seconds,
+            },
+            "active_tasks": active,
+            "available_slots": max(0, self.settings.agent_max_concurrency - active),
+            "supervisor_running": not stale,
+            "executor_available": bool(states.get("opencode", {}).get("available")) and not stale,
+            "providers": list(providers.values()),
+            "projects": projects,
+            "models": list(self.settings.opencode_allowed_models),
+        }
+
+    # ------------------------------------------------------------------- tasks
+
+    def start(
+        self,
+        *,
+        project: str,
+        executor: str = "opencode",
+        model: str,
+        prompt: str,
+        reasoning: str | None = None,
+        timeout_seconds: int | None = None,
+        task_id: str | None = None,
+        branch: str | None = None,
+        worktree: str | None = None,
+    ) -> dict[str, Any]:
+        if executor != "opencode":
+            raise ExecutorUnavailable(f"Unknown executor: {executor}")
+        if model not in self.settings.opencode_allowed_models:
+            raise AgentValidationError("model is not in JARVIS_OPENCODE_ALLOWED_MODELS")
+        if not prompt or not prompt.strip():
+            raise AgentValidationError("prompt must not be empty")
+        if len(prompt.encode("utf-8")) > 64 * 1024:
+            raise AgentValidationError("prompt exceeds 64 KiB")
+        timeout = timeout_seconds if timeout_seconds is not None else self.settings.agent_default_timeout_seconds
+        if not self.settings.agent_min_timeout_seconds <= timeout <= self.settings.agent_max_timeout_seconds:
+            raise AgentValidationError("timeout_seconds is outside the configured range")
+        if reasoning:
+            reasoning = validate_variant(reasoning)
+        if branch:
+            branch = validate_branch(branch)
+        if worktree and (not worktree.replace("-", "").replace("_", "").isalnum() or len(worktree) > 64):
+            raise AgentValidationError("worktree label must be alphanumeric, '-' or '_' and <=64 chars")
+        project_path = resolve_project(self.settings, project)
+        task_id = validate_task_id(task_id) if task_id else "agent_" + uuid.uuid4().hex[:20]
+        provider = provider_for_model(model)
+        subscription = subscription_for_model(model)
+        fingerprint = request_fingerprint(
+            {
+                "project": project,
+                "executor": executor,
+                "model": model,
+                "reasoning": reasoning,
+                "prompt": prompt,
+                "timeout_seconds": timeout,
+                "branch": branch,
+                "worktree": worktree,
+            }
+        )
+        row, created = self.repository.create(
+            task_id=task_id,
+            run_id="run_" + uuid.uuid4().hex[:20],
+            request_hash=fingerprint,
+            project=project,
+            project_path=str(project_path),
+            executor=executor,
+            provider=provider,
+            model=model,
+            reasoning=reasoning,
+            subscription=subscription,
+            prompt=prompt,
+            timeout_seconds=timeout,
+            branch=branch,
+            worktree=worktree,
+        )
+        view = self._view(row)
+        view["idempotent"] = not created
+        view["created"] = created
+        return view
+
+    def status(self, task_id: str) -> dict[str, Any]:
+        row = self.repository.get(task_id)
+        view = self._view(row)
+        heartbeat = row.get("heartbeat_at")
+        if heartbeat:
+            view["heartbeat_age_seconds"] = round((utcnow() - parse_iso(heartbeat)).total_seconds(), 3)
+        else:
+            view["heartbeat_age_seconds"] = None
+        return view
+
+    def active(self) -> dict[str, Any]:
+        return {"tasks": [self._view(row) for row in self.repository.list_active()]}
+
+    def result(self, task_id: str, *, max_chars: int = 12000) -> dict[str, Any]:
+        row = self.repository.get(task_id)
+        view = self._view(row)
+        max_chars = max(256, min(max_chars, 64 * 1024))
+        summary = row.get("result_summary") or ""
+        if not summary and row.get("stdout_path"):
+            summary = read_tail(Path(row["stdout_path"]), max_chars)
+        artifacts = []
+        if row.get("artifact_dir"):
+            try:
+                root = Path(row["artifact_dir"]).resolve()
+                root.relative_to(self.settings.resolved_artifacts_root.resolve())
+                if root.exists():
+                    for item in sorted(root.iterdir()):
+                        if item.is_file():
+                            artifacts.append({"name": item.name, "bytes": item.stat().st_size})
+            except (OSError, ValueError):
+                pass
+        return {
+            **view,
+            "result_available": bool(row["result_available"]),
+            "result": summary[:max_chars] if summary else None,
+            "artifacts": artifacts,
+            "log_available": bool(row.get("stdout_path") or row.get("stderr_path")),
+            "session_export_available": bool(row.get("session_export_path")),
+        }
+
+    def log(
+        self,
+        task_id: str,
+        *,
+        stream: str = "stdout",
+        offset: int = 0,
+        limit: int = 16384,
+    ) -> dict[str, Any]:
+        row = self.repository.get(task_id)
+        if stream not in {"stdout", "stderr"}:
+            raise AgentValidationError("stream must be stdout or stderr")
+        path_value = row.get(f"{stream}_path")
+        if not path_value:
+            return {"task_id": task_id, "stream": stream, "text": "", "next_offset": 0, "has_more": False}
+        path = Path(path_value).resolve()
+        root = self.settings.resolved_artifacts_root.resolve()
+        try:
+            path.relative_to(root)
+        except ValueError as exc:
+            raise AgentValidationError("log path is outside the artifacts root") from exc
+        limit = max(1, min(limit, 64 * 1024))
+        text, next_offset, has_more = read_slice(path, offset=max(0, offset), limit=limit)
+        return {
+            "task_id": task_id,
+            "stream": stream,
+            "text": text,
+            "next_offset": next_offset,
+            "has_more": has_more,
+        }
+
+    def cancel(self, task_id: str) -> dict[str, Any]:
+        row = self.repository.request_cancel(task_id)
+        if row["status"] == "cancelled" and not row["terminal_event_emitted"]:
+            self.publisher.emit_terminal(row)
+        return self._view(row)
+
+    # ----------------------------------------------------------------- internals
+
+    def _project_names(self) -> list[str]:
+        root = self.settings.resolved_projects_root
+        if root is None or not root.exists():
+            return []
+        names = []
+        try:
+            for item in sorted(root.iterdir()):
+                if item.is_dir() and not item.name.startswith("."):
+                    names.append(item.name)
+        except OSError:
+            return []
+        return names
+
+    def _view(self, row: dict[str, Any]) -> dict[str, Any]:
+        metrics = {}
+        if row.get("metrics_json"):
+            try:
+                metrics = json.loads(row["metrics_json"])
+            except ValueError:
+                metrics = {}
+        return {
+            "task_id": row["id"],
+            "run_id": row["run_id"],
+            "project": row["project"],
+            "executor": row["executor"],
+            "provider": row["provider"],
+            "subscription": row["subscription"],
+            "model": row["model"],
+            "reasoning": row["reasoning"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "duration_ms": metrics.get("duration_ms"),
+            "session_id": row["session_id"],
+            "exit_code": row["exit_code"],
+            "stop_reason": row["stop_reason"],
+            "result_available": bool(row["result_available"]),
+            "cancel_requested": bool(row["cancel_requested"]),
+            "attempts": row["attempts"],
+            "metrics": metrics,
+            "error": row["error"],
+        }

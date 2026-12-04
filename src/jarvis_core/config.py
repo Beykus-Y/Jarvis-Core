@@ -7,6 +7,7 @@ TLS reverse proxy and must use OAuth; public URLs without OAuth are rejected.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -75,6 +76,24 @@ class Settings:
     oauth_login_window_seconds: int = 300
     trust_proxy_headers: bool = False
     allow_loopback_http_webhooks: bool = False
+    projects_root: Path | None = None
+    worktrees_root: Path | None = None
+    artifacts_root: Path | None = None
+    opencode_binary: str = "opencode"
+    opencode_allowed_models: tuple[str, ...] = ("opencode/deepseek-v4.1-flash-free",)
+    agent_max_concurrency: int = 1
+    agent_cpu_limit: int = 2
+    agent_memory_limit_mb: int = 2048
+    agent_default_timeout_seconds: int = 1800
+    agent_min_timeout_seconds: int = 10
+    agent_max_timeout_seconds: int = 7200
+    agent_heartbeat_seconds: int = 2
+    agent_stale_after_seconds: int = 30
+    agent_cancel_grace_seconds: int = 10
+    agent_export_session: bool = True
+    agent_session_export_timeout_seconds: int = 20
+    agent_log_tail_bytes: int = 32 * 1024
+    supervisor_poll_seconds: float = 0.5
     callback_verification_ttl_seconds: int = 600
     callback_challenge_ttl_seconds: int = 300
     subscription_default_ttl_seconds: int = 3600
@@ -109,6 +128,22 @@ class Settings:
             raise ConfigurationError("A non-loopback public URL requires OAuth authorization")
         if self.auth_mode == "oauth" and not self.oauth_password_hash:
             raise ConfigurationError("OAuth mode requires JARVIS_OAUTH_PASSWORD_HASH")
+        if not self.opencode_allowed_models:
+            raise ConfigurationError("At least one allowed OpenCode model is required")
+        model_pattern = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+        for model in self.opencode_allowed_models:
+            if not model_pattern.fullmatch(model):
+                raise ConfigurationError(f"Invalid allowed OpenCode model: {model!r}")
+        if self.agent_max_concurrency < 1:
+            raise ConfigurationError("agent_max_concurrency must be at least 1")
+        if self.agent_cpu_limit < 1 or self.agent_memory_limit_mb < 128:
+            raise ConfigurationError("Agent CPU/memory limits are invalid")
+        if not 1 <= self.agent_min_timeout_seconds <= self.agent_default_timeout_seconds:
+            raise ConfigurationError("Agent timeout defaults are invalid")
+        if self.agent_default_timeout_seconds > self.agent_max_timeout_seconds:
+            raise ConfigurationError("Agent default timeout exceeds the maximum")
+        if self.agent_heartbeat_seconds < 1 or self.agent_stale_after_seconds <= self.agent_heartbeat_seconds:
+            raise ConfigurationError("Agent heartbeat/stale settings are invalid")
         if self.oauth_access_token_ttl_seconds <= 0 or self.oauth_refresh_token_ttl_seconds <= 0:
             raise ConfigurationError("OAuth token lifetimes must be positive")
         if self.max_subscriptions <= 0:
@@ -125,11 +160,29 @@ class Settings:
             object.__setattr__(self, "db_path", self.data_dir / "jarvis.db")
         else:
             object.__setattr__(self, "db_path", Path(self.db_path).expanduser().resolve())
+        if self.projects_root is not None:
+            object.__setattr__(self, "projects_root", Path(self.projects_root).expanduser().resolve())
+        if self.worktrees_root is not None:
+            object.__setattr__(self, "worktrees_root", Path(self.worktrees_root).expanduser().resolve())
+        if self.artifacts_root is not None:
+            object.__setattr__(self, "artifacts_root", Path(self.artifacts_root).expanduser().resolve())
 
     @property
     def database_path(self) -> Path:
         assert self.db_path is not None
         return self.db_path
+
+    @property
+    def resolved_projects_root(self) -> Path | None:
+        return self.projects_root
+
+    @property
+    def resolved_worktrees_root(self) -> Path:
+        return self.worktrees_root or (self.data_dir / "agent-worktrees")
+
+    @property
+    def resolved_artifacts_root(self) -> Path:
+        return self.artifacts_root or (self.data_dir / "agent-tasks")
 
     @property
     def secret_key_path(self) -> Path:
@@ -171,5 +224,31 @@ class Settings:
             oauth_refresh_token_ttl_seconds=int(os.environ.get("JARVIS_OAUTH_REFRESH_TOKEN_TTL_SECONDS", 30 * 86_400)),
             trust_proxy_headers=_env_bool("JARVIS_TRUST_PROXY_HEADERS", False),
             allow_loopback_http_webhooks=allow_http,
+            projects_root=Path(os.environ["JARVIS_PROJECTS_ROOT"]) if os.environ.get("JARVIS_PROJECTS_ROOT") else None,
+            worktrees_root=Path(os.environ["JARVIS_WORKTREES_ROOT"])
+            if os.environ.get("JARVIS_WORKTREES_ROOT")
+            else None,
+            artifacts_root=Path(os.environ["JARVIS_ARTIFACTS_ROOT"])
+            if os.environ.get("JARVIS_ARTIFACTS_ROOT")
+            else None,
+            opencode_binary=os.environ.get("JARVIS_OPENCODE_BIN", "opencode"),
+            opencode_allowed_models=tuple(
+                model.strip()
+                for model in os.environ.get(
+                    "JARVIS_OPENCODE_ALLOWED_MODELS", "opencode/deepseek-v4.1-flash-free"
+                ).split(",")
+                if model.strip()
+            ),
+            agent_max_concurrency=int(os.environ.get("JARVIS_AGENT_MAX_CONCURRENCY", 1)),
+            agent_cpu_limit=int(os.environ.get("JARVIS_AGENT_CPU_LIMIT", 2)),
+            agent_memory_limit_mb=int(os.environ.get("JARVIS_AGENT_MEMORY_LIMIT_MB", 2048)),
+            agent_min_timeout_seconds=int(os.environ.get("JARVIS_AGENT_MIN_TIMEOUT_SECONDS", 10)),
+            agent_default_timeout_seconds=int(os.environ.get("JARVIS_AGENT_DEFAULT_TIMEOUT_SECONDS", 1800)),
+            agent_max_timeout_seconds=int(os.environ.get("JARVIS_AGENT_MAX_TIMEOUT_SECONDS", 7200)),
+            agent_heartbeat_seconds=int(os.environ.get("JARVIS_AGENT_HEARTBEAT_SECONDS", 2)),
+            agent_stale_after_seconds=int(os.environ.get("JARVIS_AGENT_STALE_AFTER_SECONDS", 30)),
+            agent_cancel_grace_seconds=int(os.environ.get("JARVIS_AGENT_CANCEL_GRACE_SECONDS", 10)),
+            agent_export_session=_env_bool("JARVIS_AGENT_EXPORT_SESSION", True),
+            supervisor_poll_seconds=float(os.environ.get("JARVIS_SUPERVISOR_POLL_SECONDS", 0.5)),
             log_level=os.environ.get("JARVIS_LOG_LEVEL", "INFO").upper(),
         )

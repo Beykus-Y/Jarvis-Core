@@ -5,7 +5,11 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import signal
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -292,3 +296,157 @@ async def subscribe_event(
 
 def make_settings(base: Settings, **changes) -> Settings:
     return replace(base, **changes)
+
+
+class FakeOpenCode:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.path = self.root / "fake-opencode"
+        self.control_path = self.root / "fake-control.json"
+        self.path.write_text(
+            """#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+from pathlib import Path
+control_path = Path(__file__).resolve().with_name("fake-control.json")
+control = json.loads(control_path.read_text()) if control_path.exists() else {}
+if "--version" in sys.argv:
+    print(control.get("version", "fake-opencode 2.4.4-test"))
+    raise SystemExit(0)
+if len(sys.argv) > 1 and sys.argv[1] == "session":
+    sid = sys.argv[3] if len(sys.argv) > 3 else control.get("session_id", "ses_fake_export")
+    print(json.dumps({"id": sid}))
+    raise SystemExit(0)
+if len(sys.argv) > 1 and sys.argv[1] == "run":
+    sid = control.get("session_id", "ses_fake_test")
+    print(json.dumps({"type": "step_start", "sessionID": sid, "part": {"type": "step-start"}}), flush=True)
+    if control.get("child"):
+        child = subprocess.Popen(["sleep", "60"])
+        Path.cwd().joinpath(".fake-child.pid").write_text(str(child.pid))
+    delay = float(control.get("sleep_seconds", 0))
+    if delay:
+        time.sleep(delay)
+    text = control.get("text", "FAKE_RESULT")
+    print(json.dumps({"type": "text", "sessionID": sid, "part": {"type": "text", "text": text}}), flush=True)
+    print(json.dumps({
+        "type": "step_finish", "sessionID": sid,
+        "part": {"type": "step-finish", "reason": "stop", "cost": control.get("cost", 0.01),
+                 "tokens": {"input": control.get("input_tokens", 10),
+                            "output": control.get("output_tokens", 5),
+                            "reasoning": control.get("reasoning_tokens", 2),
+                            "cache": {"read": 3, "write": 1}}}
+    }), flush=True)
+    raise SystemExit(int(control.get("exit_code", 0)))
+print(json.dumps({"error": "unsupported fake command", "argv": sys.argv}))
+raise SystemExit(2)
+"""
+        )
+        os.chmod(self.path, 0o755)
+        self.control_path.write_text("{}")
+
+    def set_control(self, **values) -> None:
+        self.control_path.write_text(json.dumps(values))
+
+
+def make_git_project(root: Path, name: str = "demo") -> Path:
+    project = root / name
+    project.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=project, check=True)
+    (project / "README.md").write_text("# demo\n")
+    subprocess.run(["git", "add", "README.md"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=project, check=True)
+    return project
+
+
+def agent_settings(settings: Settings, fake: FakeOpenCode, project_root: Path) -> Settings:
+    return replace(
+        settings,
+        projects_root=project_root,
+        opencode_binary=str(fake.path),
+        opencode_allowed_models=("opencode/test-model",),
+        agent_min_timeout_seconds=1,
+        agent_default_timeout_seconds=3,
+        agent_max_timeout_seconds=30,
+        agent_heartbeat_seconds=1,
+        agent_stale_after_seconds=10,
+        agent_export_session=False,
+        supervisor_poll_seconds=0.05,
+    )
+
+
+def supervisor_environment(settings: Settings) -> dict[str, str]:
+    home = settings.data_dir / "supervisor-home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": str(home),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "JARVIS_DATA_DIR": str(settings.data_dir),
+        "JARVIS_DB_PATH": str(settings.database_path),
+        "JARVIS_PUBLIC_BASE_URL": settings.public_base_url,
+        "JARVIS_AUTH_MODE": "none",
+        "JARVIS_PROJECTS_ROOT": str(settings.resolved_projects_root),
+        "JARVIS_WORKTREES_ROOT": str(settings.resolved_worktrees_root),
+        "JARVIS_ARTIFACTS_ROOT": str(settings.resolved_artifacts_root),
+        "JARVIS_OPENCODE_BIN": settings.opencode_binary,
+        "JARVIS_OPENCODE_ALLOWED_MODELS": ",".join(settings.opencode_allowed_models),
+        "JARVIS_AGENT_MIN_TIMEOUT_SECONDS": str(settings.agent_min_timeout_seconds),
+        "JARVIS_AGENT_DEFAULT_TIMEOUT_SECONDS": str(settings.agent_default_timeout_seconds),
+        "JARVIS_AGENT_MAX_TIMEOUT_SECONDS": str(settings.agent_max_timeout_seconds),
+        "JARVIS_AGENT_HEARTBEAT_SECONDS": str(settings.agent_heartbeat_seconds),
+        "JARVIS_AGENT_STALE_AFTER_SECONDS": str(settings.agent_stale_after_seconds),
+        "JARVIS_AGENT_EXPORT_SESSION": "0",
+        "JARVIS_SUPERVISOR_POLL_SECONDS": str(settings.supervisor_poll_seconds),
+        "JARVIS_ALLOW_LOOPBACK_HTTP_WEBHOOKS": "1",
+        "JARVIS_LOG_LEVEL": "INFO",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    return env
+
+
+class RunningSupervisor:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.log_path = settings.data_dir / "supervisor-test.log"
+        self._handle = None
+
+    def start(self) -> None:
+        self._handle = subprocess.Popen(
+            [sys.executable, "-m", "jarvis_core.cli", "supervisor"],
+            env=supervisor_environment(self.settings),
+            stdout=self.log_path.open("ab"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    @property
+    def pid(self) -> int:
+        if self._handle is None:
+            raise RuntimeError("supervisor not started")
+        return self._handle.pid
+
+    def alive(self) -> bool:
+        return self._handle is not None and self._handle.poll() is None
+
+    def stop(self, *, force: bool = False) -> None:
+        if self._handle is None:
+            return
+        if self._handle.poll() is None:
+            os.killpg(self._handle.pid, signal.SIGKILL if force else signal.SIGTERM)
+            try:
+                self._handle.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self._handle.pid, signal.SIGKILL)
+                self._handle.wait(timeout=5)
+        self._handle = None
+
+    def crash_supervisor_only(self) -> None:
+        """Kill the supervisor process without killing its child process group."""
+
+        if self._handle is None:
+            raise RuntimeError("supervisor not started")
+        os.kill(self._handle.pid, signal.SIGKILL)
+        self._handle.wait(timeout=10)
+        self._handle = None

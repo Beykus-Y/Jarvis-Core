@@ -1,0 +1,349 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from pathlib import Path
+
+import httpx2
+import pytest
+from conftest import (
+    CallbackReceiver,
+    FakeOpenCode,
+    RunningSupervisor,
+    agent_settings,
+    make_git_project,
+    subscribe_event,
+    wait_for,
+)
+from mcp import Client
+
+from jarvis_core.agents.supervisor import AgentSupervisor
+from jarvis_core.runtime import JarvisRuntime
+
+
+async def wait_status(service, task_id: str, statuses: set[str], timeout: float = 15):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            view = service.status(task_id)
+        except Exception:  # noqa: BLE001
+            await asyncio.sleep(0.05)
+            continue
+        if view["status"] in statuses:
+            return view
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"task {task_id} did not reach {statuses}")
+
+
+@pytest.fixture
+def fake_opencode(tmp_path: Path) -> FakeOpenCode:
+    return FakeOpenCode(tmp_path / "fake-bin")
+
+
+@pytest.fixture
+def project_root(tmp_path: Path) -> Path:
+    root = tmp_path / "projects"
+    make_git_project(root, "demo")
+    return root
+
+
+@pytest.fixture
+def agent_cfg(settings, fake_opencode: FakeOpenCode, project_root: Path):
+    return agent_settings(settings, fake_opencode, project_root)
+
+
+@pytest.mark.asyncio
+async def test_agent_task_completes_worktree_metrics_and_events(agent_cfg, fake_opencode: FakeOpenCode):
+    fake_opencode.set_control(
+        text="AGENT RESULT", input_tokens=11, output_tokens=7, reasoning_tokens=3, cost=0.02, sleep_seconds=0.25
+    )
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Implement the test change.",
+            timeout_seconds=5,
+            branch="jarvis/test-branch",
+        )
+        view = await wait_status(runtime.agents, task["task_id"], {"completed", "failed", "interrupted"})
+        assert view["status"] == "completed", view
+        assert view["session_id"] == "ses_fake_test"
+        assert view["result_available"] is True
+        assert view["metrics"]["usage"]["input_tokens"] == 11
+        assert view["metrics"]["usage"]["output_tokens"] == 7
+        assert view["metrics"]["usage"]["reasoning_tokens"] == 3
+        assert view["metrics"]["usage"]["cost_usd"] == pytest.approx(0.02)
+        assert view["metrics"]["resource_usage"]["ram_peak_bytes"] is not None
+        assert view["exit_code"] == 0
+
+        result = runtime.agents.result(task["task_id"])
+        assert "AGENT RESULT" in result["result"]
+        assert result["result_available"] is True
+        assert result["artifacts"]
+
+        row = runtime.db.fetchone("SELECT * FROM agent_tasks WHERE id=?", (task["task_id"],))
+        workdir = Path(row["workdir"])
+        assert workdir.is_dir()
+        assert workdir.is_relative_to(agent_cfg.resolved_worktrees_root)
+        branch = subprocess.run(
+            ["git", "-C", str(workdir), "branch", "--show-current"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert branch == "jarvis/test-branch"
+
+        events = {
+            row["name"]
+            for row in runtime.db.fetchall(
+                "SELECT name FROM event_occurrences WHERE data_json LIKE ?", (f"%{task['task_id']}%",)
+            )
+        }
+        assert "task.started" in events
+        assert "task.completed" in events
+    finally:
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=15)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_agent_timeout_is_persisted_and_process_is_gone(agent_cfg, fake_opencode: FakeOpenCode):
+    fake_opencode.set_control(text="SHOULD NOT FINISH", sleep_seconds=30)
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Sleep forever.",
+            timeout_seconds=1,
+        )
+        view = await wait_status(runtime.agents, task["task_id"], {"failed"}, timeout=20)
+        assert view["stop_reason"] == "timeout"
+        assert view["exit_code"] not in (0, None)
+        row = runtime.db.fetchone("SELECT pid FROM agent_tasks WHERE id=?", (task["task_id"],))
+        assert row["pid"]
+        assert not Path(f"/proc/{row['pid']}").exists()
+        failed_events = runtime.db.fetchall(
+            "SELECT data_json FROM event_occurrences WHERE name='task.failed' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        assert len(failed_events) == 1
+        payload = json.loads(failed_events[0]["data_json"])
+        assert payload["stop_reason"] == "timeout"
+        assert payload["status"] == "failed"
+    finally:
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=15)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_marks_cancelled_and_kills_process_tree(agent_cfg, fake_opencode: FakeOpenCode):
+    fake_opencode.set_control(text="SHOULD NOT FINISH", sleep_seconds=30, child=True)
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Spawn a child and wait.",
+            timeout_seconds=30,
+        )
+        await wait_status(runtime.agents, task["task_id"], {"running"})
+        row = runtime.db.fetchone("SELECT workdir FROM agent_tasks WHERE id=?", (task["task_id"],))
+        child_file = Path(row["workdir"]) / ".fake-child.pid"
+        deadline = asyncio.get_running_loop().time() + 10
+        while not child_file.exists() and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        child_pid = int(child_file.read_text())
+        assert Path(f"/proc/{child_pid}").exists()
+        runtime.agents.cancel(task["task_id"])
+        view = await wait_status(runtime.agents, task["task_id"], {"cancelled"}, timeout=20)
+        assert view["stop_reason"] == "cancelled"
+        await asyncio.sleep(0.3)
+        assert not Path(f"/proc/{child_pid}").exists()
+        cancelled_events = runtime.db.fetchall(
+            "SELECT data_json FROM event_occurrences WHERE name='task.cancelled' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        assert len(cancelled_events) == 1
+        assert json.loads(cancelled_events[0]["data_json"])["stop_reason"] == "cancelled"
+    finally:
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=15)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_subprocess_supervisor_delivers_native_completion_webhook(
+    agent_cfg, fake_opencode: FakeOpenCode, server_factory
+):
+    fake_opencode.set_control(text="SUBPROCESS RESULT")
+    receiver = CallbackReceiver()
+    supervisor = RunningSupervisor(agent_cfg)
+    try:
+        server = server_factory(agent_cfg)
+        supervisor.start()
+        await wait_for(lambda: (agent_cfg.data_dir / "supervisor.lock").exists() or None, timeout=10)
+        await asyncio.sleep(0.5)
+        async with httpx2.AsyncClient() as http:
+            response = await subscribe_event(http, server.url, receiver.url, request_id=1)
+            assert response.status_code == 200, response.text
+        async with Client(server.url) as client:
+            task = (
+                await client.call_tool(
+                    "start_agent_task",
+                    {
+                        "project": "demo",
+                        "model": "opencode/test-model",
+                        "prompt": "Return a result.",
+                        "timeout_seconds": 10,
+                    },
+                )
+            ).structured_content
+        assert task["status"] == "queued"
+        delivered = await wait_for(lambda: receiver.events or None, timeout=20)
+        payload = delivered[0]["payload"]
+        assert payload["name"] == "task.completed"
+        assert payload["data"]["task_id"] == task["task_id"]
+        assert payload["data"]["executor"] == "opencode"
+        assert payload["data"]["model"] == "opencode/test-model"
+        assert delivered[0]["signature_valid"] is True
+        async with Client(server.url) as client:
+            result = (await client.call_tool("get_agent_task_result", {"task_id": task["task_id"]})).structured_content
+        assert result["result_available"] is True
+        assert "SUBPROCESS RESULT" in result["result"]
+    finally:
+        supervisor.stop()
+        receiver.close()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_crash_recovery_marks_interrupted_without_retry(agent_cfg, fake_opencode: FakeOpenCode):
+    fake_opencode.set_control(text="CRASH", sleep_seconds=30, child=True)
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = RunningSupervisor(agent_cfg)
+    restarted = None
+    try:
+        supervisor.start()
+        await asyncio.sleep(0.5)
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Wait for crash recovery.",
+            timeout_seconds=30,
+        )
+        await wait_status(runtime.agents, task["task_id"], {"running"})
+        row = runtime.db.fetchone("SELECT workdir, pgid FROM agent_tasks WHERE id=?", (task["task_id"],))
+        child_file = Path(row["workdir"]) / ".fake-child.pid"
+        deadline = asyncio.get_running_loop().time() + 10
+        while not child_file.exists() and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        child_pid = int(child_file.read_text())
+        supervisor.crash_supervisor_only()
+        await asyncio.sleep(0.2)
+        assert Path(f"/proc/{child_pid}").exists()
+
+        restarted = RunningSupervisor(agent_cfg)
+        restarted.start()
+        view = await wait_status(runtime.agents, task["task_id"], {"interrupted"}, timeout=20)
+        assert view["stop_reason"] == "supervisor_restart"
+        assert view["attempts"] == 1
+        await asyncio.sleep(0.5)
+        assert not Path(f"/proc/{child_pid}").exists()
+        terminal_events = runtime.db.scalar(
+            "SELECT COUNT(*) FROM event_occurrences WHERE name='task.interrupted' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        assert terminal_events == 1
+    finally:
+        if restarted is not None:
+            restarted.stop()
+        supervisor.stop()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_start_idempotency_and_separate_provider_limits(agent_cfg):
+    from dataclasses import replace
+
+    from jarvis_core.errors import AgentTaskConflict
+
+    cfg = replace(
+        agent_cfg,
+        opencode_allowed_models=("opencode/test-model", "opencode-go/other-model"),
+    )
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    try:
+        first = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="idempotent task",
+            task_id="agent_fixed",
+        )
+        assert first["created"] is True
+        second = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="idempotent task",
+            task_id="agent_fixed",
+        )
+        assert second["created"] is False
+        assert second["run_id"] == first["run_id"]
+        assert runtime.db.scalar("SELECT COUNT(*) FROM agent_tasks") == 1
+        with pytest.raises(AgentTaskConflict):
+            runtime.agents.start(
+                project="demo",
+                model="opencode/test-model",
+                prompt="different task",
+                task_id="agent_fixed",
+            )
+        limits = runtime.agents.limits()
+        providers = {entry["provider"]: entry for entry in limits["providers"]}
+        assert set(providers) == {"opencode", "opencode-go"}
+        assert providers["opencode"]["models"] == ["opencode/test-model"]
+        assert providers["opencode-go"]["models"] == ["opencode-go/other-model"]
+        assert limits["resource_limits"]["max_concurrency"] == 1
+        assert limits["active_tasks"] == 1
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_parallel_tasks_complete_without_event_loss(agent_cfg, fake_opencode: FakeOpenCode):
+    from dataclasses import replace
+
+    cfg = replace(agent_cfg, agent_max_concurrency=2)
+    fake_opencode.set_control(text="PARALLEL OK", sleep_seconds=0.3)
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
+    try:
+        first = runtime.agents.start(project="demo", model="opencode/test-model", prompt="first", timeout_seconds=5)
+        second = runtime.agents.start(project="demo", model="opencode/test-model", prompt="second", timeout_seconds=5)
+        await wait_status(runtime.agents, first["task_id"], {"completed"}, timeout=20)
+        await wait_status(runtime.agents, second["task_id"], {"completed"}, timeout=20)
+        for task in (first, second):
+            count = runtime.db.scalar(
+                "SELECT COUNT(*) FROM event_occurrences WHERE name='task.completed' AND data_json LIKE ?",
+                (f"%{task['task_id']}%",),
+            )
+            assert count == 1
+    finally:
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=20)
+        await runtime.stop()

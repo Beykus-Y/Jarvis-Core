@@ -1,0 +1,184 @@
+"""MCP tools for the real executor control plane."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import ToolAnnotations
+
+from ..auth import READ_SCOPE, WRITE_SCOPE
+from ..errors import (
+    AgentTaskConflict,
+    AgentTaskNotFound,
+    AgentValidationError,
+    ExecutorUnavailable,
+    ProjectNotAllowed,
+)
+from ..runtime import JarvisRuntime
+from ..server import require_tool_scope
+
+READ_ONLY = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+WRITE_SAFE = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
+
+
+def _meta(runtime: JarvisRuntime, scopes: list[str]) -> dict[str, Any]:
+    if runtime.settings.auth_mode == "oauth":
+        return {"securitySchemes": [{"type": "oauth2", "scopes": scopes}]}
+    return {"securitySchemes": [{"type": "noauth"}]}
+
+
+def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
+    read_meta = _meta(runtime, [READ_SCOPE])
+    write_meta = _meta(runtime, [READ_SCOPE, WRITE_SCOPE])
+    service = runtime.agents
+
+    @mcp.tool(
+        title="List agent executors",
+        description="List configured local executors, their availability, version, and capabilities. Read-only.",
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def list_agent_executors() -> dict[str, Any]:
+        return service.list_executors()
+
+    @mcp.tool(
+        title="List allowed agent models",
+        description=(
+            "List exact provider/model identifiers allowed for the OpenCode executor. "
+            "Provider and subscription limits are reported separately. Read-only."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def list_agent_models(executor: str = "opencode") -> dict[str, Any]:
+        try:
+            return service.list_models(executor)
+        except ExecutorUnavailable as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        title="Start a real agent task",
+        description=(
+            "Queue a real executor task in the independent supervisor and return immediately. "
+            "Only allowlisted projects and exact allowlisted models are accepted. The task runs "
+            "in an isolated git worktree; large logs/results are retrieved separately. Write operation."
+        ),
+        annotations=WRITE_SAFE,
+        meta=write_meta,
+    )
+    async def start_agent_task(
+        project: str,
+        model: str,
+        prompt: str,
+        executor: str = "opencode",
+        reasoning: str | None = None,
+        timeout_seconds: int | None = None,
+        task_id: str | None = None,
+        branch: str | None = None,
+        worktree: str | None = None,
+    ) -> dict[str, Any]:
+        require_tool_scope(WRITE_SCOPE)
+        try:
+            return service.start(
+                project=project,
+                executor=executor,
+                model=model,
+                prompt=prompt,
+                reasoning=reasoning,
+                timeout_seconds=timeout_seconds,
+                task_id=task_id,
+                branch=branch,
+                worktree=worktree,
+            )
+        except (AgentValidationError, AgentTaskConflict, ExecutorUnavailable, ProjectNotAllowed) as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        title="Get agent task status",
+        description="Return status, heartbeat, stable IDs, stop reason, and technical metrics for a task. Read-only.",
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_agent_task_status(task_id: str) -> dict[str, Any]:
+        try:
+            return service.status(task_id)
+        except (AgentValidationError, AgentTaskNotFound) as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        title="Get agent task result",
+        description=(
+            "Return the task result summary, artifact inventory, session ID, and metrics. "
+            "Full logs are requested with get_agent_task_log. Read-only."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_agent_task_result(task_id: str, max_chars: int = 12000) -> dict[str, Any]:
+        try:
+            return service.result(task_id, max_chars=max_chars)
+        except (AgentValidationError, AgentTaskNotFound) as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        title="Get agent task log chunk",
+        description="Read a bounded chunk of stdout or stderr for a task. Read-only.",
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_agent_task_log(
+        task_id: str,
+        stream: str = "stdout",
+        offset: int = 0,
+        limit: int = 16384,
+    ) -> dict[str, Any]:
+        try:
+            return service.log(task_id, stream=stream, offset=offset, limit=limit)
+        except (AgentValidationError, AgentTaskNotFound) as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        title="Cancel agent task",
+        description="Request cancellation. The supervisor terminates the whole process tree. Write operation.",
+        annotations=WRITE_SAFE,
+        meta=write_meta,
+    )
+    async def cancel_agent_task(task_id: str) -> dict[str, Any]:
+        require_tool_scope(WRITE_SCOPE)
+        try:
+            return service.cancel(task_id)
+        except (AgentValidationError, AgentTaskNotFound) as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        title="List active agent tasks",
+        description="List queued, starting, and running real executor tasks. Read-only.",
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def list_active_agent_tasks() -> dict[str, Any]:
+        return service.active()
+
+    @mcp.tool(
+        title="Get agent execution limits",
+        description=(
+            "Return shared CPU/RAM/concurrency limits, timeout bounds, allowed projects/models, "
+            "and per-provider status. Provider quotas are never merged. Read-only."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_agent_limits() -> dict[str, Any]:
+        return service.limits()
