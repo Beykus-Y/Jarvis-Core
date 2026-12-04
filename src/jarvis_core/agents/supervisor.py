@@ -63,6 +63,8 @@ class AgentSupervisor:
         self._lock_handle = None
         self._monitor_task: asyncio.Task[None] | None = None
         self._last_state_update = 0.0
+        self._last_models_update = 0.0
+        self._available_models: list[str] | None = None
 
     # --------------------------------------------------------------------- lifecycle
 
@@ -159,13 +161,15 @@ class AgentSupervisor:
         for row in self.repository.list_unfinished():
             task_id = row["id"]
             pgid = row.get("pgid")
-            if pgid:
+            if pgid and self._looks_like_our_process(int(pgid)):
                 try:
                     os.killpg(int(pgid), signal.SIGTERM)
                     await asyncio.sleep(0.2)
                     os.killpg(int(pgid), signal.SIGKILL)
                 except (ProcessLookupError, OSError):
                     pass
+            elif pgid:
+                logger.warning("Skipping orphan kill for unknown process group %s", pgid)
             metrics = self._stored_metrics(row)
             metrics["interrupted_by"] = "supervisor_restart"
             finished_at = isoformat(utcnow())
@@ -199,6 +203,13 @@ class AgentSupervisor:
         for row in self.repository.list_terminal_event_backlog():
             self.publisher.emit_terminal(row)
 
+    def _looks_like_our_process(self, pgid: int) -> bool:
+        try:
+            cmdline = Path(f"/proc/{pgid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            return False
+        return "opencode" in cmdline or Path(self.adapter.binary).name in cmdline
+
     @staticmethod
     def _stored_metrics(row: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -231,7 +242,11 @@ class AgentSupervisor:
 
     async def _update_executor_state(self) -> None:
         version, available, error = await asyncio.to_thread(self.adapter.version)
+        if time.monotonic() - self._last_models_update > 60:
+            self._available_models = await asyncio.to_thread(self.adapter.available_models)
+            self._last_models_update = time.monotonic()
         details = self.adapter.describe()
+        details["available_models"] = self._available_models
         if error:
             details["error"] = error
         self.repository.set_executor_state(
@@ -324,19 +339,24 @@ class AgentSupervisor:
             with suppress(OSError):
                 pgid = os.getpgid(process.pid)
             self.governor.apply_affinity(process.pid)
-            tracker = ProcessTracker(process.pid)
-            self._trackers[task_id] = tracker
-            tracker.observe()
             started_at = isoformat(utcnow())
-            session_id = await self._wait_for_session(stdout_path, process)
-            running = self.repository.mark_running(
+            # Persist PID/PGID immediately after spawn so a supervisor crash
+            # cannot leave an unowned process that recovery cannot identify.
+            self.repository.mark_running(
                 task_id,
                 workdir=str(workdir),
-                session_id=session_id,
+                session_id=None,
                 pid=process.pid,
                 pgid=pgid,
                 started_at=started_at,
             )
+            tracker = ProcessTracker(process.pid)
+            self._trackers[task_id] = tracker
+            tracker.observe()
+            session_id = await self._wait_for_session(stdout_path, process)
+            if session_id:
+                self.repository.set_session_id(task_id, session_id)
+            running = self.repository.get(task_id)
             self.publisher.emit_started(running)
             tracker.observe()
             deadline = active_started + int(task["timeout_seconds"])
@@ -472,6 +492,8 @@ class AgentSupervisor:
                 await self._terminate(process, pgid)
             raise
         except Exception as exc:  # noqa: BLE001 - always persist a terminal state
+            if process is not None and process.poll() is None:
+                await self._terminate(process, pgid)
             logger.exception("Agent task crashed in supervisor: %s", task_id)
             finished_at = isoformat(utcnow())
             await self._finish_without_process(

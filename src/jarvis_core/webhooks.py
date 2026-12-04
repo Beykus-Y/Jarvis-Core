@@ -89,7 +89,7 @@ class WebhookPolicy:
     """Resolve and validate callback destinations immediately before use.
 
     All resolved addresses must be public. Loopback HTTP is accepted only when
-    the operator explicitly enabled the Stage 0.1 development flag.
+    the operator explicitly enabled the development flag.
     """
 
     def __init__(self, *, allow_loopback_http: bool = False, resolver=None) -> None:

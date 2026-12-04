@@ -116,7 +116,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         return {
             "name": "jarvis-core",
             "version": __version__,
-            "description": "Local MCP server for safe agent orchestration and MCP Events.",
+            "description": "Local execution layer for allowed agents, with MCP Events and structured technical metrics.",
             "protocol_versions": {
                 "latest": MODERN_PROTOCOL_VERSIONS[-1],
                 "modern": list(MODERN_PROTOCOL_VERSIONS),
@@ -176,7 +176,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         description=(
             "Register a safe simulated task that completes after a short delay and emits a "
             "task.completed MCP event. No AI model, shell, file, or network action is executed. "
-            "This is the only write operation exposed in stage 0.1."
+            "Simulation only; real agents use start_agent_task."
         ),
         annotations=WRITE_SAFE,
         meta=write_meta,

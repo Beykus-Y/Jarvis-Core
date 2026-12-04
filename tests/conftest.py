@@ -276,6 +276,7 @@ async def subscribe_event(
     url: str,
     callback_url: str,
     *,
+    name: str = "task.completed",
     arguments: dict[str, Any] | None = None,
     secret: str = TEST_SECRET,
     ttl_ms: int | None = 60_000,
@@ -283,7 +284,7 @@ async def subscribe_event(
     modern: bool = True,
 ) -> httpx2.Response:
     params = {
-        "name": "task.completed",
+        "name": name,
         "arguments": arguments or {},
         "delivery": {"mode": "webhook", "url": callback_url, "secret": secret},
     }

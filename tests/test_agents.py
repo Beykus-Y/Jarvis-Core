@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import httpx2
+import jsonschema
 import pytest
 from conftest import (
     CallbackReceiver,
@@ -19,7 +20,14 @@ from conftest import (
 from mcp import Client
 
 from jarvis_core.agents.supervisor import AgentSupervisor
+from jarvis_core.events import get_event_definition
 from jarvis_core.runtime import JarvisRuntime
+
+
+def validate_event(name: str, payload: dict) -> None:
+    definition = get_event_definition(name)
+    assert definition is not None
+    jsonschema.Draft202012Validator(definition.payload_schema).validate(payload)
 
 
 async def wait_status(service, task_id: str, statuses: set[str], timeout: float = 15):
@@ -138,6 +146,7 @@ async def test_agent_timeout_is_persisted_and_process_is_gone(agent_cfg, fake_op
         )
         assert len(failed_events) == 1
         payload = json.loads(failed_events[0]["data_json"])
+        validate_event("task.failed", payload)
         assert payload["stop_reason"] == "timeout"
         assert payload["status"] == "failed"
     finally:
@@ -178,7 +187,9 @@ async def test_cancel_marks_cancelled_and_kills_process_tree(agent_cfg, fake_ope
             (f"%{task['task_id']}%",),
         )
         assert len(cancelled_events) == 1
-        assert json.loads(cancelled_events[0]["data_json"])["stop_reason"] == "cancelled"
+        cancelled_payload = json.loads(cancelled_events[0]["data_json"])
+        validate_event("task.cancelled", cancelled_payload)
+        assert cancelled_payload["stop_reason"] == "cancelled"
     finally:
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=15)
@@ -200,6 +211,8 @@ async def test_subprocess_supervisor_delivers_native_completion_webhook(
         async with httpx2.AsyncClient() as http:
             response = await subscribe_event(http, server.url, receiver.url, request_id=1)
             assert response.status_code == 200, response.text
+            started_sub = await subscribe_event(http, server.url, receiver.url, name="task.started", request_id=2)
+            assert started_sub.status_code == 200, started_sub.text
         async with Client(server.url) as client:
             task = (
                 await client.call_tool(
@@ -213,13 +226,18 @@ async def test_subprocess_supervisor_delivers_native_completion_webhook(
                 )
             ).structured_content
         assert task["status"] == "queued"
-        delivered = await wait_for(lambda: receiver.events or None, timeout=20)
-        payload = delivered[0]["payload"]
+        delivered = await wait_for(
+            lambda: next((e for e in receiver.events if e["payload"]["name"] == "task.completed"), None),
+            timeout=20,
+        )
+        payload = delivered["payload"]
         assert payload["name"] == "task.completed"
         assert payload["data"]["task_id"] == task["task_id"]
         assert payload["data"]["executor"] == "opencode"
         assert payload["data"]["model"] == "opencode/test-model"
-        assert delivered[0]["signature_valid"] is True
+        assert delivered["signature_valid"] is True
+        names = {event["payload"]["name"] for event in receiver.events}
+        assert {"task.started", "task.completed"} <= names
         async with Client(server.url) as client:
             result = (await client.call_tool("get_agent_task_result", {"task_id": task["task_id"]})).structured_content
         assert result["result_available"] is True
@@ -268,6 +286,11 @@ async def test_supervisor_crash_recovery_marks_interrupted_without_retry(agent_c
             (f"%{task['task_id']}%",),
         )
         assert terminal_events == 1
+        interrupted = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.interrupted' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        validate_event("task.interrupted", json.loads(interrupted["data_json"]))
     finally:
         if restarted is not None:
             restarted.stop()
@@ -311,6 +334,8 @@ async def test_start_idempotency_and_separate_provider_limits(agent_cfg):
                 prompt="different task",
                 task_id="agent_fixed",
             )
+        models = runtime.agents.list_models()
+        assert {entry["id"] for entry in models["models"]} == {"opencode/test-model", "opencode-go/other-model"}
         limits = runtime.agents.limits()
         providers = {entry["provider"]: entry for entry in limits["providers"]}
         assert set(providers) == {"opencode", "opencode-go"}
@@ -346,4 +371,28 @@ async def test_parallel_tasks_complete_without_event_loss(agent_cfg, fake_openco
     finally:
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=20)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_graceful_sigterm_marks_interrupted(agent_cfg, fake_opencode: FakeOpenCode):
+    fake_opencode.set_control(text="TERM", sleep_seconds=30)
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = RunningSupervisor(agent_cfg)
+    try:
+        supervisor.start()
+        await asyncio.sleep(0.5)
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Wait for SIGTERM.",
+            timeout_seconds=30,
+        )
+        await wait_status(runtime.agents, task["task_id"], {"running"})
+        supervisor.stop()
+        view = await wait_status(runtime.agents, task["task_id"], {"interrupted"}, timeout=20)
+        assert view["stop_reason"] == "supervisor_shutdown"
+    finally:
+        supervisor.stop()
         await runtime.stop()

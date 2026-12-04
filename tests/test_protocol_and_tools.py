@@ -66,7 +66,7 @@ async def test_modern_client_tools_lifecycle(server):
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"
-        assert ping["version"] == "0.1.0"
+        assert ping["version"] == "0.2.0"
 
         info = (await client.call_tool("get_server_info")).structured_content
         assert info["protocol_versions"]["latest"] == "2026-07-28"

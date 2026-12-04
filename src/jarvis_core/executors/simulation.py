@@ -1,4 +1,4 @@
-"""Safe simulated executor used by stage 0.1 test tasks."""
+"""Safe simulated executor used by test tasks."""
 
 from __future__ import annotations
 

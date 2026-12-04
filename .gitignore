@@ -10,6 +10,9 @@ dist/
 build/
 .jarvis-data/
 data/
+agent-tasks/
+agent-worktrees/
+supervisor.lock
 *.db
 *.db-shm
 *.db-wal

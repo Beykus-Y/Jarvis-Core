@@ -560,11 +560,15 @@ class EventService:
         if self._worker is not None:
             return
         now = utcnow()
+        stale_before = iso_in(-60, now=now)
         with self.db.transaction() as conn:
+            # Another process may be delivering right now. Only reclaim rows
+            # whose lease is clearly stale; this prevents duplicate sends when
+            # the MCP service and supervisor both start workers.
             conn.execute(
                 "UPDATE webhook_deliveries SET status='pending', updated_at=?, last_error='recovered_after_restart' "
-                "WHERE status='delivering'",
-                (isoformat(now),),
+                "WHERE status='delivering' AND updated_at <= ?",
+                (isoformat(now), stale_before),
             )
             conn.execute(
                 "UPDATE subscriptions SET active=0, updated_at=? WHERE active=1 AND expires_at IS NOT NULL AND expires_at <= ?",

@@ -27,11 +27,13 @@ from .server import register_event_methods, register_tools
 logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
-    "Jarvis Core is an MCP server for safe agent orchestration. Use ping to verify availability and "
-    "get_server_info to inspect versions and capabilities. register_test_task creates only a safe "
-    "simulated task; it never runs AI models, shell commands, or file access. Poll get_task_status, "
-    "then read get_task_result when completed. Background updates are available as the "
-    "task.completed MCP event over signed webhooks. Authorization uses OAuth when enabled."
+    "Jarvis Core is the local execution layer; the external Jarvis orchestrator makes model/task decisions. "
+    "Use ping to verify availability and get_server_info to inspect versions and capabilities. "
+    "register_test_task creates only a safe simulated task; it never runs AI models, shell commands, or "
+    "file access. Poll get_task_status, then read get_task_result when completed. Background updates use "
+    "native MCP Events; task.completed is delivered over signed webhooks. Real OpenCode tasks run in a "
+    "separate supervisor process and are inspected with the agent task tools. Authorization uses OAuth "
+    "when enabled."
 )
 
 
@@ -96,7 +98,7 @@ def create_application(settings: Settings) -> JarvisApplication:
         name="jarvis-core",
         title="Jarvis Core",
         version=__version__,
-        description="Local MCP server for safe agent orchestration and MCP Events.",
+        description="Local execution layer for allowed agents, with MCP Events and structured technical metrics.",
         instructions=INSTRUCTIONS,
         lifespan=lifespan,
         log_level=settings.log_level

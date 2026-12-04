@@ -1,6 +1,6 @@
 """Executor adapter contract.
 
-Stage 0.1 ships only a safe simulation adapter. Real provider adapters will
+0.2 ships a safe simulation adapter and the first real OpenCode adapter.
 implement this interface and must declare their capabilities explicitly; no
 provider may be silently substituted for another.
 """

@@ -172,6 +172,24 @@ class OpenCodeAdapter:
             return None, False, (result.stderr or result.stdout).strip()[:300]
         return (result.stdout or result.stderr).strip()[:200] or None, True, None
 
+    def available_models(self) -> list[str] | None:
+        env = child_environment(home=os.environ.get("HOME"))
+        try:
+            result = subprocess.run(
+                [self.binary, "models"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        models = [line.strip() for line in result.stdout.splitlines() if line.strip() and "/" in line]
+        return models or None
+
     def export_session(self, *, session_id: str, workdir: Path, output: Path) -> bool:
         env = child_environment(home=os.environ.get("HOME"))
         try:

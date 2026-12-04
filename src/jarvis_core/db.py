@@ -2,7 +2,7 @@
 
 One process owns one connection. Writes are serialized with an in-process
 lock and a SQLite ``BEGIN IMMEDIATE`` transaction. This is intentional for the
-single-instance Stage 0.1 server; horizontal scaling will require a shared
+single-instance 0.2 server; horizontal scaling will require a shared
 database and a distributed delivery lease.
 """
 

@@ -67,6 +67,9 @@ class AgentControlService:
     def list_models(self, executor: str = "opencode") -> dict[str, Any]:
         if executor != "opencode":
             raise ExecutorUnavailable(f"Unknown executor: {executor}")
+        states = self.repository.get_executor_states()
+        state = states.get("opencode", {})
+        cli_models = (state.get("details") or {}).get("available_models")
         models = []
         for model in self.settings.opencode_allowed_models:
             models.append(
@@ -76,9 +79,14 @@ class AgentControlService:
                     "subscription": subscription_for_model(model),
                     "executor": "opencode",
                     "reasoning_parameter": "opencode_model_variant",
+                    "cli_available": (model in cli_models) if isinstance(cli_models, list) else None,
                 }
             )
-        return {"executor": "opencode", "models": models}
+        return {
+            "executor": "opencode",
+            "models": models,
+            "cli_models_checked_at": state.get("checked_at") if isinstance(cli_models, list) else None,
+        }
 
     def limits(self) -> dict[str, Any]:
         states = self.repository.get_executor_states()
@@ -218,7 +226,12 @@ class AgentControlService:
         max_chars = max(256, min(max_chars, 64 * 1024))
         summary = row.get("result_summary") or ""
         if not summary and row.get("stdout_path"):
-            summary = read_tail(Path(row["stdout_path"]), max_chars)
+            try:
+                stdout_path = Path(row["stdout_path"]).resolve()
+                stdout_path.relative_to(self.settings.resolved_artifacts_root.resolve())
+                summary = read_tail(stdout_path, max_chars)
+            except (OSError, ValueError):
+                summary = ""
         artifacts = []
         if row.get("artifact_dir"):
             try:

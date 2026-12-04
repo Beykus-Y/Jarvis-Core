@@ -20,7 +20,7 @@ def test_json_initialize_capability_is_added():
         "result": {
             "protocolVersion": "2025-11-25",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "jarvis-core", "version": "0.1.0"},
+            "serverInfo": {"name": "jarvis-core", "version": "0.2.0"},
         },
     }
     raw = json.dumps(payload).encode()

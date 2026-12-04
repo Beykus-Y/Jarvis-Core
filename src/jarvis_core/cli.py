@@ -42,13 +42,13 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jarvis-core",
-        description="Localhost-only MCP server for safe agent orchestration (stage 0.1).",
+        description="Localhost-only agent execution layer (0.2).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     serve = subparsers.add_parser("serve", help="Run the Streamable HTTP MCP server")
-    serve.add_argument("--host", default=LOOPBACK_HOST, help="Stage 0.1 permits only 127.0.0.1")
+    serve.add_argument("--host", default=LOOPBACK_HOST, help="Jarvis Core permits only 127.0.0.1")
     serve.add_argument("--port", type=int, default=int(os.environ.get("JARVIS_PORT", DEFAULT_PORT)))
     serve.add_argument("--data-dir", help="State directory (default: ~/.local/share/jarvis-core)")
     serve.add_argument("--db-path", help="SQLite path (default: <data-dir>/jarvis.db)")

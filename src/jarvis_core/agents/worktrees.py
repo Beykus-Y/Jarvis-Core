@@ -47,7 +47,17 @@ class WorktreeManager:
         if worktree_path.exists():
             raise WorktreeError(f"worktree path already exists for task {task_id}")
         worktree_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        argv = ["git", "-C", str(project_path), "worktree", "add", str(worktree_path), "-b", branch_name, "HEAD"]
+        branch_check = subprocess.run(
+            ["git", "-C", str(project_path), "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            cwd=project_path,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+        if branch_check.returncode == 0:
+            argv = ["git", "-C", str(project_path), "worktree", "add", str(worktree_path), branch_name]
+        else:
+            argv = ["git", "-C", str(project_path), "worktree", "add", str(worktree_path), "-b", branch_name, "HEAD"]
         try:
             result = subprocess.run(
                 argv,

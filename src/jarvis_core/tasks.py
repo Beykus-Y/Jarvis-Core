@@ -45,7 +45,7 @@ class TaskService:
             or capabilities.arbitrary_file_access
             or capabilities.outbound_network
         ):
-            raise ValueError("Stage 0.1 permits only bounded simulation executors")
+            raise ValueError("Simulation mode permits only bounded simulation executors")
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stopping = False
 

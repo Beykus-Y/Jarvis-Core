@@ -1,6 +1,6 @@
 """Local and reverse-proxy configuration.
 
-Stage 0.1 binds only to 127.0.0.1. A public deployment is expected behind a
+Jarvis Core binds only to 127.0.0.1. A public deployment is expected behind a
 TLS reverse proxy and must use OAuth; public URLs without OAuth are rejected.
 """
 
