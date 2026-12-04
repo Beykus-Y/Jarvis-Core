@@ -102,10 +102,16 @@ jobs:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Build deterministic offline bundle and install from its wheelhouse
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           test "$(uname -s)" = Linux
           test "$(uname -m)" = x86_64
-          grep -Eq '^VERSION_ID="24\.04(\.[0-9]+)?"$' /etc/os-release
+          python - <<'PY'
+          import platform
+
+          os_release = platform.freedesktop_os_release()
+          if os_release.get("ID") != "ubuntu" or not os_release.get("VERSION_ID", "").startswith("24.04"):
+              raise SystemExit("offline bundle fixture requires Ubuntu 24.04")
+          PY
           test "$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = 3.12
           RUNTIME_PYTHON=/usr/bin/python3
           test -x "$RUNTIME_PYTHON"
