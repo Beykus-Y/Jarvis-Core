@@ -58,8 +58,10 @@ apply approval ticket и binding, связывающий оба с digest исх
 SHA, run и attempt. В тесте эти документы подписаны временным fixture key;
 автоматической подписи, реального owner ticket или разрешения на apply нет.
 Поддерживаемая цель именно этого fixture build: GitHub-hosted Ubuntu 24.04,
-x86_64, CPython 3.12 (`cp312`, `cpython-312-x86_64-linux-gnu`) с system Python
-по `/usr/bin/python3.12`. Это проверенный build/test target, а не утверждение о
+x86_64, CPython 3.12 (`cp312`, `cpython-312-x86_64-linux-gnu`) с командой
+`python3.12` в `PATH`. Offline bundle содержит hash-pinned wheelhouse,
+установленный site-packages и wrappers, которые требуют CPython 3.12 на целевой
+машине. Это проверенный build/test target, а не утверждение о
 совместимости с panel host. Runtime lock отражает зависимости из
 `pyproject.toml`, закрепляет версии и hashes; build-tools lock отдельно
 закрепляет wheel builder и zstd encoder. Оба lock-файла были сгенерированы

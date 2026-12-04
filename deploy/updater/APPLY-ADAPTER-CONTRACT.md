@@ -78,7 +78,8 @@ recommendation to run on the panel host.
 The `package-candidate` job now builds an unsigned `.tar.zst` application tree
 for its documented Ubuntu 24.04 x86_64 / CPython 3.12 fixture target and tests
 offline dependency installation from a hashed wheelhouse. The target has not
-been confirmed against the panel host; this candidate bundle is not a signed
+been confirmed against the panel host; its runtime wrappers require CPython
+3.12 available as `python3.12` in `PATH`. This candidate bundle is not a signed
 release, and its `conclusion=unknown` evidence is not sufficient for
 `ReleaseVerifier`. Operational apply remains unexposed and disabled until an
 owner-signed final manifest/ticket and the actual host compatibility and

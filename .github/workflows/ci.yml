@@ -35,7 +35,7 @@ jobs:
   package-candidate:
     needs: test
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -106,7 +106,7 @@ jobs:
           test "$(uname -s)" = Linux
           test "$(uname -m)" = x86_64
           test "$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = 3.12
-          RUNTIME_PYTHON=/usr/bin/python3.12
+          RUNTIME_PYTHON="$(command -v python3.12)"
           test -x "$RUNTIME_PYTHON"
           "$RUNTIME_PYTHON" -c 'import platform,sys; assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12) and platform.machine() == "x86_64"'
           SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")"
@@ -166,48 +166,55 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/jarvis-core" --help >/dev/null
           cp -a src/jarvis_core "$BUNDLE_ROOT/src/"
           find "$BUNDLE_ROOT/src" -type d -name __pycache__ -prune -exec rm -rf {} +
-          printf 'home = /usr/bin\ninclude-system-site-packages = false\n' > "$VENV/pyvenv.cfg"
+          printf 'home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12\n' > "$VENV/pyvenv.cfg"
           "$RUNTIME_PYTHON" - "$VENV/bin/jarvis-core" <<'PY'
-          import os
-          import sys
           from pathlib import Path
 
-          launcher = Path(sys.argv[1])
-          lines = launcher.read_text(encoding="utf-8").splitlines()
-          if len(lines) < 2 or not lines[0].startswith("#!"):
-              raise SystemExit("installed jarvis-core launcher has an unexpected format")
-          from deploy.updater.apply_adapter import TargetPaths
+          import shutil
+          import sys
 
-          current_link = TargetPaths.system().current_link
-          launcher.write_text(f"#!{current_link}/.venv/bin/python\n" + "\n".join(lines[1:]) + "\n", encoding="utf-8")
+          launcher = Path(sys.argv[1])
+          binary_dir = launcher.parent
+          python_wrapper = '''#!/bin/sh
+          set -eu
+          release_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+          python_bin=$(command -v python3.12) || { echo "CPython 3.12 is required" >&2; exit 127; }
+          export PYTHONPATH="$release_root/.venv/lib/python3.12/site-packages:$release_root/src"
+          export PYTHONNOUSERSITE=1
+          exec "$python_bin" -S "$@"
+          '''
+          cli_wrapper = '''#!/bin/sh
+          set -eu
+          bin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          exec "$bin_dir/python" -c 'import sys; from jarvis_core.cli import main; sys.exit(main())' "$@"
+          '''
+          launcher.write_text(cli_wrapper, encoding="utf-8")
           launcher.chmod(0o755)
-          lib64 = launcher.parent.parent / "lib64"
+          python = binary_dir / "python"
+          python.write_text(python_wrapper, encoding="utf-8")
+          python.chmod(0o755)
+          lib64 = binary_dir.parent / "lib64"
           if lib64.is_symlink():
-              if os.readlink(lib64) != "lib":
+              if lib64.readlink() != Path("lib"):
                   raise SystemExit("venv contains an unexpected lib64 link")
               lib64.unlink()
-          for entry in (launcher.parent / "pip", launcher.parent / "pip3", launcher.parent / "pip3.12"):
-              entry.unlink(missing_ok=True)
-          for entry in launcher.parent.iterdir():
-              if entry.name not in {"python", "python3", "python3.12", "jarvis-core"}:
+          for entry in binary_dir.iterdir():
+              if entry.name not in {"python", "jarvis-core"}:
                   if entry.is_dir() and not entry.is_symlink():
-                      import shutil
                       shutil.rmtree(entry)
                   else:
                       entry.unlink()
-          for base in (launcher.parent.parent / "lib" / "python3.12" / "site-packages",):
-              for pattern in ("pip", "pip-*.dist-info", "setuptools", "setuptools-*.dist-info", "_distutils_hack"):
-                  for entry in base.glob(pattern):
-                      if entry.is_dir() and not entry.is_symlink():
-                          import shutil
-                          shutil.rmtree(entry)
-                      else:
-                          entry.unlink()
-          if launcher.is_symlink() or not os.access(launcher, os.X_OK):
-              raise SystemExit("release launcher is not a regular executable")
+          base = binary_dir.parent / "lib" / "python3.12" / "site-packages"
+          for pattern in ("pip", "pip-*.dist-info", "setuptools", "setuptools-*.dist-info", "_distutils_hack"):
+              for entry in base.glob(pattern):
+                  if entry.is_dir() and not entry.is_symlink():
+                      shutil.rmtree(entry)
+                  else:
+                      entry.unlink()
           PY
-          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
-            'import jarvis_core,sys; from pathlib import Path; assert Path(jarvis_core.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())'
+          PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
+            'import jarvis_core; from pathlib import Path; assert Path(jarvis_core.__file__).resolve().is_relative_to(Path("dist/offline/release/.venv/lib/python3.12/site-packages").resolve())'
+          PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/jarvis-core" --help >/dev/null
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
           import json
           import platform
@@ -222,7 +229,7 @@ jobs:
               "python": "3.12",
               "abi": "cp312",
               "soabi": sysconfig.get_config_var("SOABI"),
-              "system_python": "/usr/bin/python3.12",
+              "system_python": "python3.12",
           }
           if target["soabi"] != "cpython-312-x86_64-linux-gnu" or platform.machine() != "x86_64":
               raise SystemExit("runtime interpreter does not match the documented fixture target")
@@ -233,8 +240,43 @@ jobs:
           python .github/scripts/build_offline_bundle.py "$BUNDLE_ROOT" \
             "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst" \
             --epoch "$SOURCE_DATE_EPOCH" --check-reproducible
-          test -x /usr/bin/zstd
-          /usr/bin/zstd -t "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst"
+          python - "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst" <<'PY'
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          import zstandard
+
+          bundle = Path(sys.argv[1])
+          required = {
+              "release/.venv/bin/python",
+              "release/.venv/bin/jarvis-core",
+              "release/src/jarvis_core/__init__.py",
+              "release/runtime-target.json",
+              "release/wheelhouse/runtime-requirements.txt",
+              "release/wheelhouse/app-wheel-requirements.txt",
+          }
+          observed: set[str] = set()
+          wheel_count = 0
+          total = 0
+          with bundle.open("rb") as compressed:
+              with zstandard.ZstdDecompressor().stream_reader(compressed) as stream:
+                  with tarfile.open(fileobj=stream, mode="r|") as archive:
+                      for member in archive:
+                          if not (member.isdir() or member.isfile()):
+                              raise SystemExit("offline bundle has a link or special tar member")
+                          observed.add(member.name)
+                          if member.isfile():
+                              total += member.size
+                              if total > 4 * 1024**3:
+                                  raise SystemExit("offline bundle exceeds the unpacked size limit")
+                              if member.name.startswith("release/wheelhouse/") and member.name.endswith(".whl"):
+                                  wheel_count += 1
+                  while stream.read(1024 * 1024):
+                      pass
+          if not required.issubset(observed) or wheel_count < 2:
+              raise SystemExit("offline bundle is missing its app/runtime wheelhouse layout")
+          PY
           python - "$SOURCE_SHA" <<'PY'
           import hashlib
           import json
