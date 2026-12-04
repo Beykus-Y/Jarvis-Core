@@ -17,6 +17,7 @@ from ..events import EventService
 from ..timeutil import parse_iso, utcnow
 from .opencode import OpenCodeAdapter
 from .publisher import AgentEventPublisher
+from .readiness import freshness, resource_evidence
 from .repository import AgentRepository
 from .util import (
     PROVIDER_SUBSCRIPTIONS,
@@ -95,9 +96,8 @@ class AgentControlService:
     def limits(self) -> dict[str, Any]:
         states = self.repository.get_executor_states()
         checked = states.get("opencode", {}).get("checked_at")
-        stale = True
-        if checked:
-            stale = (utcnow() - parse_iso(checked)).total_seconds() > self.settings.agent_stale_after_seconds
+        freshness_info = freshness(checked, self.settings.agent_stale_after_seconds)
+        stale = freshness_info["status"] != "fresh"
         providers: dict[str, dict[str, Any]] = {}
         for model in self.settings.opencode_allowed_models:
             provider = provider_for_model(model)
@@ -107,7 +107,7 @@ class AgentControlService:
                     "provider": provider,
                     "subscription": PROVIDER_SUBSCRIPTIONS.get(provider),
                     "models": [],
-                    "limit_status": "not_exposed_by_opencode_cli",
+                    "limit_status": "unknown",
                     "limits_before": None,
                     "limits_after": None,
                     "reset_at": None,
@@ -117,6 +117,11 @@ class AgentControlService:
         latest_limits = self._latest_provider_limits()
         for provider, entry in providers.items():
             entry["latest_observed"] = latest_limits.get(provider)
+            entry["evidence"] = "observed" if provider in latest_limits else "unknown"
+            entry["measured_at"] = None
+            entry["freshness"] = "unknown"
+            entry["verified_billing"] = False
+            entry["reset_at"] = None
         projects = self._project_names()
         active = len(self.repository.list_active())
         return {
@@ -139,11 +144,87 @@ class AgentControlService:
             "active_tasks": active,
             "available_slots": max(0, self.settings.agent_max_concurrency - active),
             "supervisor_running": not stale,
+            "executor_freshness": freshness_info,
             "executor_available": bool(states.get("opencode", {}).get("available")) and not stale,
             "providers": list(providers.values()),
             "projects": projects,
             "models": list(self.settings.opencode_allowed_models),
             "isolation": self._isolation(),
+        }
+
+    def preflight(self, *, project: str, model: str, executor: str = "opencode") -> dict[str, Any]:
+        """Aggregate read-only readiness evidence for one project/model request."""
+        now = utcnow().isoformat().replace("+00:00", "Z")
+        executor_state = self.repository.get_executor_states().get(executor, {})
+        checked = executor_state.get("checked_at")
+        health = freshness(checked, self.settings.agent_stale_after_seconds)
+        details = executor_state.get("details") or {}
+        models = details.get("available_models")
+        allowed = model in self.settings.opencode_allowed_models if executor == "opencode" else False
+        routed = (model in models) if isinstance(models, list) else None
+        try:
+            project_path = resolve_project(self.settings, project)
+            project_ok: bool | None = project_path.is_dir()
+        except (AgentValidationError, OSError, ValueError):
+            project_path, project_ok = None, False
+        running = bool(executor_state.get("available")) and health["status"] == "fresh"
+        active = len(self.repository.list_active())
+        providers = self.limits()["providers"]
+        provider = next((p for p in providers if p["provider"] == provider_for_model(model)), None)
+        return {
+            "measured_at": now,
+            "request": {"project": project, "model": model, "executor": executor},
+            "readiness": "ready"
+            if project_ok and running and allowed and routed is True and self.settings.agent_max_concurrency > active
+            else "not_ready",
+            "executor": {
+                "available": running if health["status"] != "unknown" else None,
+                "declared": executor in {"opencode"},
+                "health": health,
+                "version": executor_state.get("version"),
+                "capabilities": self.adapter.describe(),
+            },
+            "project": {
+                "allowed": project_ok,
+                "configured": project in self._project_names(),
+                "path": str(project_path) if project_path else None,
+            },
+            "model": {
+                "allowed": allowed,
+                "route_available": routed,
+                "status": "unknown" if routed is None else ("available" if routed else "unavailable"),
+                "evidence": "configured" if routed is None else "observed",
+            },
+            "slot": {
+                "active": active,
+                "configured_limit": self.settings.agent_max_concurrency,
+                "available": max(0, self.settings.agent_max_concurrency - active),
+            },
+            "resources": {
+                "declared": {
+                    "cpu_limit": self.settings.agent_cpu_limit,
+                    "memory_limit_mb": self.settings.agent_memory_limit_mb,
+                },
+                "observed": resource_evidence(project_path),
+            },
+            "quota": {
+                **(
+                    provider
+                    or {
+                        "provider": provider_for_model(model),
+                        "subscription": subscription_for_model(model),
+                        "status": "unknown",
+                        "latest_observed": None,
+                    }
+                ),
+                "scope": "provider_subscription",
+                "verified_billing": False,
+                "status": "unknown",
+                "measured_at": None,
+                "reset_at": None,
+                "freshness": "unknown",
+            },
+            "billing": {"status": "unverified", "cli_cost_usd_is_confirmed_charge": False},
         }
 
     # ------------------------------------------------------------------- tasks
