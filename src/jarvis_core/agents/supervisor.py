@@ -27,6 +27,7 @@ from ..timeutil import isoformat, parse_iso, utcnow
 from ..webhooks import WebhookPolicy, WebhookSender
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .publisher import AgentEventPublisher
+from .quota import normalize_snapshot, snapshot_from_limits, unknown_snapshot
 from .repository import AgentRepository
 from .resources import ProcessTracker, ResourceGovernor
 from .util import (
@@ -208,8 +209,19 @@ class AgentSupervisor:
             metrics["finished_at"] = finished_at
             metrics["stop_reason"] = stop_reason
             metrics["exit_code"] = None
+            metrics["quota_before"] = normalize_snapshot(
+                metrics.get("quota_before"),
+                provider=row["provider"],
+                subscription=row.get("subscription"),
+                default_status="not_measured",
+            )
+            metrics["quota_after"] = unknown_snapshot(
+                provider=row["provider"],
+                subscription=row.get("subscription"),
+                status=stop_reason,
+            )
             metrics["unknown_metrics"] = sorted(
-                set(metrics.get("unknown_metrics", [])) | {"exit_code", "session_tokens"}
+                set(metrics.get("unknown_metrics", [])) | {"exit_code", "session_tokens", "quota_after"}
             )
             summary = (
                 read_tail(Path(row["stdout_path"]), self.settings.agent_log_tail_bytes)
@@ -329,6 +341,9 @@ class AgentSupervisor:
         return {
             "task_id": row["id"],
             "run_id": row["run_id"],
+            "provider": row.get("provider"),
+            "subscription": row.get("subscription"),
+            "model": row.get("model"),
             "task_dir": str(task_dir),
             "cwd": workdir,
             "stdout_path": trusted_artifact("stdout_path", "stdout.log"),
@@ -659,6 +674,16 @@ class AgentSupervisor:
                 "provider_stop_reason": parsed.provider_stop_reason,
                 "limits_before": None,
                 "limits_after": None,
+                "quota_before": unknown_snapshot(
+                    provider=task["provider"],
+                    subscription=task["subscription"],
+                    status="not_measured",
+                ),
+                "quota_after": unknown_snapshot(
+                    provider=task["provider"],
+                    subscription=task["subscription"],
+                    status=stop_reason,
+                ),
                 "limit_reset_at": None,
                 "retries": max(0, int(task.get("attempts", 1)) - 1),
                 "attempts": int(task.get("attempts", 1)),
@@ -814,6 +839,9 @@ class AgentSupervisor:
         pid = int(started.get("pid") or 0)
         pgid = int(started.get("pgid") or 0)
         session_id = started.get("session_id")
+        quota_before = started.get("quota_before")
+        if quota_before is not None:
+            self.repository.record_quota_before(task_id, quota_before)
         running = self.repository.mark_running(
             task_id,
             workdir=spec["cwd"],
@@ -920,6 +948,37 @@ class AgentSupervisor:
         unknown = [key for key, value in usage.items() if value is None]
         limits_before = status.get("limits_before")
         limits_after = status.get("limits_after")
+        stored_metrics = self._stored_metrics(self.repository.get(task_id))
+        quota_before_value = status.get("quota_before") or stored_metrics.get("quota_before")
+        if quota_before_value is None and isinstance(limits_before, dict):
+            quota_before_value = snapshot_from_limits(
+                limits_before,
+                provider=task["provider"],
+                subscription=task["subscription"],
+                measured_at=None,
+                status="observed",
+            )
+        quota_before = normalize_snapshot(
+            quota_before_value,
+            provider=task["provider"],
+            subscription=task["subscription"],
+            default_status="not_measured",
+        )
+        quota_after_value = status.get("quota_after")
+        if quota_after_value is None and isinstance(limits_after, dict):
+            quota_after_value = snapshot_from_limits(
+                limits_after,
+                provider=task["provider"],
+                subscription=task["subscription"],
+                measured_at=None,
+                status="observed",
+            )
+        quota_after = normalize_snapshot(
+            quota_after_value,
+            provider=task["provider"],
+            subscription=task["subscription"],
+            default_status=state,
+        )
         if limits_before is None and limits_after is None:
             unknown.append("limits")
         if not status.get("actual_reasoning"):
@@ -949,6 +1008,8 @@ class AgentSupervisor:
             "provider_stop_reason": status.get("provider_stop_reason"),
             "limits_before": limits_before,
             "limits_after": limits_after,
+            "quota_before": quota_before,
+            "quota_after": quota_after,
             "limit_reset_at": None,
             "retries": max(0, int(task.get("attempts", 1)) - 1),
             "attempts": int(task.get("attempts", 1)),
@@ -970,6 +1031,7 @@ class AgentSupervisor:
         finished = self.repository.finish(
             task_id,
             status=state,
+            started_at=started_at,
             finished_at=finished_at,
             exit_code=status.get("exit_code"),
             stop_reason=status.get("stop_reason") or state,
@@ -1020,6 +1082,19 @@ class AgentSupervisor:
     ) -> None:
         finished_at = isoformat(utcnow())
         active_seconds = 0.0
+        stored_metrics = self._stored_metrics(self.repository.get(task["id"]))
+        quota_before = normalize_snapshot(
+            stored_metrics.get("quota_before"),
+            provider=task["provider"],
+            subscription=task["subscription"],
+            default_status="not_measured",
+        )
+        quota_after = normalize_snapshot(
+            stored_metrics.get("quota_after"),
+            provider=task["provider"],
+            subscription=task["subscription"],
+            default_status=stop_reason,
+        )
         metrics = {
             "task_id": task["id"],
             "run_id": task["run_id"],
@@ -1053,6 +1128,8 @@ class AgentSupervisor:
             "stop_reason": stop_reason,
             "limits_before": None,
             "limits_after": None,
+            "quota_before": quota_before,
+            "quota_after": quota_after,
             "limit_reset_at": None,
             "retries": 0,
             "attempts": int(task.get("attempts", 1)),

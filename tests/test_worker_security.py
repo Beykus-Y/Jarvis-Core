@@ -190,6 +190,30 @@ def test_isolated_worker_passes_exact_worktree_git_trust_to_child(tmp_path):
     assert status["state"] == "completed"
 
 
+def test_provider_process_launch_failure_does_not_record_started_at(tmp_path):
+    worker_root = (tmp_path / "worker").resolve()
+    workdir = worker_root / "worktrees" / "demo"
+    workdir.mkdir(parents=True)
+    task_dir = worker_root / "tasks" / "agent_start_failure"
+    task_dir.mkdir(parents=True)
+    spec = _spec(
+        worker_root,
+        task_dir,
+        task_id="agent_start_failure",
+        cwd=str(workdir),
+        argv=[str(tmp_path / "missing-opencode"), "run"],
+        provider="opencode-go",
+        subscription="OpenCode Go",
+    )
+    worker = AgentWorker(WorkerConfig(worker_root=worker_root, home=str(tmp_path / "worker-home")))
+
+    assert worker._execute(spec, task_dir) is True
+    status = json.loads((task_dir / "status.json").read_text())
+    assert status["state"] == "failed"
+    assert status["started_at"] is None
+    assert not (task_dir / "started.json").exists()
+
+
 def test_recovery_reconstructs_spec_from_sqlite_not_launch_json(settings, tmp_path):
     worker_root = (tmp_path / "worker").resolve()
     cfg = replace(

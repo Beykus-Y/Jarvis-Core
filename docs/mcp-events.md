@@ -38,6 +38,15 @@ ChatGPT: **webhook delivery**. Polling, streaming и control-уведомлен�
 - `quota.snapshot` — нормализованный снимок квоты provider/scope/bucket, в том
   числе before/after по `correlation_id`.
 
+`task.started` и терминальные события реального исполнителя содержат
+аддитивное поле `quota` (`schema_version: 1`): нормализованный снимок
+workspace-квоты OpenCode до запуска и, для терминальных событий, после.
+Снимок содержит три окна (`rolling_5h`, `weekly`, `monthly`), UTC
+`measured_at`/`resets_at`, raw `percent` с явной семантикой, `limited` и
+статус. Сырые конверты, workspace IDs/URL, токены и бюджеты не публикуются.
+До/после — общие для workspace, не индивидуальный расход агента. Подробнее:
+[docs/agents.md](agents.md#6-events).
+
 Общая схема фильтра для task-событий — необязательный `task_id`. Для
 `quota.snapshot` фильтры: `provider`, `scope`, `bucket`, `correlation_id`,
 `phase`.

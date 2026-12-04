@@ -216,6 +216,267 @@ async def test_preflight_reports_catalog_absence_without_claiming_route_failure(
 
 
 @pytest.mark.asyncio
+async def test_terminal_event_without_start_keeps_unknown_quota(agent_cfg):
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Cancel before a supervisor claims this task.",
+            timeout_seconds=5,
+        )
+        runtime.agents.cancel(task["task_id"])
+        row = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.cancelled' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        assert row is not None
+        payload = json.loads(row["data_json"])
+        validate_event("task.cancelled", payload)
+        assert payload["started_at"] is None
+        assert payload["quota"]["before"]["status"] == "not_applicable"
+        assert payload["quota"]["before"]["measured_at"] is None
+        assert payload["quota"]["after"]["status"] == "not_applicable"
+        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert payload["quota"]["attribution"]["personal"] is False
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_malformed_quota_snapshot_does_not_block_terminal_event(agent_cfg):
+    from dataclasses import replace
+
+    cfg = replace(agent_cfg, opencode_allowed_models=("opencode-go/test-model",))
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode-go/test-model",
+            prompt="Publish even when worker quota data is malformed.",
+            timeout_seconds=5,
+        )
+        claimed = runtime.agents.repository.claim_next()
+        assert claimed is not None
+        finished = runtime.agents.repository.finish(
+            task["task_id"],
+            status="failed",
+            finished_at="2026-12-04T12:01:00.000Z",
+            exit_code=1,
+            stop_reason="exit_nonzero",
+            result_available=False,
+            result_summary=None,
+            metrics={
+                "quota_before": {
+                    "status": {"invalid": True},
+                    "windows": {"rolling_5h": {"status": ["observed"], "percent_semantics": []}},
+                },
+                "quota_after": {
+                    "status": ["unknown"],
+                    "windows": {"rolling_5h": {"status": {}, "limited": "false"}},
+                },
+            },
+        )
+
+        assert runtime.agents.publisher.emit_terminal(finished) is True
+        row = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.failed' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        assert row is not None
+        payload = json.loads(row["data_json"])
+        assert payload["quota"]["before"]["status"] == "not_measured"
+        assert payload["quota"]["after"]["status"] == "unknown"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_legacy_raw_go_limits_are_not_published_as_free_quota(agent_cfg, tmp_path: Path):
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor.db.open()
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Publish only legacy raw quota evidence matching this Free task.",
+            timeout_seconds=5,
+        )
+        row = runtime.agents.repository.claim_next()
+        assert row is not None
+        task_dir = tmp_path / "legacy-raw-quota"
+        task_dir.mkdir()
+        raw_go_limits = {
+            "go": {
+                "rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000},
+                "weekly": {"percent": 20, "limited": True, "resetsAt": 1796398614000},
+                "monthly": {"percent": 30, "limited": False, "resetsAt": 1796398614000},
+            }
+        }
+
+        await supervisor._finalize_worker(
+            row,
+            {
+                "task_dir": str(task_dir),
+                "stdout_path": str(task_dir / "stdout.log"),
+                "stderr_path": str(task_dir / "stderr.log"),
+            },
+            {
+                "state": "completed",
+                "stop_reason": "exit_0",
+                "started_at": "2026-12-04T12:00:00.000Z",
+                "finished_at": "2026-12-04T12:01:00.000Z",
+                "limits_before": raw_go_limits,
+                "limits_after": raw_go_limits,
+            },
+        )
+
+        result = runtime.agents.result(task["task_id"])
+        assert result["metrics"]["limits_before"] == raw_go_limits
+        assert result["metrics"]["quota_before"]["status"] == "not_applicable"
+        assert result["metrics"]["quota_after"]["status"] == "not_applicable"
+        row = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.completed' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        assert row is not None
+        payload = json.loads(row["data_json"])
+        assert payload["provider"] == "opencode"
+        assert payload["subscription"] == "OpenCode Personal"
+        assert payload["quota"]["before"]["status"] == "not_applicable"
+        assert payload["quota"]["after"]["status"] == "not_applicable"
+        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert payload["quota"]["after"]["windows"]["rolling_5h"]["limited"] is None
+    finally:
+        supervisor.db.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_never_started_worker_failure_does_not_emit_started(agent_cfg, tmp_path: Path):
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor.db.open()
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="A provider process that cannot launch must not be marked started.",
+            timeout_seconds=5,
+        )
+        row = runtime.agents.repository.claim_next()
+        assert row is not None
+        task_dir = tmp_path / "never-started"
+        task_dir.mkdir()
+        await supervisor._finalize_worker(
+            row,
+            {
+                "task_dir": str(task_dir),
+                "stdout_path": str(task_dir / "stdout.log"),
+                "stderr_path": str(task_dir / "stderr.log"),
+            },
+            {
+                "state": "failed",
+                "stop_reason": "worker_error",
+                "started_at": None,
+                "finished_at": "2026-12-04T12:01:00.000Z",
+                "error": "process launch failed",
+            },
+        )
+
+        assert (
+            runtime.db.scalar(
+                "SELECT COUNT(*) FROM event_occurrences WHERE name='task.started' AND data_json LIKE ?",
+                (f"%{task['task_id']}%",),
+            )
+            == 0
+        )
+        assert (
+            runtime.db.scalar(
+                "SELECT COUNT(*) FROM event_occurrences WHERE name='task.failed' AND data_json LIKE ?",
+                (f"%{task['task_id']}%",),
+            )
+            == 1
+        )
+    finally:
+        supervisor.db.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_fast_worker_status_emits_started_with_persisted_before_quota(agent_cfg, tmp_path: Path):
+    from jarvis_core.agents.quota import snapshot_from_limits
+
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor.db.open()
+    try:
+        runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Finish before the supervisor observes started.json.",
+            timeout_seconds=5,
+        )
+        task = runtime.agents.repository.claim_next()
+        assert task is not None
+        task_dir = tmp_path / "fast-task"
+        task_dir.mkdir()
+        raw = {
+            "go": {
+                "rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000},
+                "weekly": {"percent": 20, "limited": False, "resetsAt": 1796398614000},
+                "monthly": {"percent": 30, "limited": False, "resetsAt": 1796398614000},
+            }
+        }
+        status = {
+            "state": "completed",
+            "stop_reason": "exit_0",
+            "exit_code": 0,
+            "started_at": "2026-12-04T12:00:00.000Z",
+            "finished_at": "2026-12-04T12:01:00.000Z",
+            "quota_before": snapshot_from_limits(
+                raw,
+                provider="opencode-go",
+                subscription="OpenCode Go",
+                measured_at="2026-12-04T12:00:00.000Z",
+            ),
+            "quota_after": snapshot_from_limits(
+                raw,
+                provider="opencode-go",
+                subscription="OpenCode Go",
+                measured_at="2026-12-04T12:01:00.000Z",
+            ),
+        }
+        spec = {
+            "task_dir": str(task_dir),
+            "stdout_path": str(task_dir / "stdout.log"),
+            "stderr_path": str(task_dir / "stderr.log"),
+        }
+        await supervisor._finalize_worker(task, spec, status)
+        started = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.started' AND data_json LIKE ?",
+            (f"%{task['id']}%",),
+        )
+        assert started is not None
+        payload = json.loads(started["data_json"])
+        validate_event("task.started", payload)
+        assert payload["started_at"] == status["started_at"]
+        assert payload["quota"]["before"]["status"] == "not_applicable"
+        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert payload["quota"]["after"] is None
+        assert runtime.db.scalar("SELECT COUNT(*) FROM event_occurrences WHERE name='task.started'") == 1
+    finally:
+        supervisor.db.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_agent_timeout_is_persisted_and_process_is_gone(agent_cfg, fake_opencode: FakeOpenCode):
     fake_opencode.set_control(text="SHOULD NOT FINISH", sleep_seconds=30)
     runtime = JarvisRuntime(agent_cfg)
@@ -244,6 +505,10 @@ async def test_agent_timeout_is_persisted_and_process_is_gone(agent_cfg, fake_op
         validate_event("task.failed", payload)
         assert payload["stop_reason"] == "timeout"
         assert payload["status"] == "failed"
+        assert payload["quota"]["before"]["status"] == "not_applicable"
+        assert payload["quota"]["after"]["status"] == "not_applicable"
+        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert payload["quota"]["attribution"]["personal"] is False
     finally:
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=15)
@@ -515,7 +780,32 @@ async def test_isolated_worker_spool_completes_without_control_access(agent_cfg,
         worktrees_root=worker_root / "worktrees",
         artifacts_root=worker_root / "tasks",
     )
-    fake_opencode.set_control(text="ISOLATED WORKER RESULT", sleep_seconds=0.2)
+    fake_opencode.set_control(
+        text="ISOLATED WORKER RESULT",
+        sleep_seconds=0.2,
+        limits_before={
+            "workspace": {
+                "id": "raw-workspace-id",
+                "name": "Private Workspace",
+                "url": "https://private.invalid/workspace",
+                "token": "sup3r-secret-token",
+            },
+            "go": {
+                "rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000},
+                "weekly": {"percent": 20, "limited": False, "resetsAt": 1796398614000},
+                "monthly": {"percent": 30, "limited": False, "resetsAt": 1796398614000},
+            },
+            "budgets": [{"secret": "do-not-publish"}],
+        },
+        limits_after={
+            "workspace": {"id": "raw-workspace-id"},
+            "go": {
+                "rolling": {"percent": 15, "limited": True, "resetsAt": 1796398614000},
+                "weekly": {"percent": 25, "limited": False, "resetsAt": 1796398614000},
+                "monthly": {"percent": 35, "limited": False, "resetsAt": 1796398614000},
+            },
+        },
+    )
     worker = RunningWorker(cfg)
     runtime = JarvisRuntime(cfg)
     await runtime.start()
@@ -535,10 +825,49 @@ async def test_isolated_worker_spool_completes_without_control_access(agent_cfg,
         result = runtime.agents.result(task["task_id"])
         assert "ISOLATED WORKER RESULT" in result["result"]
         assert result["metrics"]["limits_before"]["go"]["rolling"]["percent"] == 10
-        assert result["metrics"]["limits_after"]["go"]["rolling"]["percent"] == 10
+        assert result["metrics"]["limits_after"]["go"]["rolling"]["percent"] == 15
+        assert result["metrics"]["quota_before"]["status"] == "not_applicable"
+        assert result["metrics"]["quota_after"]["status"] == "not_applicable"
+        assert result["metrics"]["quota_before"]["windows"]["rolling_5h"]["percent"] is None
+        assert result["metrics"]["quota_after"]["windows"]["rolling_5h"]["percent"] is None
+
+        started = await wait_for(
+            lambda: runtime.db.fetchone(
+                "SELECT data_json FROM event_occurrences WHERE name='task.started' AND data_json LIKE ?",
+                (f"%{task['task_id']}%",),
+            ),
+            timeout=10,
+        )
+        started_payload = json.loads(started["data_json"])
+        validate_event("task.started", started_payload)
+        assert started_payload["quota"]["before"]["status"] == "not_applicable"
+        assert started_payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert started_payload["quota"]["after"] is None
+        assert started_payload["quota"]["attribution"]["personal"] is False
+
+        completed = await wait_for(
+            lambda: runtime.db.fetchone(
+                "SELECT data_json FROM event_occurrences WHERE name='task.completed' AND data_json LIKE ?",
+                (f"%{task['task_id']}%",),
+            ),
+            timeout=10,
+        )
+        completed_payload = json.loads(completed["data_json"])
+        validate_event("task.completed", completed_payload)
+        assert completed_payload["quota"]["before"]["status"] == "not_applicable"
+        assert completed_payload["quota"]["after"]["status"] == "not_applicable"
+        assert completed_payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert completed_payload["quota"]["after"]["windows"]["rolling_5h"]["percent"] is None
+        assert completed_payload["quota"]["attribution"]["personal"] is False
+        rendered_events = json.dumps([started_payload, completed_payload])
+        assert "raw-workspace-id" not in rendered_events
+        assert "Private Workspace" not in rendered_events
+        assert "https://private.invalid" not in rendered_events
+        assert "sup3r-secret-token" not in rendered_events
+        assert "do-not-publish" not in rendered_events
         limits = runtime.agents.limits()
         assert limits["isolation"]["mode"] == "separate-worker"
-        assert limits["providers"][0]["latest_observed"]["go"]["rolling"]["percent"] == 10
+        assert limits["providers"][0]["latest_observed"]["go"]["rolling"]["percent"] == 15
         spec = json.loads((Path(cfg.resolved_artifacts_root) / task["task_id"] / "launch.json").read_text())
         assert "JARVIS_DB_PATH" not in json.dumps(spec)
         assert "JARVIS_OAUTH_PASSWORD_HASH" not in json.dumps(spec)

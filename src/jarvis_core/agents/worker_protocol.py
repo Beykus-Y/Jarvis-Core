@@ -159,6 +159,9 @@ def build_spec(
     return {
         "task_id": task["id"],
         "run_id": task["run_id"],
+        "provider": task.get("provider"),
+        "subscription": task.get("subscription"),
+        "model": task.get("model"),
         "argv": argv,
         "cwd": str(cwd),
         "task_dir": str(task_dir),

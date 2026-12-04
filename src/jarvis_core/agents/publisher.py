@@ -9,6 +9,13 @@ from typing import Any
 from ..db import Database
 from ..events import EventService
 from ..timeutil import isoformat, parse_iso, utcnow
+from .quota import (
+    QUOTA_SCHEMA_VERSION,
+    QUOTA_SCOPE,
+    QUOTA_SOURCE,
+    normalize_snapshot,
+    pair_attribution,
+)
 from .repository import STATUS_TO_EVENT, AgentRepository
 
 
@@ -45,6 +52,7 @@ class AgentEventPublisher:
             row = conn.execute("SELECT * FROM agent_tasks WHERE id=?", (task["id"],)).fetchone()
             if row is None or row["started_event_emitted"] or not row["started_at"]:
                 return False
+            quota = self._quota_payload(dict(row), self._metrics(dict(row)), terminal=False)
             data = {
                 "task_id": row["id"],
                 "run_id": row["run_id"],
@@ -57,6 +65,9 @@ class AgentEventPublisher:
                 "status": "started",
                 "started_at": row["started_at"],
                 "stop_reason": "running",
+                "quota": quota,
+                "quota_before": quota["before"],
+                "quota_after": None,
             }
             self.events.emit_in_transaction(
                 conn,
@@ -87,10 +98,7 @@ class AgentEventPublisher:
         return True
 
     def _terminal_payload(self, row: dict[str, Any]) -> dict[str, Any]:
-        try:
-            metrics = json.loads(row["metrics_json"] or "{}")
-        except ValueError:
-            metrics = {}
+        metrics = self._metrics(row)
         usage = _unknown_usage()
         usage.update({key: value for key, value in (metrics.get("usage") or {}).items() if key in usage})
         resources = _unknown_resources()
@@ -103,6 +111,7 @@ class AgentEventPublisher:
         if duration_ms is None and started_at:
             duration_ms = int((parse_iso(finished_at) - parse_iso(started_at)).total_seconds() * 1000)
         message = row["result_summary"] or row["error"] or row["stop_reason"] or row["status"]
+        quota = self._quota_payload(row, metrics, terminal=True)
         data: dict[str, Any] = {
             "task_id": row["id"],
             "run_id": row["run_id"],
@@ -122,8 +131,76 @@ class AgentEventPublisher:
             "message": str(message)[:2000],
             "usage": usage,
             "resource_usage": resources,
+            "quota": quota,
+            "quota_before": quota["before"],
+            "quota_after": quota["after"],
         }
         if row["status"] == "completed":
             data["label"] = None
             data["completed_at"] = finished_at
         return data
+
+    @staticmethod
+    def _metrics(row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            value = json.loads(row.get("metrics_json") or "{}")
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def _quota_payload(
+        self,
+        row: dict[str, Any],
+        metrics: dict[str, Any],
+        *,
+        terminal: bool,
+    ) -> dict[str, Any]:
+        provider = row.get("provider")
+        subscription = row.get("subscription")
+        before = normalize_snapshot(
+            metrics.get("quota_before"),
+            provider=provider,
+            subscription=subscription,
+            default_status="not_measured",
+        )
+        after = None
+        if terminal:
+            stop_reason = row.get("stop_reason")
+            default_status = "timeout" if stop_reason == "timeout" else "unknown"
+            if row.get("status") == "interrupted":
+                default_status = "interrupted"
+            after = normalize_snapshot(
+                metrics.get("quota_after"),
+                provider=provider,
+                subscription=subscription,
+                default_status=default_status,
+            )
+        return {
+            "schema_version": QUOTA_SCHEMA_VERSION,
+            "scope": QUOTA_SCOPE,
+            "source": QUOTA_SOURCE,
+            "before": before,
+            "after": after,
+            "attribution": pair_attribution(before, after, local_overlap=self._local_overlap(row)),
+        }
+
+    def _local_overlap(self, row: dict[str, Any]) -> bool | None:
+        """Report a known local overlap without turning it into attribution."""
+
+        started_at = row.get("started_at")
+        if not started_at:
+            return None
+        finished_at = row.get("finished_at") or isoformat(utcnow())
+        count = self.db.scalar(
+            "SELECT COUNT(*) FROM agent_tasks "
+            "WHERE id<>? AND provider=? AND subscription IS ? AND started_at IS NOT NULL "
+            "AND started_at < ? AND (finished_at IS NULL OR finished_at > ?)",
+            (
+                row.get("id"),
+                row.get("provider"),
+                row.get("subscription"),
+                finished_at,
+                started_at,
+            ),
+        )
+        return bool(count)
