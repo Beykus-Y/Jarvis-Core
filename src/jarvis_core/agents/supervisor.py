@@ -392,6 +392,7 @@ class AgentSupervisor:
         version, available, error = await asyncio.to_thread(self.adapter.version)
         details = self.adapter.describe()
         details["available_models"] = self._available_models
+        details["available_models_provenance"] = "control_process"
         if error:
             details["error"] = error
         self.repository.set_executor_state(
@@ -406,6 +407,7 @@ class AgentSupervisor:
             self._available_models = await asyncio.to_thread(self.adapter.available_models)
             self._last_models_update = time.monotonic()
             details["available_models"] = self._available_models
+            details["available_models_provenance"] = "control_process"
             self.repository.set_executor_state(
                 name="opencode",
                 version=version,
