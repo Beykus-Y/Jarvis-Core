@@ -102,7 +102,7 @@ jobs:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Build deterministic offline bundle and install from its wheelhouse
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           test "$(uname -s)" = Linux
           test "$(uname -m)" = x86_64
           grep -qx 'VERSION_ID="24.04"' /etc/os-release
