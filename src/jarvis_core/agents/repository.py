@@ -166,6 +166,27 @@ class AgentRepository:
             (json.dumps(metrics, ensure_ascii=False), task_id),
         )
 
+    def record_quota_before(self, task_id: str, snapshot: dict[str, Any]) -> None:
+        """Persist the pre-start quota snapshot independently of terminal metrics.
+
+        Recovery and a replay of ``task.started`` need the same before snapshot
+        even when no final status is ever written by the worker.
+        """
+
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None or row["status"] not in ACTIVE_STATUSES:
+                return
+            try:
+                metrics = json.loads(row["metrics_json"] or "{}")
+            except ValueError:
+                metrics = {}
+            metrics["quota_before"] = snapshot
+            conn.execute(
+                "UPDATE agent_tasks SET metrics_json=? WHERE id=?",
+                (json.dumps(metrics, ensure_ascii=False), task_id),
+            )
+
     def request_cancel(self, task_id: str) -> dict[str, Any]:
         now = isoformat(utcnow())
         with self.db.transaction() as conn:

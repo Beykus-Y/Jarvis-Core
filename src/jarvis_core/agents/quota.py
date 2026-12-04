@@ -1,0 +1,313 @@
+"""Normalize OpenCode usage-limit observations for events.
+
+The OpenCode endpoint is workspace-scoped and currently exposes the OpenCode Go
+allowance as ``go.rolling``, ``go.weekly`` and ``go.monthly``. Each meter has a
+raw ``percent``, ``limited`` and ``resetsAt`` value. The meaning of ``percent``
+(used vs remaining) is not documented as stable, so it is intentionally kept
+raw and marked with an explicit ``unknown`` semantics.
+
+Snapshots are deliberately small and safe to publish: raw envelopes, workspace
+IDs/URLs, credentials, budgets and CLI errors never leave the worker/control
+metric store.
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timezone
+from typing import Any
+
+from ..timeutil import isoformat, parse_iso
+
+QUOTA_SCHEMA_VERSION = 1
+QUOTA_SOURCE = "opencode_usage_limits"
+QUOTA_SCOPE = "workspace"
+WINDOW_ORDER = ("rolling_5h", "weekly", "monthly")
+_WINDOW_SOURCES = {
+    "rolling_5h": "rolling",
+    "weekly": "weekly",
+    "monthly": "monthly",
+}
+_SNAPSHOT_STATUSES = {
+    "observed",
+    "unknown",
+    "timeout",
+    "unavailable",
+    "invalid_response",
+    "not_measured",
+    "interrupted",
+    "not_applicable",
+}
+_WINDOW_STATUSES = {"observed", "unknown", "not_applicable"}
+_PERCENT_SEMANTICS = {"unknown", "used", "remaining"}
+
+
+def _utc_timestamp(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
+        seconds = float(value)
+        # OpenCode currently returns epoch milliseconds; accept seconds too so
+        # the normalizer remains useful if the endpoint unit changes.
+        if abs(seconds) >= 100_000_000_000:
+            seconds /= 1000.0
+        try:
+            return isoformat(datetime.fromtimestamp(seconds, tz=timezone.utc))
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            numeric = float(text)
+        except ValueError:
+            try:
+                return isoformat(parse_iso(text))
+            except (TypeError, ValueError):
+                return None
+        return _utc_timestamp(numeric)
+    return None
+
+
+def _raw_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(float(value)):
+        return None
+    return value
+
+
+def _raw_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _window(source: str, value: Any) -> dict[str, Any]:
+    window: dict[str, Any] = {
+        "status": "unknown",
+        "percent": None,
+        "percent_semantics": "unknown",
+        "limited": None,
+        "resets_at": None,
+        "source_window": source,
+    }
+    if not isinstance(value, dict):
+        return window
+
+    percent = _raw_number(value.get("percent"))
+    limited = _raw_bool(value.get("limited"))
+    status = value.get("status")
+    if limited is None and isinstance(status, str):
+        limited = status == "rate-limited"
+    resets_at = _utc_timestamp(value.get("resetsAt", value.get("resets_at")))
+
+    window.update(
+        {
+            "percent": percent,
+            "limited": limited,
+            "resets_at": resets_at,
+        }
+    )
+    if percent is not None or limited is not None or resets_at is not None:
+        window["status"] = "observed"
+    return window
+
+
+def _go_container(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    go = raw.get("go")
+    if isinstance(go, dict):
+        return go
+    usage = raw.get("usage")
+    if isinstance(usage, dict) and any(source in usage for source in _WINDOW_SOURCES.values()):
+        return usage
+    if any(source in raw for source in _WINDOW_SOURCES.values()):
+        return raw
+    return None
+
+
+def unknown_window(*, status: str = "unknown", source: str = "rolling") -> dict[str, Any]:
+    window = {
+        "status": status if status in _WINDOW_STATUSES else "unknown",
+        "percent": None,
+        "percent_semantics": "unknown",
+        "limited": None,
+        "resets_at": None,
+        "source_window": source,
+    }
+    return window
+
+
+def _base_attribution() -> dict[str, Any]:
+    return {
+        "scope": QUOTA_SCOPE,
+        "shared": True,
+        "personal": False,
+        "status": "not_attributable",
+        "reasons": ["workspace_shared_quota"],
+    }
+
+
+def snapshot_from_limits(
+    raw: Any,
+    *,
+    provider: str | None,
+    subscription: str | None,
+    measured_at: str | None,
+    status: str = "observed",
+) -> dict[str, Any]:
+    """Build one normalized, publishable snapshot from a raw usage response."""
+
+    normalized_measured_at = _utc_timestamp(measured_at)
+    normalized_status = status if status in _SNAPSHOT_STATUSES else "unknown"
+    container = _go_container(raw)
+    windows = {
+        name: _window(
+            _WINDOW_SOURCES[name],
+            container.get(_WINDOW_SOURCES[name]) if container is not None else None,
+        )
+        for name in WINDOW_ORDER
+    }
+    if container is None:
+        for name in WINDOW_ORDER:
+            windows[name] = unknown_window(source=_WINDOW_SOURCES[name])
+    if normalized_status == "observed" and not any(window["status"] == "observed" for window in windows.values()):
+        # The request succeeded but exposed no usable meters. Keep this
+        # explicit instead of inventing zero usage.
+        normalized_status = "unknown"
+
+    return {
+        "schema_version": QUOTA_SCHEMA_VERSION,
+        "measured_at": normalized_measured_at,
+        "status": normalized_status,
+        "source": QUOTA_SOURCE,
+        "provider": provider or None,
+        "subscription": subscription or None,
+        "scope": QUOTA_SCOPE,
+        "windows": windows,
+        "attribution": _base_attribution(),
+    }
+
+
+def unknown_snapshot(
+    *,
+    provider: str | None,
+    subscription: str | None,
+    measured_at: str | None = None,
+    status: str = "unknown",
+) -> dict[str, Any]:
+    return snapshot_from_limits(
+        None,
+        provider=provider,
+        subscription=subscription,
+        measured_at=measured_at,
+        status=status,
+    )
+
+
+def _sanitized_window(value: Any, name: str) -> dict[str, Any]:
+    source = _WINDOW_SOURCES[name]
+    if not isinstance(value, dict):
+        return unknown_window(source=source)
+    status = value.get("status")
+    if status not in _WINDOW_STATUSES:
+        status = "unknown"
+    semantics = value.get("percent_semantics")
+    if semantics not in _PERCENT_SEMANTICS:
+        semantics = "unknown"
+    return {
+        "status": status,
+        "percent": _raw_number(value.get("percent")),
+        "percent_semantics": semantics,
+        "limited": _raw_bool(value.get("limited")),
+        "resets_at": _utc_timestamp(value.get("resets_at")),
+        "source_window": source,
+    }
+
+
+def normalize_snapshot(
+    value: Any,
+    *,
+    provider: str | None,
+    subscription: str | None,
+    default_status: str = "unknown",
+) -> dict[str, Any]:
+    """Re-validate a stored/worker snapshot before publishing it.
+
+    Worker spool files are group-writable, so control must not trust arbitrary
+    keys from them. Only the normalized contract is copied; provider and
+    subscription always come from the control-owned task row.
+    """
+
+    fallback_status = default_status if default_status in _SNAPSHOT_STATUSES else "unknown"
+    if not isinstance(value, dict):
+        return unknown_snapshot(
+            provider=provider,
+            subscription=subscription,
+            status=fallback_status,
+        )
+    status = value.get("status")
+    if status not in _SNAPSHOT_STATUSES:
+        status = fallback_status
+    windows_value = value.get("windows") if isinstance(value.get("windows"), dict) else {}
+    windows = {name: _sanitized_window(windows_value.get(name), name) for name in WINDOW_ORDER}
+    return {
+        "schema_version": QUOTA_SCHEMA_VERSION,
+        "measured_at": _utc_timestamp(value.get("measured_at")),
+        "status": status,
+        "source": QUOTA_SOURCE,
+        "provider": provider or None,
+        "subscription": subscription or None,
+        "scope": QUOTA_SCOPE,
+        "windows": windows,
+        "attribution": _base_attribution(),
+    }
+
+
+def window_reset_detected(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    for name in WINDOW_ORDER:
+        old = before.get("windows", {}).get(name, {})
+        new = after.get("windows", {}).get(name, {})
+        if old.get("status") != "observed" or new.get("status") != "observed":
+            continue
+        if old.get("resets_at") and new.get("resets_at") and old["resets_at"] != new["resets_at"]:
+            return True
+        old_percent = old.get("percent")
+        new_percent = new.get("percent")
+        if old_percent is not None and new_percent is not None and new_percent < old_percent:
+            return True
+    return False
+
+
+def pair_attribution(
+    before: dict[str, Any],
+    after: dict[str, Any] | None,
+    *,
+    local_overlap: bool | None,
+) -> dict[str, Any]:
+    """Describe why no before/after delta is attributed to one agent."""
+
+    reasons = ["workspace_shared_quota", "shared_delta_not_personal"]
+    if local_overlap is True:
+        reasons.append("local_task_overlap")
+    elif local_overlap is False:
+        # Absence of a known overlap is not evidence of individual usage.
+        reasons.append("local_overlap_not_ruled_out")
+    else:
+        reasons.append("local_overlap_unknown")
+    if before.get("status") != "observed" or (after is not None and after.get("status") != "observed"):
+        reasons.append("observation_incomplete")
+    if after is not None and window_reset_detected(before, after):
+        reasons.append("window_reset_or_unknown")
+    return {
+        "scope": QUOTA_SCOPE,
+        "shared": True,
+        "personal": False,
+        "status": "not_attributable",
+        "reasons": reasons,
+    }

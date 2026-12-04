@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import json
+
+from jarvis_core.agents.quota import (
+    normalize_snapshot,
+    pair_attribution,
+    snapshot_from_limits,
+    unknown_snapshot,
+    window_reset_detected,
+)
+
+RESET_MS = 1796398614000
+RAW = {
+    "workspace": {
+        "id": "raw-workspace-id",
+        "name": "Private Workspace",
+        "usageURL": "https://private.invalid/workspace",
+        "token": "sup3r-secret-token",
+    },
+    "go": {
+        "rolling": {"percent": 10, "limited": False, "resetsAt": RESET_MS},
+        "weekly": {"percent": 25.5, "limited": True, "resetsAt": "2026-12-10T00:00:00Z"},
+        "monthly": {"percent": 0, "limited": False, "resetsAt": RESET_MS + 86_400_000},
+    },
+    "budgets": [{"secret": "do-not-publish"}],
+}
+
+
+def test_three_windows_keep_raw_percent_and_explicit_unknown_semantics():
+    snapshot = snapshot_from_limits(
+        RAW,
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:00:00Z",
+    )
+
+    assert snapshot["measured_at"] == "2026-12-04T12:00:00.000Z"
+    assert snapshot["scope"] == "workspace"
+    assert set(snapshot["windows"]) == {"rolling_5h", "weekly", "monthly"}
+    assert snapshot["windows"]["rolling_5h"]["percent"] == 10
+    assert snapshot["windows"]["rolling_5h"]["percent_semantics"] == "unknown"
+    assert snapshot["windows"]["rolling_5h"]["limited"] is False
+    assert snapshot["windows"]["rolling_5h"]["resets_at"] == "2026-12-04T15:36:54.000Z"
+    assert snapshot["windows"]["weekly"]["percent"] == 25.5
+    assert snapshot["windows"]["weekly"]["limited"] is True
+    assert snapshot["windows"]["monthly"]["percent"] == 0
+    assert snapshot["attribution"] == {
+        "scope": "workspace",
+        "shared": True,
+        "personal": False,
+        "status": "not_attributable",
+        "reasons": ["workspace_shared_quota"],
+    }
+
+
+def test_missing_windows_are_null_and_unknown_not_zero():
+    snapshot = snapshot_from_limits(
+        {"workspace": {"id": "raw-workspace-id"}},
+        provider="opencode",
+        subscription="OpenCode Personal",
+        measured_at="2026-12-04T12:00:00Z",
+    )
+
+    assert snapshot["status"] == "unknown"
+    for window in snapshot["windows"].values():
+        assert window["status"] == "unknown"
+        assert window["percent"] is None
+        assert window["limited"] is None
+        assert window["resets_at"] is None
+
+
+def test_timeout_and_interrupted_snapshots_are_explicit():
+    timeout = snapshot_from_limits(
+        None,
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:00:00Z",
+        status="timeout",
+    )
+    interrupted = unknown_snapshot(
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        status="interrupted",
+    )
+
+    assert timeout["status"] == "timeout"
+    assert timeout["measured_at"] is not None
+    assert interrupted["status"] == "interrupted"
+    assert interrupted["measured_at"] is None
+    assert all(window["percent"] is None for window in interrupted["windows"].values())
+
+
+def test_free_and_go_share_contract_without_cross_provider_values():
+    free = snapshot_from_limits(
+        None,
+        provider="opencode",
+        subscription="OpenCode Personal",
+        measured_at="2026-12-04T12:00:00Z",
+        status="not_applicable",
+    )
+    go = snapshot_from_limits(
+        RAW,
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:00:00Z",
+    )
+
+    assert free["provider"] == "opencode"
+    assert free["subscription"] == "OpenCode Personal"
+    assert all(window["percent"] is None for window in free["windows"].values())
+    assert go["provider"] == "opencode-go"
+    assert go["subscription"] == "OpenCode Go"
+    assert go["windows"]["rolling_5h"]["percent"] == 10
+    assert set(free["windows"]) == set(go["windows"]) == {"rolling_5h", "weekly", "monthly"}
+
+
+def test_normalization_drops_raw_workspace_and_unknown_keys():
+    raw = json.dumps(RAW)
+    assert "raw-workspace-id" in raw
+    snapshot = snapshot_from_limits(
+        RAW,
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:00:00Z",
+    )
+    rendered = json.dumps(snapshot)
+
+    assert "raw-workspace-id" not in rendered
+    assert "Private Workspace" not in rendered
+    assert "https://private.invalid" not in rendered
+    assert "sup3r-secret-token" not in rendered
+    assert "do-not-publish" not in rendered
+    assert "budgets" not in rendered
+
+
+def test_normalize_snapshot_ignores_untrusted_extra_fields():
+    snapshot = normalize_snapshot(
+        {
+            "measured_at": "2026-12-04T12:00:00Z",
+            "status": "observed",
+            "provider": "attacker",
+            "workspace": {"id": "raw-workspace-id"},
+            "windows": {
+                "rolling_5h": {
+                    "status": "observed",
+                    "percent": 10,
+                    "percent_semantics": "used",
+                    "limited": False,
+                    "resets_at": RESET_MS,
+                    "source_window": "rolling",
+                    "raw": "drop-me",
+                }
+            },
+        },
+        provider="opencode-go",
+        subscription="OpenCode Go",
+    )
+
+    assert snapshot["provider"] == "opencode-go"
+    assert snapshot["subscription"] == "OpenCode Go"
+    assert snapshot["windows"]["rolling_5h"]["percent"] == 10
+    assert snapshot["windows"]["rolling_5h"]["percent_semantics"] == "used"
+    assert "workspace" not in snapshot
+    assert "raw" not in snapshot["windows"]["rolling_5h"]
+
+
+def test_attribution_is_never_personal_even_without_known_overlap():
+    before = snapshot_from_limits(
+        RAW,
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:00:00Z",
+    )
+    after = snapshot_from_limits(
+        {
+            "go": {
+                "rolling": {"percent": 15, "limited": False, "resetsAt": RESET_MS},
+                "weekly": {"percent": 30, "limited": True, "resetsAt": "2026-12-10T00:00:00Z"},
+                "monthly": {"percent": 2, "limited": False, "resetsAt": RESET_MS + 86_400_000},
+            }
+        },
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:10:00Z",
+    )
+
+    attribution = pair_attribution(before, after, local_overlap=False)
+
+    assert attribution["personal"] is False
+    assert attribution["status"] == "not_attributable"
+    assert "local_overlap_not_ruled_out" in attribution["reasons"]
+    assert "shared_delta_not_personal" in attribution["reasons"]
+
+
+def test_reset_or_drop_marks_delta_non_attributable():
+    before = snapshot_from_limits(
+        RAW,
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:00:00Z",
+    )
+    after = snapshot_from_limits(
+        {
+            "go": {
+                "rolling": {"percent": 1, "limited": False, "resetsAt": RESET_MS + 18_000_000},
+                "weekly": {"percent": 25.5, "limited": True, "resetsAt": "2026-12-10T00:00:00Z"},
+                "monthly": {"percent": 0, "limited": False, "resetsAt": RESET_MS + 86_400_000},
+            }
+        },
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:10:00Z",
+    )
+
+    assert window_reset_detected(before, after) is True
+    attribution = pair_attribution(before, after, local_overlap=True)
+    assert "window_reset_or_unknown" in attribution["reasons"]
+    assert "local_task_overlap" in attribution["reasons"]
+    assert attribution["personal"] is False

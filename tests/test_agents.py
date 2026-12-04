@@ -216,6 +216,35 @@ async def test_preflight_reports_catalog_absence_without_claiming_route_failure(
 
 
 @pytest.mark.asyncio
+async def test_terminal_event_without_start_keeps_unknown_quota(agent_cfg):
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Cancel before a supervisor claims this task.",
+            timeout_seconds=5,
+        )
+        runtime.agents.cancel(task["task_id"])
+        row = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.cancelled' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        assert row is not None
+        payload = json.loads(row["data_json"])
+        validate_event("task.cancelled", payload)
+        assert payload["started_at"] is None
+        assert payload["quota"]["before"]["status"] == "not_measured"
+        assert payload["quota"]["before"]["measured_at"] is None
+        assert payload["quota"]["after"]["status"] == "unknown"
+        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert payload["quota"]["attribution"]["personal"] is False
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_agent_timeout_is_persisted_and_process_is_gone(agent_cfg, fake_opencode: FakeOpenCode):
     fake_opencode.set_control(text="SHOULD NOT FINISH", sleep_seconds=30)
     runtime = JarvisRuntime(agent_cfg)
@@ -244,6 +273,10 @@ async def test_agent_timeout_is_persisted_and_process_is_gone(agent_cfg, fake_op
         validate_event("task.failed", payload)
         assert payload["stop_reason"] == "timeout"
         assert payload["status"] == "failed"
+        assert payload["quota"]["before"]["status"] == "not_measured"
+        assert payload["quota"]["after"]["status"] == "timeout"
+        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert payload["quota"]["attribution"]["personal"] is False
     finally:
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=15)
@@ -515,7 +548,32 @@ async def test_isolated_worker_spool_completes_without_control_access(agent_cfg,
         worktrees_root=worker_root / "worktrees",
         artifacts_root=worker_root / "tasks",
     )
-    fake_opencode.set_control(text="ISOLATED WORKER RESULT", sleep_seconds=0.2)
+    fake_opencode.set_control(
+        text="ISOLATED WORKER RESULT",
+        sleep_seconds=0.2,
+        limits_before={
+            "workspace": {
+                "id": "raw-workspace-id",
+                "name": "Private Workspace",
+                "url": "https://private.invalid/workspace",
+                "token": "sup3r-secret-token",
+            },
+            "go": {
+                "rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000},
+                "weekly": {"percent": 20, "limited": False, "resetsAt": 1796398614000},
+                "monthly": {"percent": 30, "limited": False, "resetsAt": 1796398614000},
+            },
+            "budgets": [{"secret": "do-not-publish"}],
+        },
+        limits_after={
+            "workspace": {"id": "raw-workspace-id"},
+            "go": {
+                "rolling": {"percent": 15, "limited": True, "resetsAt": 1796398614000},
+                "weekly": {"percent": 25, "limited": False, "resetsAt": 1796398614000},
+                "monthly": {"percent": 35, "limited": False, "resetsAt": 1796398614000},
+            },
+        },
+    )
     worker = RunningWorker(cfg)
     runtime = JarvisRuntime(cfg)
     await runtime.start()
@@ -535,10 +593,46 @@ async def test_isolated_worker_spool_completes_without_control_access(agent_cfg,
         result = runtime.agents.result(task["task_id"])
         assert "ISOLATED WORKER RESULT" in result["result"]
         assert result["metrics"]["limits_before"]["go"]["rolling"]["percent"] == 10
-        assert result["metrics"]["limits_after"]["go"]["rolling"]["percent"] == 10
+        assert result["metrics"]["limits_after"]["go"]["rolling"]["percent"] == 15
+        assert result["metrics"]["quota_before"]["windows"]["rolling_5h"]["percent"] == 10
+        assert result["metrics"]["quota_after"]["windows"]["rolling_5h"]["percent"] == 15
+        assert result["metrics"]["quota_before"]["windows"]["rolling_5h"]["percent_semantics"] == "unknown"
+
+        started = await wait_for(
+            lambda: runtime.db.fetchone(
+                "SELECT data_json FROM event_occurrences WHERE name='task.started' AND data_json LIKE ?",
+                (f"%{task['task_id']}%",),
+            ),
+            timeout=10,
+        )
+        started_payload = json.loads(started["data_json"])
+        validate_event("task.started", started_payload)
+        assert started_payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] == 10
+        assert started_payload["quota"]["after"] is None
+        assert started_payload["quota"]["attribution"]["personal"] is False
+
+        completed = await wait_for(
+            lambda: runtime.db.fetchone(
+                "SELECT data_json FROM event_occurrences WHERE name='task.completed' AND data_json LIKE ?",
+                (f"%{task['task_id']}%",),
+            ),
+            timeout=10,
+        )
+        completed_payload = json.loads(completed["data_json"])
+        validate_event("task.completed", completed_payload)
+        assert completed_payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] == 10
+        assert completed_payload["quota"]["after"]["windows"]["rolling_5h"]["percent"] == 15
+        assert completed_payload["quota"]["after"]["windows"]["rolling_5h"]["limited"] is True
+        assert completed_payload["quota"]["attribution"]["personal"] is False
+        rendered_events = json.dumps([started_payload, completed_payload])
+        assert "raw-workspace-id" not in rendered_events
+        assert "Private Workspace" not in rendered_events
+        assert "https://private.invalid" not in rendered_events
+        assert "sup3r-secret-token" not in rendered_events
+        assert "do-not-publish" not in rendered_events
         limits = runtime.agents.limits()
         assert limits["isolation"]["mode"] == "separate-worker"
-        assert limits["providers"][0]["latest_observed"]["go"]["rolling"]["percent"] == 10
+        assert limits["providers"][0]["latest_observed"]["go"]["rolling"]["percent"] == 15
         spec = json.loads((Path(cfg.resolved_artifacts_root) / task["task_id"] / "launch.json").read_text())
         assert "JARVIS_DB_PATH" not in json.dumps(spec)
         assert "JARVIS_OAUTH_PASSWORD_HASH" not in json.dumps(spec)

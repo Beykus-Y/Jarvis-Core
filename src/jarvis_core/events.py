@@ -89,6 +89,95 @@ _RESOURCE_USAGE_SCHEMA = {
     "additionalProperties": False,
 }
 
+_QUOTA_WINDOW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string", "enum": ["observed", "unknown", "not_applicable"]},
+        "percent": {"type": ["number", "null"]},
+        "percent_semantics": {"type": "string", "enum": ["unknown", "used", "remaining"]},
+        "limited": {"type": ["boolean", "null"]},
+        "resets_at": {"type": ["string", "null"], "format": "date-time"},
+        "source_window": {"type": "string"},
+    },
+    "required": ["status", "percent", "percent_semantics", "limited", "resets_at", "source_window"],
+    "additionalProperties": False,
+}
+
+_QUOTA_ATTRIBUTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "scope": {"type": "string", "enum": ["workspace"]},
+        "shared": {"type": "boolean"},
+        "personal": {"type": "boolean"},
+        "status": {"type": "string", "enum": ["not_attributable"]},
+        "reasons": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["scope", "shared", "personal", "status", "reasons"],
+    "additionalProperties": False,
+}
+
+_QUOTA_SNAPSHOT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "schema_version": {"type": "integer", "enum": [1]},
+        "measured_at": {"type": ["string", "null"], "format": "date-time"},
+        "status": {
+            "type": "string",
+            "enum": [
+                "observed",
+                "unknown",
+                "timeout",
+                "unavailable",
+                "invalid_response",
+                "not_measured",
+                "interrupted",
+                "not_applicable",
+            ],
+        },
+        "source": {"type": "string"},
+        "provider": {"type": ["string", "null"]},
+        "subscription": {"type": ["string", "null"]},
+        "scope": {"type": "string", "enum": ["workspace"]},
+        "windows": {
+            "type": "object",
+            "properties": {
+                "rolling_5h": _QUOTA_WINDOW_SCHEMA,
+                "weekly": _QUOTA_WINDOW_SCHEMA,
+                "monthly": _QUOTA_WINDOW_SCHEMA,
+            },
+            "required": ["rolling_5h", "weekly", "monthly"],
+            "additionalProperties": False,
+        },
+        "attribution": _QUOTA_ATTRIBUTION_SCHEMA,
+    },
+    "required": [
+        "schema_version",
+        "measured_at",
+        "status",
+        "source",
+        "provider",
+        "subscription",
+        "scope",
+        "windows",
+        "attribution",
+    ],
+    "additionalProperties": False,
+}
+
+_AGENT_QUOTA_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "schema_version": {"type": "integer", "enum": [1]},
+        "scope": {"type": "string", "enum": ["workspace"]},
+        "source": {"type": "string"},
+        "before": _QUOTA_SNAPSHOT_SCHEMA,
+        "after": {"anyOf": [_QUOTA_SNAPSHOT_SCHEMA, {"type": "null"}]},
+        "attribution": _QUOTA_ATTRIBUTION_SCHEMA,
+    },
+    "required": ["schema_version", "scope", "source", "before", "after", "attribution"],
+    "additionalProperties": False,
+}
+
 _AGENT_PROPERTIES = {
     "task_id": {"type": "string"},
     "run_id": {"type": "string"},
@@ -108,6 +197,9 @@ _AGENT_PROPERTIES = {
     "message": {"type": "string"},
     "usage": _USAGE_SCHEMA,
     "resource_usage": _RESOURCE_USAGE_SCHEMA,
+    "quota": _AGENT_QUOTA_SCHEMA,
+    "quota_before": _QUOTA_SNAPSHOT_SCHEMA,
+    "quota_after": {"anyOf": [_QUOTA_SNAPSHOT_SCHEMA, {"type": "null"}]},
 }
 
 

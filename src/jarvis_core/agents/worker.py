@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
+from .quota import snapshot_from_limits
 from .resources import ProcessTracker, ResourceGovernor
 from .util import child_environment, disk_usage, read_tail, secure_read_text
 from .worker_protocol import (
@@ -26,6 +27,13 @@ from .worker_protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class UsageLimitsObservation:
+    measured_at: str
+    status: str
+    data: dict[str, Any] | None
 
 
 @dataclass
@@ -184,6 +192,22 @@ class AgentWorker:
         reason = "unknown"
         active_started = time.monotonic()
         session_id: str | None = None
+        provider = spec.get("provider")
+        subscription = spec.get("subscription")
+        quota_before = snapshot_from_limits(
+            None,
+            provider=provider,
+            subscription=subscription,
+            measured_at=None,
+            status="not_measured",
+        )
+        quota_after = snapshot_from_limits(
+            None,
+            provider=provider,
+            subscription=subscription,
+            measured_at=None,
+            status="not_measured",
+        )
         try:
             for path in (stdout_path, stderr_path):
                 path.touch(mode=0o660, exist_ok=True)
@@ -192,7 +216,15 @@ class AgentWorker:
             env = self._task_child_environment(workdir, directory / "tmp")
             env["GIT_TERMINAL_PROMPT"] = "0"
             os.makedirs(directory / "tmp", mode=0o700, exist_ok=True)
-            limits_before = self._usage_limits(spec["argv"][0], workdir, directory)
+            limits_before_observation = self._usage_limits(spec["argv"][0], workdir, directory)
+            limits_before = limits_before_observation.data
+            quota_before = snapshot_from_limits(
+                limits_before,
+                provider=provider,
+                subscription=subscription,
+                measured_at=limits_before_observation.measured_at,
+                status=limits_before_observation.status,
+            )
             process = subprocess.Popen(
                 spec["argv"],
                 cwd=str(workdir),
@@ -215,6 +247,7 @@ class AgentWorker:
                     "started_at": started_at,
                     "heartbeat_at": _now(),
                     "session_id": None,
+                    "quota_before": quota_before,
                 },
                 root=self.worker_root,
             )
@@ -258,6 +291,7 @@ class AgentWorker:
                             "started_at": started_at,
                             "heartbeat_at": _now(),
                             "session_id": session_id,
+                            "quota_before": quota_before,
                         },
                         root=self.worker_root,
                     )
@@ -298,7 +332,15 @@ class AgentWorker:
             export_info = None
             if export_ok:
                 export_info = OpenCodeAdapter.session_export_info(session_export_path)
-            limits_after = self._usage_limits(spec["argv"][0], workdir, directory)
+            limits_after_observation = self._usage_limits(spec["argv"][0], workdir, directory)
+            limits_after = limits_after_observation.data
+            quota_after = snapshot_from_limits(
+                limits_after,
+                provider=provider,
+                subscription=subscription,
+                measured_at=limits_after_observation.measured_at,
+                status=limits_after_observation.status,
+            )
             usage = {
                 "input_tokens": parsed.input_tokens,
                 "output_tokens": parsed.output_tokens,
@@ -346,6 +388,8 @@ class AgentWorker:
                 "actual_reasoning": actual_reasoning,
                 "limits_before": limits_before,
                 "limits_after": limits_after,
+                "quota_before": quota_before,
+                "quota_after": quota_after,
                 "session_export_path": str(session_export_path) if export_ok else None,
                 "error": parsed.errors[0] if parsed.errors else None,
                 "worker_pid": os.getpid(),
@@ -364,6 +408,8 @@ class AgentWorker:
                     "exit_code": None,
                     "started_at": started_at,
                     "finished_at": _now(),
+                    "quota_before": quota_before,
+                    "quota_after": quota_after,
                     "error": str(exc)[:1000],
                 },
             )
@@ -399,10 +445,11 @@ class AgentWorker:
                     process.wait(timeout=5)
         self._governor.terminate_group(pgid, signal.SIGKILL)
 
-    def _usage_limits(self, binary: str, workdir: Path, task_dir: Path) -> dict[str, Any] | None:
-        # Verified against OpenCode 2.4.4. The response shape is preserved
-        # verbatim (workspace, go.rolling/weekly/monthly, budgets) so different
-        # providers/subscriptions are never merged into one synthetic quota.
+    def _usage_limits(self, binary: str, workdir: Path, task_dir: Path) -> UsageLimitsObservation:
+        # Verified against OpenCode 2.4.4. The raw response is preserved in
+        # ``limits_before``/``limits_after`` metrics; events receive only the
+        # normalized, sanitized snapshot from ``quota``.
+        measured_at = _now()
         try:
             result = subprocess.run(
                 [binary, "api", "--standalone", "GET", "/api/experimental/usage/limits"],
@@ -413,16 +460,21 @@ class AgentWorker:
                 timeout=20,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
+        except subprocess.TimeoutExpired:
+            return UsageLimitsObservation(_now(), "timeout", None)
+        except OSError:
+            return UsageLimitsObservation(_now(), "unavailable", None)
+        measured_at = _now()
         if result.returncode != 0:
-            return None
+            return UsageLimitsObservation(measured_at, "unavailable", None)
         try:
             payload = json.loads(result.stdout)
         except ValueError:
-            return None
+            return UsageLimitsObservation(measured_at, "invalid_response", None)
         data = payload.get("data") if isinstance(payload, dict) else None
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return UsageLimitsObservation(measured_at, "invalid_response", None)
+        return UsageLimitsObservation(measured_at, "observed", data)
 
     def _export_session(self, binary: str, session_id: str, workdir: Path, output: Path, task_dir: Path) -> bool:
         try:
