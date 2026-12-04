@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import pytest
@@ -41,6 +42,15 @@ def write_fixture_outcome(outbox: Path, record: dict) -> None:
     path.chmod(0o400)
 
 
+def enable_staging_fixture_reader(monkeypatch) -> None:
+    """Permit this user-owned temp fixture; policy itself has synthetic tests."""
+    import jarvis_core.update_events as update_events_module
+
+    monkeypatch.setattr(update_events_module, "_parent_directory_trusted", lambda _info: True)
+    monkeypatch.setattr(update_events_module, "_directory_accessible_by_runtime", lambda _info: True)
+    monkeypatch.setattr(update_events_module, "_file_accessible_by_runtime", lambda _info: True)
+
+
 def sqlite_backup(source_path, backup_path) -> None:
     with sqlite3.connect(source_path) as source, sqlite3.connect(backup_path) as target:
         source.backup(target)
@@ -69,6 +79,7 @@ async def test_update_terminal_native_catalog_delivery_and_rollback_dedupe(
 
     fixture_outbox = settings.data_dir / "update-outbox"
     monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", fixture_outbox)
+    enable_staging_fixture_reader(monkeypatch)
     server = server_factory(settings)
     runtime = server.application.runtime
     definition = next(item for item in runtime.events.catalog() if item["name"] == UPDATE_EVENT_NAME)
@@ -146,6 +157,7 @@ async def test_update_outbox_waits_for_normal_mode_and_imports_after_resume(
 
     fixture_outbox = settings.data_dir / "update-outbox"
     monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", fixture_outbox)
+    enable_staging_fixture_reader(monkeypatch)
     server = server_factory(settings)
     runtime = server.application.runtime
     async with httpx2.AsyncClient() as http:
@@ -210,6 +222,7 @@ def test_root_group_fixture_contract_and_symlink_outbox_fail_closed(settings, tm
     import jarvis_core.update_events as update_events_module
 
     monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", fixture_outbox)
+    enable_staging_fixture_reader(monkeypatch)
     assert read_update_outbox()[0]["update_id"] == record["update_id"]
 
     alternate = tmp_path / "alternate"
@@ -222,3 +235,45 @@ def test_root_group_fixture_contract_and_symlink_outbox_fail_closed(settings, tm
     monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", symlink_outbox)
     with pytest.raises(UpdateOutcomeError):
         read_update_outbox()
+
+
+def test_root_control_group_metadata_allows_jarvis_and_denies_worker_and_bad_modes():
+    import stat
+
+    import jarvis_core.update_events as update_events_module
+
+    directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=4200)
+    record = SimpleNamespace(st_mode=stat.S_IFREG | 0o440, st_uid=0, st_gid=4200, st_nlink=1)
+    assert update_events_module._directory_accessible_by_runtime(directory, euid=1200, groups={4200})
+    assert update_events_module._file_accessible_by_runtime(record, euid=1200, groups={4200})
+
+    # The isolated worker UID is not in the control reader group.
+    assert not update_events_module._directory_accessible_by_runtime(directory, euid=1201, groups={4300})
+    assert not update_events_module._file_accessible_by_runtime(record, euid=1201, groups={4300})
+    # Root ownership does not bypass the dedicated service reader boundary.
+    assert not update_events_module._directory_accessible_by_runtime(directory, euid=0, groups={4200})
+    assert not update_events_module._file_accessible_by_runtime(record, euid=0, groups={4200})
+
+    for mode in (0o770, 0o751, 0o755):
+        unsafe_dir = SimpleNamespace(st_mode=stat.S_IFDIR | mode, st_uid=0, st_gid=4200)
+        assert not update_events_module._directory_accessible_by_runtime(unsafe_dir, euid=1200, groups={4200})
+    for mode in (0o460, 0o441, 0o444):
+        unsafe_file = SimpleNamespace(st_mode=stat.S_IFREG | mode, st_uid=0, st_gid=4200, st_nlink=1)
+        assert not update_events_module._file_accessible_by_runtime(unsafe_file, euid=1200, groups={4200})
+    linked_record = SimpleNamespace(st_mode=stat.S_IFREG | 0o440, st_uid=0, st_gid=4200, st_nlink=2)
+    assert not update_events_module._file_accessible_by_runtime(linked_record, euid=1200, groups={4200})
+    assert update_events_module._parent_directory_trusted(
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=4200), groups={4200}
+    )
+    assert not update_events_module._parent_directory_trusted(
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o770, st_uid=0, st_gid=4200), groups={4200}
+    )
+    assert not update_events_module._parent_directory_trusted(
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=1200, st_gid=4200), groups={4200}
+    )
+    assert not update_events_module._parent_directory_trusted(
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o751, st_uid=0, st_gid=4200), groups={4200}
+    )
+    assert not update_events_module._parent_directory_trusted(
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=4300), groups={4200}
+    )

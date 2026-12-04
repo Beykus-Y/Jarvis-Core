@@ -47,17 +47,27 @@ only after normal admission is available: at normal startup or after a
 successful resume commit. It does not read the outbox or dispatch while
 `draining` or `health_only`.
 
-The fake fixture writes records owned by the test account in a `0700`
-directory, with `0400` files; tests substitute that fixed root constant only
-in-process. For the configured root-owned updater outbox, the `jarvis-core`
-service needs read/traverse access through a dedicated shared group (for
-example, directory `root:jarvis-core` mode `0750` and records mode `0440`),
-with no group/other write access. The service remains read-only to that outbox.
-The current #15 writer creates files as mode `0400`; if it runs as root, that
-is not readable by the service group. The updater owner must align file mode
-or ACL before runtime import can work on a host. This candidate did not create
-host groups, directories, ACLs, or permissions and fails closed when the
-service cannot read a record.
+The fake fixture writes records as the test account into a `0700` directory,
+with `0400` files. These user-owned fixtures do not test host permissions; the
+test-only staging hook is limited to those temporary paths. Separate policy
+tests use synthetic UID/GID and mode metadata: only a non-root reader in the
+dedicated control group is accepted; a worker UID outside that group, root as
+the runtime, wrong owners/groups, writable modes, other-access modes, and
+hard-linked records are rejected.
+
+The production handoff contract is strict: the fixed outbox directory must be
+root-owned, owned by the dedicated `jarvis-core` reader group, and exactly
+`0750`; records must be root-owned, in that same reader group, single-link
+regular files, and exactly `0440`. Its parent must be root-owned, traversable
+by the reader group through its dedicated group, with no other access, and not
+group/other writable. The `jarvis-core` process
+must be a non-root member of the reader group. `jarvis-exec` must not belong to
+that group. ACLs must not grant access beyond this contract. The service opens
+fixed paths with no-follow flags and only reads bounded records. The current
+#15 writer still emits `0400` records, which this reader rejects; the writer
+and disposable VM owner must align and independently verify the handoff before
+host use. No host groups, directories, ACLs, chmod/chgrp, or permissions were
+changed here. Missing or rejected metadata prevents update notifications.
 
 Event IDs are stable hashes of the update ID. The app database uses that ID as
 its event-occurrence key. A separate service-owned

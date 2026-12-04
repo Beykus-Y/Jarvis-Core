@@ -108,28 +108,52 @@ def update_event_data(outcome: dict[str, Any]) -> dict[str, Any]:
     return {key: checked[key] for key in ROOT_FIELDS if key != "schema_version"}
 
 
-def _directory_accessible_by_runtime(info: os.stat_result) -> bool:
-    if not stat.S_ISDIR(info.st_mode):
-        return False
-    if info.st_uid == os.geteuid():
-        return bool(info.st_mode & stat.S_IRUSR and info.st_mode & stat.S_IXUSR)
-    if info.st_uid != 0:
-        return False
-    groups = set(os.getgroups()) | {os.getegid()}
-    return info.st_gid in groups and bool(info.st_mode & stat.S_IRGRP and info.st_mode & stat.S_IXGRP)
+def _directory_accessible_by_runtime(
+    info: os.stat_result, *, euid: int | None = None, groups: set[int] | None = None
+) -> bool:
+    """Accept only a root-owned, dedicated-group 0750 outbox.
+
+    Explicit identity inputs keep the authorization boundary testable without
+    changing the test process UID/GID. The service must be in the reader group;
+    root ownership alone never grants the runtime a bypass.
+    """
+    effective_uid = os.geteuid() if euid is None else euid
+    reader_groups = set(os.getgroups()) | {os.getegid()} if groups is None else groups
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == 0
+        and info.st_gid in reader_groups
+        and stat.S_IMODE(info.st_mode) == 0o750
+        and effective_uid != 0
+    )
 
 
-def _file_accessible_by_runtime(info: os.stat_result) -> bool:
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        return False
-    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        return False
-    if info.st_uid == os.geteuid():
-        return bool(info.st_mode & stat.S_IRUSR)
-    if info.st_uid != 0:
-        return False
-    groups = set(os.getgroups()) | {os.getegid()}
-    return info.st_gid in groups and bool(info.st_mode & stat.S_IRGRP)
+def _file_accessible_by_runtime(
+    info: os.stat_result, *, euid: int | None = None, groups: set[int] | None = None
+) -> bool:
+    """Accept one-link root-owned 0440 records readable via the control group."""
+    effective_uid = os.geteuid() if euid is None else euid
+    reader_groups = set(os.getgroups()) | {os.getegid()} if groups is None else groups
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and info.st_uid == 0
+        and info.st_gid in reader_groups
+        and stat.S_IMODE(info.st_mode) == 0o440
+        and effective_uid != 0
+    )
+
+
+def _parent_directory_trusted(info: os.stat_result, *, groups: set[int] | None = None) -> bool:
+    reader_groups = set(os.getgroups()) | {os.getegid()} if groups is None else groups
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == 0
+        and info.st_gid in reader_groups
+        and bool(info.st_mode & stat.S_IXGRP)
+        and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        and not info.st_mode & 0o007
+    )
 
 
 def _decode_object(raw: bytes) -> dict[str, Any]:
@@ -163,7 +187,7 @@ def read_update_outbox() -> list[dict[str, Any]]:
         return []
     if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
         raise UpdateOutcomeError("update outcome parent directory is not trusted")
-    if parent_info.st_uid not in {0, os.geteuid()} or parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    if not _parent_directory_trusted(parent_info):
         raise UpdateOutcomeError("update outcome parent directory permissions are unsafe")
     try:
         directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
