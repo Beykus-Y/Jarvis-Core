@@ -458,10 +458,17 @@ class SQLiteTransactionTarget(FixtureTarget):
     def enqueue_update_event(self, release, status):
         self.events.append(f"outbox:{status}")
         path = self.outbox_root / f"{release.commit}-{status}.json"
-        with path.open("xb") as handle:
+        temp_path = path.with_suffix(".tmp")
+        with temp_path.open("xb") as handle:
             handle.write(canonical({"commit": release.commit, "status": status}))
             handle.flush()
             os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        directory_fd = os.open(self.outbox_root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
         return True
 
 

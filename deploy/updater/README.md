@@ -26,13 +26,14 @@ python deploy/updater/update_runner.py <stage-id>
 `/etc/jarvis-core-updater/github-actions-read-token` с режимом `0400`. Внешний
 секрет не возвращается в вывод.
 
-Передача без SSH: CI публикует bundle как artifact, а владелец подписывает
-точный manifest и отдельный ticket на доверенной машине. Пакет можно передать
-через аутентифицированный provider console/file handoff и положить в заранее
-подготовленный локальный staging inbox. На целевой машине каталог и файлы
-запечатываются с ожидаемыми владельцем и правами. Не следует давать MCP/OpenCode
-доступ к inbox или install executor. Входящий root HTTP endpoint и загрузчик по
-произвольному URL не нужны.
+Передача без SSH: после подготовки артефакта внешним release process владелец
+подписывает точный manifest и отдельный ticket на доверенной машине. Нынешний CI
+запускает lint, format и tests; он не собирает и не публикует release bundle.
+Подписанный пакет можно передать через аутентифицированный provider console/file
+handoff и положить в заранее подготовленный локальный staging inbox. На целевой
+машине каталог и файлы запечатываются с ожидаемыми владельцем и правами. Не
+следует давать MCP/OpenCode доступ к inbox или install executor. Входящий root
+HTTP endpoint и загрузчик по произвольному URL не нужны.
 
 ## Fence и durable status: ожидаемый контракт
 
