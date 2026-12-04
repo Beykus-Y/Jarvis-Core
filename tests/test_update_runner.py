@@ -174,6 +174,31 @@ def test_ci_gate_rejects_wrong_sha_pending_failed_and_skipped(signed_stage, fiel
         verifier.verify("fixture-001")
 
 
+def test_ci_gate_rejects_wrong_repository_workflow_and_missing_required_job(signed_stage):
+    verifier, _, _, client = signed_stage
+    valid = client.run
+    invalid_runs = [
+        (
+            CIRun(valid.run_id, "Beykus-Y/Other", valid.workflow_name, COMMIT, "completed", "success", 1, valid.jobs),
+            "fixed repository",
+        ),
+        (
+            CIRun(valid.run_id, valid.repository, "Other workflow", COMMIT, "completed", "success", 1, valid.jobs),
+            "fixed repository CI workflow",
+        ),
+        (
+            CIRun(
+                valid.run_id, valid.repository, valid.workflow_name, COMMIT, "completed", "success", 1, valid.jobs[:1]
+            ),
+            "missing a required",
+        ),
+    ]
+    for run, message in invalid_runs:
+        client.run = run
+        with pytest.raises(UpdateVerificationError, match=message):
+            verifier.verify("fixture-001")
+
+
 def test_github_client_queries_only_fixed_repository_run_and_jobs(monkeypatch):
     requests = []
     run_json = {
