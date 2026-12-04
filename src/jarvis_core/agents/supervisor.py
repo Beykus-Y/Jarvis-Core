@@ -1031,6 +1031,7 @@ class AgentSupervisor:
         finished = self.repository.finish(
             task_id,
             status=state,
+            started_at=started_at,
             finished_at=finished_at,
             exit_code=status.get("exit_code"),
             stop_reason=status.get("stop_reason") or state,

@@ -215,6 +215,7 @@ class AgentRepository:
         status: str,
         finished_at: str,
         exit_code: int | None,
+        started_at: str | None = None,
         stop_reason: str,
         result_available: bool,
         result_summary: str | None,
@@ -236,7 +237,8 @@ class AgentRepository:
             conn.execute(
                 """
                 UPDATE agent_tasks SET
-                    status=?, finished_at=?, exit_code=?, stop_reason=?, result_available=?,
+                    status=?, started_at=COALESCE(started_at, ?), finished_at=?, exit_code=?,
+                    stop_reason=?, result_available=?,
                     result_summary=?, metrics_json=?, artifact_dir=COALESCE(?, artifact_dir),
                     stdout_path=COALESCE(?, stdout_path), stderr_path=COALESCE(?, stderr_path),
                     session_export_path=COALESCE(?, session_export_path), error=?,
@@ -245,6 +247,7 @@ class AgentRepository:
                 """,
                 (
                     status,
+                    started_at,
                     finished_at,
                     exit_code,
                     stop_reason,

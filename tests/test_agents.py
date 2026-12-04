@@ -245,6 +245,72 @@ async def test_terminal_event_without_start_keeps_unknown_quota(agent_cfg):
 
 
 @pytest.mark.asyncio
+async def test_fast_worker_status_emits_started_with_persisted_before_quota(agent_cfg, tmp_path: Path):
+    from jarvis_core.agents.quota import snapshot_from_limits
+
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor.db.open()
+    try:
+        runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Finish before the supervisor observes started.json.",
+            timeout_seconds=5,
+        )
+        task = runtime.agents.repository.claim_next()
+        assert task is not None
+        task_dir = tmp_path / "fast-task"
+        task_dir.mkdir()
+        raw = {
+            "go": {
+                "rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000},
+                "weekly": {"percent": 20, "limited": False, "resetsAt": 1796398614000},
+                "monthly": {"percent": 30, "limited": False, "resetsAt": 1796398614000},
+            }
+        }
+        status = {
+            "state": "completed",
+            "stop_reason": "exit_0",
+            "exit_code": 0,
+            "started_at": "2026-12-04T12:00:00.000Z",
+            "finished_at": "2026-12-04T12:01:00.000Z",
+            "quota_before": snapshot_from_limits(
+                raw,
+                provider="opencode",
+                subscription="OpenCode Personal",
+                measured_at="2026-12-04T12:00:00.000Z",
+            ),
+            "quota_after": snapshot_from_limits(
+                raw,
+                provider="opencode",
+                subscription="OpenCode Personal",
+                measured_at="2026-12-04T12:01:00.000Z",
+            ),
+        }
+        spec = {
+            "task_dir": str(task_dir),
+            "stdout_path": str(task_dir / "stdout.log"),
+            "stderr_path": str(task_dir / "stderr.log"),
+        }
+        await supervisor._finalize_worker(task, spec, status)
+        started = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.started' AND data_json LIKE ?",
+            (f"%{task['id']}%",),
+        )
+        assert started is not None
+        payload = json.loads(started["data_json"])
+        validate_event("task.started", payload)
+        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] == 10
+        assert payload["quota"]["after"] is None
+        assert runtime.db.scalar("SELECT COUNT(*) FROM event_occurrences WHERE name='task.started'") == 1
+    finally:
+        supervisor.db.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_agent_timeout_is_persisted_and_process_is_gone(agent_cfg, fake_opencode: FakeOpenCode):
     fake_opencode.set_control(text="SHOULD NOT FINISH", sleep_seconds=30)
     runtime = JarvisRuntime(agent_cfg)
