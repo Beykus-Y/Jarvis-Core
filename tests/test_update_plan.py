@@ -8,13 +8,14 @@ def test_prepare_update_reports_pinned_source_and_unverified_artifact():
 
     assert plan["status"] == "blocked"
     assert plan["ready_to_apply"] is False
-    assert plan["source"]["pin_verified"] is True
+    assert plan["source"]["pin_match"] is True
     assert plan["source"]["commit"] == PINNED_CANDIDATE_SHA
     assert plan["evidence"]["verified"]["source_ci"] == {
         "workflow": "CI",
         "run_id": 47382319637,
         "conclusion": "success",
     }
+    assert plan["evidence"]["verified"]["pinned_source_input_matches_allowlist"] is True
     assert plan["evidence"]["pending"] == ["build_and_attest_immutable_release_artifact"]
     assert "release_artifact_sha256" in plan["evidence"]["unknown"]
     assert plan["database"]["source_migration"] == "v4_to_v5"

@@ -39,11 +39,11 @@ def prepare_update(commit: str) -> dict[str, Any]:
             "repository": "Beykus-Y/Jarvis-Core",
             "ref_at_pin_time": "DEV",
             "commit": PINNED_CANDIDATE_SHA,
-            "pin_verified": True,
+            "pin_match": True,
         },
         "evidence": {
             "verified": {
-                "source_commit": True,
+                "pinned_source_input_matches_allowlist": True,
                 "source_ci": {"workflow": "CI", "run_id": 47382319637, "conclusion": "success"},
                 "source_schema_migration": {
                     "from": 4,
