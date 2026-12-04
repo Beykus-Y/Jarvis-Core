@@ -187,3 +187,15 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     )
     async def get_agent_limits() -> dict[str, Any]:
         return service.limits()
+
+    @mcp.tool(
+        title="Preflight agent request",
+        description=(
+            "Read-only readiness snapshot for an allowed project and exact provider/model. "
+            "Separates configured, observed, verified, and unknown evidence; no task is started."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_agent_preflight(project: str, model: str, executor: str = "opencode") -> dict[str, Any]:
+        return service.preflight(project=project, model=model, executor=executor)

@@ -138,6 +138,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                     "cancel_agent_task",
                     "list_active_agent_tasks",
                     "get_agent_limits",
+                    "get_agent_preflight",
                 ],
                 "events": {
                     "supported": True,
@@ -157,6 +158,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                         "simulation_only": True,
                     }
                 ],
+                "agent_runtime": runtime.agents.runtime_info(),
             },
             "security": {
                 "bind": "127.0.0.1",
