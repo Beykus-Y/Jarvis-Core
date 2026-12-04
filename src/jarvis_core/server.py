@@ -28,6 +28,7 @@ from .protocol import (
 )
 from .runtime import JarvisRuntime
 from .timeutil import isoformat, parse_iso, utcnow
+from .update_plan import prepare_update as build_update_plan
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,22 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         }
 
     @mcp.tool(
+        title="Prepare Jarvis Core update",
+        description=(
+            "Return a read-only plan for the one source-pinned full commit SHA, separating verified, pending, "
+            "and unknown evidence. Does not fetch, build, install, run commands, contact a deployment target, "
+            "or apply an update."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def prepare_update(commit: str) -> dict[str, Any]:
+        """Describe update evidence without changing any state."""
+
+        require_tool_scope(READ_SCOPE)
+        return build_update_plan(commit)
+
+    @mcp.tool(
         title="Get Jarvis Core server information",
         description=(
             "Return the server version, supported MCP protocol versions, advertised capabilities, "
@@ -140,6 +157,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                     "list_active_agent_tasks",
                     "get_agent_limits",
                     "get_agent_preflight",
+                    "prepare_update",
                 ],
                 "events": {
                     "supported": True,

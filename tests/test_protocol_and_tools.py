@@ -63,6 +63,7 @@ async def test_modern_client_tools_lifecycle(server):
             "get_task_status",
             "get_task_result",
             "get_task_event_delivery",
+            "prepare_update",
             "list_agent_executors",
             "list_agent_models",
             "start_agent_task",
@@ -76,6 +77,9 @@ async def test_modern_client_tools_lifecycle(server):
         } <= set(tools)
         diagnostics_scheme = tools["get_task_event_delivery"].meta["securitySchemes"][0]
         assert diagnostics_scheme == {"type": "noauth"}
+        prepare_update_tool = tools["prepare_update"]
+        assert prepare_update_tool.annotations.read_only_hint is True
+        assert prepare_update_tool.annotations.destructive_hint is False
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"
@@ -88,6 +92,19 @@ async def test_modern_client_tools_lifecycle(server):
         assert info["execution"]["arbitrary_shell"] is False
         assert "executors" in info["execution"]["agent_runtime"]
         assert "control_data_dir" not in str(info["execution"]["agent_runtime"])
+        assert "prepare_update" in info["capabilities"]["tools"]
+        update_plan = (
+            await client.call_tool(
+                "prepare_update",
+                {"commit": "c00413a50c01d18a495e82ae227bae3f81212faa"},
+            )
+        ).structured_content
+        assert update_plan["status"] == "blocked"
+        assert update_plan["ready_to_apply"] is False
+        assert update_plan["apply"]["implemented"] is False
+        assert update_plan["evidence"]["unknown"]
+        rejected_plan = (await client.call_tool("prepare_update", {"commit": "a" * 40})).structured_content
+        assert rejected_plan["status"] == "rejected"
         preflight = (
             await client.call_tool(
                 "get_agent_preflight",
