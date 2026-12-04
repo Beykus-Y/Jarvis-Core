@@ -45,6 +45,8 @@ class AgentRepository:
         timeout_seconds: int,
         branch: str | None,
         worktree: str | None,
+        base_ref: str | None = None,
+        base_sha: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a queued task. Return ``(row, created)``; an identical retry is idempotent."""
 
@@ -60,8 +62,9 @@ class AgentRepository:
                 INSERT INTO agent_tasks(
                     id, run_id, request_hash, project, project_path, executor, provider,
                     model, reasoning, subscription, prompt, timeout_seconds, branch, worktree,
+                    base_ref, base_sha,
                     status, created_at, queued_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
                 """,
                 (
                     task_id,
@@ -78,6 +81,8 @@ class AgentRepository:
                     timeout_seconds,
                     branch,
                     worktree,
+                    base_ref,
+                    base_sha,
                     now,
                     now,
                 ),
@@ -90,6 +95,10 @@ class AgentRepository:
         if row is None:
             raise AgentTaskNotFound(task_id)
         return dict(row)
+
+    def get_if_exists(self, task_id: str) -> dict[str, Any] | None:
+        row = self.db.fetchone("SELECT * FROM agent_tasks WHERE id=?", (task_id,))
+        return row_dict(row)
 
     def list_active(self) -> list[dict[str, Any]]:
         rows = self.db.fetchall(
@@ -136,6 +145,13 @@ class AgentRepository:
         self.db.execute(
             "UPDATE agent_tasks SET session_id=? WHERE id=? AND (session_id IS NULL OR session_id='')",
             (session_id, task_id),
+        )
+
+    def set_git_context(self, task_id: str, *, branch: str, base_sha: str, base_ref: str = "HEAD") -> None:
+        self.db.execute(
+            "UPDATE agent_tasks SET branch=?, base_sha=?, base_ref=COALESCE(base_ref, ?) "
+            "WHERE id=? AND status='starting'",
+            (branch, base_sha, base_ref, task_id),
         )
 
     def heartbeat(self, task_id: str, *, at: str | None = None) -> None:
