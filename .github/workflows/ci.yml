@@ -363,3 +363,34 @@ jobs:
             dist/offline/candidate-evidence.json
           if-no-files-found: error
           retention-days: 14
+
+  bundle-install-acceptance:
+    needs: package-candidate
+    if: needs.package-candidate.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install verifier test dependency
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install 'cryptography==44.0.3'
+      - name: Download the exact offline candidate from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: jarvis-core-offline-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/jarvis-offline-candidate
+      - name: Verify signature fixture, install actual bundle, and run installed CLI
+        run: >-
+          .venv/bin/python .github/scripts/accept_offline_bundle.py
+          --artifact-dir "$RUNNER_TEMP/jarvis-offline-candidate"
+          --commit "$SOURCE_SHA"
+          --run-id "$GITHUB_RUN_ID"
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
