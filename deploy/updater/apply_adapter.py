@@ -280,17 +280,64 @@ class FixedLocalMaintenanceControl:
         accepting = value["accepting_work"]
         status = value["state"]
         if (
-            mode not in {"normal", "draining", "health_only", "error", "unknown"}
+            not isinstance(mode, str)
+            or mode not in {"normal", "draining", "health_only", "error", "unknown"}
             or type(generation) is not int
             or generation < 0
             or type(active) is not int
             or active < 0
             or type(active_known) is not bool
             or type(accepting) is not bool
+            or not isinstance(status, str)
             or status not in {"observed", "unknown", "error"}
         ):
             raise UpdateVerificationError("maintenance status is malformed")
         return MaintenanceState(mode, generation, active, active_known, accepting, status)
+
+    @classmethod
+    def _transition_state(
+        cls,
+        value: Mapping[str, Any],
+        *,
+        mode: str,
+        state: str,
+        generation_after: int | None = None,
+    ) -> MaintenanceState:
+        """Validate one exact runtime transition response, then normalize its state label.
+
+        Runtime uses ``state=health_only`` for a completed drain and
+        ``state=normal`` for a committed resume. Ordinary status reads use
+        ``state=observed``. Only these operation-specific pairs are accepted;
+        the transition checks make them safe to represent internally as
+        ``observed`` for the adapter's shared fence matcher.
+        """
+        if not isinstance(value, Mapping) or value.get("mode") != mode or value.get("state") != state:
+            raise UpdateVerificationError("maintenance transition response did not match the requested operation")
+        normalized = dict(value)
+        normalized["state"] = "observed"
+        result = cls._state(normalized)
+        if mode == "health_only":
+            if (
+                state != "health_only"
+                or result.generation < 1
+                or result.active_tasks_known is not True
+                or result.active != 0
+                or result.accepting_work is not False
+            ):
+                raise UpdateVerificationError("maintenance drain response did not prove a held zero-active fence")
+        elif mode == "normal":
+            if (
+                state != "normal"
+                or type(generation_after) is not int
+                or generation_after < 1
+                or result.generation <= generation_after
+                or result.active_tasks_known is not True
+                or result.accepting_work is not True
+            ):
+                raise UpdateVerificationError("maintenance resume response did not prove the matching generation")
+        else:
+            raise UpdateVerificationError("unsupported maintenance transition")
+        return result
 
     def status(self) -> MaintenanceState:
         return self._state(self._call("get_maintenance_status"))
@@ -298,12 +345,19 @@ class FixedLocalMaintenanceControl:
     def begin(self, *, timeout_seconds: int) -> MaintenanceState:
         if type(timeout_seconds) is not int or timeout_seconds < 1 or timeout_seconds > DEFAULT_DRAIN_SECONDS:
             raise UpdateVerificationError("maintenance drain timeout is invalid")
-        return self._state(self._call("begin_maintenance", {"timeout_seconds": timeout_seconds}))
+        value = self._call("begin_maintenance", {"timeout_seconds": timeout_seconds})
+        return self._transition_state(value, mode="health_only", state="health_only")
 
     def resume(self, *, generation: int) -> MaintenanceState:
         if type(generation) is not int or generation <= 0:
             raise UpdateVerificationError("maintenance generation is invalid")
-        return self._state(self._call("resume_maintenance", {"generation": generation}))
+        value = self._call("resume_maintenance", {"generation": generation})
+        return self._transition_state(
+            value,
+            mode="normal",
+            state="normal",
+            generation_after=generation,
+        )
 
     def authenticated_health(self) -> tuple[bool, bool]:
         ping = self._call("ping").get("status") == "ok"
