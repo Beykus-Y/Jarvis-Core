@@ -112,7 +112,8 @@ Principal берётся из OAuth subject (`owner`) или `local`, если a
 - v4 — agent_tasks, agent_executor_state, task/run/session IDs, metrics,
   heartbeat, stop reason и terminal-event flags.
 
-Транзакции пишутся через `BEGIN IMMEDIATE`, один процесс-владелец. Это
+Транзакции пишутся через `BEGIN IMMEDIATE`; MCP и supervisor — два процесса,
+которые сериализуют запись через SQLite. Это
 осознанное ограничение: горизонтальное масштабирование потребует общего
 хранилища и lease для доставки.
 
@@ -377,7 +378,8 @@ events/subscribe
 - OpenCode — единственный реальный адаптер 0.2; Codex/Antigravity/Alibaba —
   будущие адаптеры;
 - глобальный журнал и Google Sheets принадлежат оркестратору Джарвис, не Jarvis Core;
-- один процесс/одна SQLite-база;
+- MCP и supervisor — два процесса на одну SQLite-базу; несколько независимых
+  supervisor-реплик пока не поддерживаются;
 - один owner principal;
 - at-least-once webhook delivery;
 - нет cursor replay;

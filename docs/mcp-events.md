@@ -334,5 +334,6 @@ HMAC-SHA256(
 - нет polling/streaming;
 - нет `gap`/`terminated`;
 - нет batch delivery;
-- один worker;
+- worker может работать в MCP-процессе и supervisor; SQLite claim/lease
+  сериализует доставку и не допускает дублей;
 - при потере `secrets.key` сохранённые webhook-секреты не расшифровать.

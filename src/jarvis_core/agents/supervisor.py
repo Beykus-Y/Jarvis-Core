@@ -76,7 +76,6 @@ class AgentSupervisor:
         self.secret_box.load()
         await self.events.start_worker()
         await self._recover()
-        await self._update_executor_state()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             with suppress(NotImplementedError):

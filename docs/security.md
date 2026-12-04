@@ -268,7 +268,8 @@ Unit не устанавливается автоматически. См. `depl
 
 ## 11. Остаточные риски
 
-- Один owner и один процесс.
+- Один owner; MCP и supervisor — два процесса на одну SQLite-базу, без
+  multi-replica деплоя.
 - SQLite не заменяет внешний аудит-лог.
 - DCR без allowlist redirect-хостов.
 - In-memory login throttle.
