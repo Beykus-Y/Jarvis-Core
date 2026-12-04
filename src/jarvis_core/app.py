@@ -21,6 +21,7 @@ from .capabilities import (
     OAuthDiscoveryMiddleware,
 )
 from .config import Settings
+from .maintenance import MaintenanceError, MaintenanceFenced
 from .runtime import JarvisRuntime
 from .server import register_event_methods, register_tools
 
@@ -35,6 +36,27 @@ INSTRUCTIONS = (
     "separate supervisor process and are inspected with the agent task tools. Authorization uses OAuth "
     "when enabled."
 )
+
+
+class OAuthMaintenanceFence:
+    """Serialize OAuth write endpoints with maintenance transitions."""
+
+    _WRITE_PATHS = {"/authorize", "/token", "/register", "/revoke", "/oauth/login"}
+
+    def __init__(self, app: Any, runtime: JarvisRuntime) -> None:
+        self.app = app
+        self.runtime = runtime
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("path") not in self._WRITE_PATHS:
+            await self.app(scope, receive, send)
+            return
+        try:
+            with self.runtime.maintenance.admission():
+                await self.app(scope, receive, send)
+        except (MaintenanceFenced, MaintenanceError):
+            response = JSONResponse({"error": "maintenance_fenced"}, status_code=503)
+            await response(scope, receive, send)
 
 
 @dataclass
@@ -155,4 +177,5 @@ def create_application(settings: Settings) -> JarvisApplication:
             path="/authorize",
             issuer=settings.public_base_url.rstrip("/") + "/",
         )
+        app = OAuthMaintenanceFence(app, runtime)
     return JarvisApplication(settings=settings, runtime=runtime, mcp=mcp, app=app)

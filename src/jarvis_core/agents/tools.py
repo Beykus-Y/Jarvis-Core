@@ -16,6 +16,7 @@ from ..errors import (
     ExecutorUnavailable,
     ProjectNotAllowed,
 )
+from ..maintenance import MaintenanceError, MaintenanceFenced
 from ..runtime import JarvisRuntime
 from ..server import require_tool_scope
 
@@ -109,6 +110,8 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             )
         except (AgentValidationError, AgentTaskConflict, ExecutorUnavailable, ProjectNotAllowed) as exc:
             raise ToolError(str(exc)) from exc
+        except (MaintenanceFenced, MaintenanceError) as exc:
+            raise ToolError("Task admission is fenced by maintenance") from exc
 
     @mcp.tool(
         title="Get agent task status",
@@ -166,6 +169,8 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             return service.cancel(task_id)
         except (AgentValidationError, AgentTaskNotFound) as exc:
             raise ToolError(str(exc)) from exc
+        except (MaintenanceFenced, MaintenanceError) as exc:
+            raise ToolError("Task writes are fenced by maintenance") from exc
 
     @mcp.tool(
         title="List active agent tasks",

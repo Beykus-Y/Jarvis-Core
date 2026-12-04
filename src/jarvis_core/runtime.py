@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from contextlib import suppress
 from typing import Any
 
 from .agents.service import AgentControlService
@@ -11,6 +13,7 @@ from .auth import SQLiteOAuthProvider, create_oauth_provider
 from .config import Settings
 from .db import Database
 from .events import PRINCIPAL_LOCAL, EventService
+from .maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from .secrets import SecretBox
 from .tasks import TaskService
 from .webhooks import WebhookPolicy, WebhookSender
@@ -22,6 +25,7 @@ class JarvisRuntime:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.db = Database(settings.database_path)
+        self.maintenance = MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
         self.secret_box = SecretBox(settings.secret_key_path)
         self.policy = WebhookPolicy(allow_loopback_http=settings.allow_loopback_http_webhooks)
         self.sender = WebhookSender(self.policy, timeout_seconds=settings.webhook_timeout_seconds)
@@ -35,20 +39,32 @@ class JarvisRuntime:
             settings,
             principal=PRINCIPAL_LOCAL,
         )
-        self.tasks = TaskService(self.db, self.events, settings)
-        self.agents = AgentControlService(settings, self.db, self.events)
+        self.tasks = TaskService(self.db, self.events, settings, maintenance=self.maintenance)
+        self.agents = AgentControlService(settings, self.db, self.events, self.maintenance)
         self._started = False
+        self._db_open = False
         self._started_monotonic: float | None = None
+        self._maintenance_background_started = False
+        self._maintenance_state = {"mode": "error", "generation": 0, "updated_at": None}
+        self._resume_lock = asyncio.Lock()
 
     async def start(self) -> None:
         if self._started:
             return
-        self.db.open()
-        self.secret_box.load()
-        if self.oauth_provider is not None:
-            self.oauth_provider.cleanup_expired()
-        await self.events.start_worker()
-        await self.tasks.resume_pending()
+        try:
+            self._maintenance_state = self.maintenance.status()
+        except MaintenanceError:
+            self._maintenance_state = {"mode": "error", "generation": 0, "updated_at": None}
+        if self._maintenance_state["mode"] in {"normal", "draining"}:
+            self.db.open()
+            self._db_open = True
+            await self._start_maintenance_background(cleanup_oauth=self._maintenance_state["mode"] == "normal")
+        else:
+            try:
+                self.db.open(read_only=True)
+                self._db_open = True
+            except Exception:
+                self.db.close()
         self._started = True
         self._started_monotonic = time.monotonic()
         logger.info("Jarvis Core runtime started")
@@ -56,12 +72,110 @@ class JarvisRuntime:
     async def stop(self) -> None:
         if not self._started:
             return
-        await self.tasks.shutdown()
-        await self.events.stop_worker()
-        self.db.close()
+        if self._maintenance_background_started:
+            await self.tasks.shutdown()
+            await self.events.stop_worker()
+        if self._db_open:
+            self.db.close()
+            self._db_open = False
         self._started = False
         self._started_monotonic = None
         logger.info("Jarvis Core runtime stopped")
+
+    async def _start_maintenance_background(self, *, cleanup_oauth: bool) -> None:
+        self.secret_box.load()
+        if cleanup_oauth and self.oauth_provider is not None:
+            self.oauth_provider.cleanup_expired()
+        await self.events.start_worker()
+        await self.tasks.resume_pending()
+        self._maintenance_background_started = True
+
+    async def maintenance_status(self) -> dict[str, Any]:
+        try:
+            state = self.maintenance.status()
+            active = self._active_task_count() if self._db_open else None
+        except Exception:  # fail closed; do not expose DB/path details
+            with suppress(Exception):
+                state = self.maintenance.fail_closed()
+            return {
+                "mode": "error",
+                "accepting_work": False,
+                "active_tasks": None,
+                "generation": None,
+                "state": "unavailable",
+            }
+        self._maintenance_state = state
+        return {
+            **state,
+            "accepting_work": state["mode"] == "normal",
+            "active_tasks": active,
+            "active_tasks_known": active is not None,
+            "state": "observed",
+        }
+
+    def _active_task_count(self) -> int:
+        sim = self.db.scalar("SELECT COUNT(*) FROM tasks WHERE status IN ('scheduled','running')")
+        agents = self.db.fetchall("SELECT id FROM agent_tasks WHERE status IN ('queued','starting','running')")
+        live_ids = {str(row["id"]) for row in agents}
+        live_ids.update(self.maintenance.worker_activity_task_ids())
+        return int(sim or 0) + len(live_ids)
+
+    async def begin_maintenance(self, timeout_seconds: float) -> dict[str, Any]:
+        timeout = max(0.0, min(float(timeout_seconds), 3600.0))
+        try:
+            state = await asyncio.to_thread(self.maintenance.begin_drain)
+            if state["mode"] == "health_only":
+                return await self.maintenance_status()
+            if not self._db_open:
+                raise MaintenanceError("runtime database is not open while fenced")
+            deadline = time.monotonic() + timeout
+            while True:
+                state, active = await asyncio.to_thread(
+                    self.maintenance.enter_health_only_if_idle, state["generation"], self._active_task_count
+                )
+                if active == 0:
+                    if self._maintenance_background_started:
+                        await self.events.stop_worker()
+                        await self.tasks.shutdown()
+                        self._maintenance_background_started = False
+                    self._maintenance_state = state
+                    return {**state, "accepting_work": False, "active_tasks": 0, "state": "health_only"}
+                if time.monotonic() >= deadline:
+                    self._maintenance_state = state
+                    return {**state, "accepting_work": False, "active_tasks": active, "state": "drain_timeout"}
+                await asyncio.sleep(0.05)
+        except Exception:
+            with suppress(Exception):
+                self._maintenance_state = self.maintenance.fail_closed()
+            raise
+
+    async def resume_maintenance(self, generation: int) -> dict[str, Any]:
+        async with self._resume_lock:
+            current = self.maintenance.status()
+            if current["mode"] != "health_only" or current["generation"] != generation:
+                raise MaintenanceFenced("maintenance generation or mode mismatch")
+            if self.db._read_only:
+                self.db.close()
+                self._db_open = False
+            if not self._db_open:
+                self.db.open()
+                self._db_open = True
+            try:
+                with self.maintenance.resume_guard(generation) as complete:
+                    await self._start_maintenance_background(cleanup_oauth=True)
+                    state = complete()
+                self._maintenance_state = state
+            except Exception:
+                await self.tasks.shutdown()
+                await self.events.stop_worker()
+                self._maintenance_background_started = False
+                raise
+        return {
+            **state,
+            "accepting_work": True,
+            "active_tasks": self._active_task_count(),
+            "state": "normal",
+        }
 
     @property
     def uptime_seconds(self) -> float:

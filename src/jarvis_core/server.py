@@ -21,6 +21,7 @@ from .errors import (
     SubscriptionLimitReached,
     TaskNotFoundError,
 )
+from .maintenance import MaintenanceError, MaintenanceFenced
 from .protocol import (
     EventsListParams,
     EventsSubscribeParams,
@@ -140,6 +141,9 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                     "list_active_agent_tasks",
                     "get_agent_limits",
                     "get_agent_preflight",
+                    "get_maintenance_status",
+                    "begin_maintenance",
+                    "resume_maintenance",
                 ],
                 "events": {
                     "supported": True,
@@ -159,7 +163,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                         "simulation_only": True,
                     }
                 ],
-                "agent_runtime": runtime.agents.runtime_info(),
+                "agent_runtime": runtime.agents.runtime_info() if runtime._db_open else {"status": "not_started"},
             },
             "security": {
                 "bind": "127.0.0.1",
@@ -172,6 +176,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             },
             "uptime_seconds": round(runtime.uptime_seconds, 3),
             "counts": counts,
+            "maintenance": await runtime.maintenance_status(),
         }
 
     @mcp.tool(
@@ -190,6 +195,8 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         require_tool_scope(WRITE_SCOPE)
         try:
             task = await runtime.tasks.register_test_task(delay_seconds=delay_seconds, label=label)
+        except (MaintenanceFenced, MaintenanceError) as exc:
+            raise ToolError("Task admission is fenced by maintenance") from exc
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         effective_delay = (parse_iso(task["complete_at"]) - parse_iso(task["created_at"])).total_seconds()
@@ -256,6 +263,46 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             logger.exception("Terminal event delivery diagnostics failed")
             raise ToolError("Terminal event delivery diagnostics are unavailable") from None
 
+    @mcp.tool(
+        title="Get maintenance status",
+        description="Return the read-only cross-process task admission and runtime fence state.",
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_maintenance_status() -> dict[str, Any]:
+        return await runtime.maintenance_status()
+
+    @mcp.tool(
+        title="Begin maintenance drain",
+        description=(
+            "Fence new task and OAuth write admissions, allow accepted tasks to finish, and enter health-only "
+            "mode only after active_tasks reaches zero. A timeout leaves the fence draining."
+        ),
+        annotations=WRITE_SAFE,
+        meta=write_meta,
+    )
+    async def begin_maintenance(timeout_seconds: float = 300.0) -> dict[str, Any]:
+        require_tool_scope(WRITE_SCOPE)
+        try:
+            return await runtime.begin_maintenance(timeout_seconds)
+        except Exception:  # do not leak local state paths or SQLite details
+            logger.exception("Maintenance drain failed")
+            raise ToolError("Maintenance drain failed closed; inspect maintenance status") from None
+
+    @mcp.tool(
+        title="Resume normal runtime",
+        description="Resume background processing only for the matching maintenance generation.",
+        annotations=WRITE_SAFE,
+        meta=write_meta,
+    )
+    async def resume_maintenance(generation: int) -> dict[str, Any]:
+        require_tool_scope(WRITE_SCOPE)
+        try:
+            return await runtime.resume_maintenance(generation)
+        except Exception:
+            logger.exception("Maintenance resume failed")
+            raise ToolError("Maintenance resume failed closed; inspect maintenance status") from None
+
 
 def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     """Register events/list, events/subscribe, events/unsubscribe as JSON-RPC methods."""
@@ -268,14 +315,17 @@ def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     async def subscribe_events(_ctx, params: EventsSubscribeParams) -> dict[str, Any]:
         require_event_scope(WRITE_SCOPE)
         try:
-            return await runtime.events.subscribe(
-                name=params.name,
-                arguments=params.arguments,
-                callback_url=params.delivery.url,
-                secret=params.delivery.secret,
-                ttl_ms=params.ttl_ms,
-                principal=current_principal(),
-            )
+            with runtime.maintenance.admission():
+                return await runtime.events.subscribe(
+                    name=params.name,
+                    arguments=params.arguments,
+                    callback_url=params.delivery.url,
+                    secret=params.delivery.secret,
+                    ttl_ms=params.ttl_ms,
+                    principal=current_principal(),
+                )
+        except (MaintenanceFenced, MaintenanceError) as exc:
+            raise MCPError(FORBIDDEN, "Maintenance fence is closed") from exc
         except KeyError as exc:
             raise MCPError(INVALID_PARAMS, f"Unknown event: {params.name}") from exc
         except InvalidEventArguments as exc:
@@ -298,12 +348,16 @@ def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     async def unsubscribe_events(_ctx, params: EventsUnsubscribeParams) -> dict[str, Any]:
         require_event_scope(WRITE_SCOPE)
         # Idempotent by contract: unknown or already-removed subscriptions return an empty result.
-        return await runtime.events.unsubscribe(
-            name=params.name,
-            arguments=params.arguments,
-            callback_url=params.delivery.url,
-            principal=current_principal(),
-        )
+        try:
+            with runtime.maintenance.admission():
+                return await runtime.events.unsubscribe(
+                    name=params.name,
+                    arguments=params.arguments,
+                    callback_url=params.delivery.url,
+                    principal=current_principal(),
+                )
+        except (MaintenanceFenced, MaintenanceError) as exc:
+            raise MCPError(FORBIDDEN, "Maintenance fence is closed") from exc
 
     lowlevel.add_request_handler("events/list", EventsListParams, list_events)
     lowlevel.add_request_handler("events/subscribe", EventsSubscribeParams, subscribe_events)

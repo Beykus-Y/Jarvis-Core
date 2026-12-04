@@ -22,6 +22,7 @@ from typing import Any
 from ..config import Settings
 from ..db import Database
 from ..events import EventService
+from ..maintenance import MaintenanceError, MaintenanceGate
 from ..secrets import SecretBox
 from ..timeutil import isoformat, parse_iso, utcnow
 from ..webhooks import WebhookPolicy, WebhookSender
@@ -58,6 +59,7 @@ logger = logging.getLogger(__name__)
 class AgentSupervisor:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.maintenance = MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
         self.db = Database(settings.database_path)
         self.secret_box = SecretBox(settings.secret_key_path)
         policy = WebhookPolicy(allow_loopback_http=settings.allow_loopback_http_webhooks)
@@ -88,41 +90,82 @@ class AgentSupervisor:
         if not self._acquire_lock():
             logger.error("Another Jarvis Core supervisor already holds the lock")
             return 1
-        self.db.open()
-        self.secret_box.load()
-        await self.events.start_worker()
-        await self._recover()
+        database_open = False
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             with suppress(NotImplementedError):
                 loop.add_signal_handler(sig, self._stop.set)
-        self._monitor_task = asyncio.create_task(self._monitor_loop(), name="jarvis-agent-monitor")
-        self._state_task = asyncio.create_task(self._state_loop(), name="jarvis-agent-state")
-        logger.info("Agent supervisor started")
+        background_started = False
+        logger.info("Agent supervisor waiting on maintenance fence")
         try:
             while not self._stop.is_set():
+                try:
+                    mode = self.maintenance.status()["mode"]
+                except MaintenanceError:
+                    mode = "error"
+                if mode in {"normal", "draining"} and not database_open:
+                    self.db.open()
+                    database_open = True
+                    self.maintenance.clear_worker_activity()
+                if mode in {"normal", "draining"} and not background_started:
+                    self.secret_box.load()
+                    await self.events.start_worker()
+                    await self._recover()
+                    self._monitor_task = asyncio.create_task(self._monitor_loop(), name="jarvis-agent-monitor")
+                    self._state_task = asyncio.create_task(self._state_loop(), name="jarvis-agent-state")
+                    background_started = True
+                if mode in {"health_only", "error"}:
+                    if self._active:
+                        self._reap_finished()
+                    if background_started and not self._active:
+                        await self._stop_background()
+                        background_started = False
+                    await asyncio.sleep(self.settings.supervisor_poll_seconds)
+                    continue
                 self._reap_finished()
                 while len(self._active) < self.settings.agent_max_concurrency:
+                    queued_id = self.repository.next_queued_id()
+                    if queued_id is None:
+                        break
+                    try:
+                        activity_token = self.maintenance.start_worker_activity(queued_id)
+                    except Exception:
+                        break
                     task = self.repository.claim_next()
                     if task is None:
+                        self.maintenance.finish_worker_activity(activity_token)
                         break
-                    worker = asyncio.create_task(self._run_task(task), name=f"agent-task-{task['id']}")
+                    worker = asyncio.create_task(
+                        self._run_task_with_activity(task, activity_token), name=f"agent-task-{task['id']}"
+                    )
                     self._active[task["id"]] = worker
                 await asyncio.sleep(self.settings.supervisor_poll_seconds)
         finally:
             await self._shutdown_active()
-            for task in (self._monitor_task, self._state_task):
-                if task is not None:
-                    task.cancel()
-            await asyncio.gather(
-                *[task for task in (self._monitor_task, self._state_task) if task is not None],
-                return_exceptions=True,
-            )
-            await self.events.stop_worker()
-            self.db.close()
+            await self._stop_background()
+            if database_open:
+                self.db.close()
             self._release_lock()
             logger.info("Agent supervisor stopped")
         return 0
+
+    async def _run_task_with_activity(self, task: dict[str, Any], token: str) -> None:
+        try:
+            await self._run_task(task)
+        finally:
+            self.maintenance.finish_worker_activity(token)
+
+    async def _stop_background(self) -> None:
+        for task in (self._monitor_task, self._state_task):
+            if task is not None:
+                task.cancel()
+        await asyncio.gather(
+            *[task for task in (self._monitor_task, self._state_task) if task is not None],
+            return_exceptions=True,
+        )
+        self._monitor_task = None
+        self._state_task = None
+        await self.events.stop_worker()
 
     def _acquire_lock(self) -> bool:
         self.settings.data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)

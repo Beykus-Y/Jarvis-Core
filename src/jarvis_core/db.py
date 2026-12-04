@@ -239,6 +239,7 @@ class Database:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._connection: sqlite3.Connection | None = None
+        self._read_only = False
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -246,28 +247,41 @@ class Database:
             raise RuntimeError("Database is not open")
         return self._connection
 
-    def open(self) -> None:
+    def open(self, *, read_only: bool = False) -> None:
         with self._lock:
             if self._connection is not None:
                 return
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with suppress(OSError):
-                os.chmod(self.path.parent, 0o700)
-            connection = sqlite3.connect(
-                self.path,
-                isolation_level=None,
-                check_same_thread=False,
-                timeout=10.0,
-            )
+            if read_only:
+                connection = sqlite3.connect(
+                    self.path.as_uri() + "?mode=ro",
+                    uri=True,
+                    isolation_level=None,
+                    check_same_thread=False,
+                    timeout=10.0,
+                )
+            else:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with suppress(OSError):
+                    os.chmod(self.path.parent, 0o700)
+                connection = sqlite3.connect(
+                    self.path,
+                    isolation_level=None,
+                    check_same_thread=False,
+                    timeout=10.0,
+                )
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=10000")
+            if read_only:
+                connection.execute("PRAGMA query_only=ON")
             self._connection = connection
-            self._migrate()
-            with suppress(OSError):
-                os.chmod(self.path, 0o600)
+            self._read_only = read_only
+            if not read_only:
+                self._migrate()
+                with suppress(OSError):
+                    os.chmod(self.path, 0o600)
 
     def _migrate(self) -> None:
         version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
@@ -317,6 +331,7 @@ class Database:
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
+                self._read_only = False
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

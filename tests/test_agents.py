@@ -739,6 +739,33 @@ async def test_parallel_tasks_complete_without_event_loss(agent_cfg, fake_openco
 
 
 @pytest.mark.asyncio
+async def test_maintenance_timeout_does_not_interrupt_running_agent_and_drains(agent_cfg, fake_opencode: FakeOpenCode):
+    fake_opencode.set_control(text="finish after drain", sleep_seconds=1.0)
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
+    try:
+        task = runtime.agents.start(
+            project="demo", model="opencode/test-model", prompt="finish without interruption", timeout_seconds=30
+        )
+        await wait_status(runtime.agents, task["task_id"], {"running"})
+        timed_out = await runtime.begin_maintenance(0.02)
+        assert timed_out["mode"] == "draining"
+        assert timed_out["state"] == "drain_timeout"
+        assert runtime.agents.status(task["task_id"])["status"] in {"starting", "running"}
+
+        await wait_status(runtime.agents, task["task_id"], {"completed"}, timeout=20)
+        completed = await runtime.begin_maintenance(5)
+        assert completed["mode"] == "health_only"
+        assert completed["active_tasks"] == 0
+    finally:
+        supervisor._stop.set()
+        await asyncio.gather(supervisor_task, return_exceptions=True)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_graceful_sigterm_marks_interrupted(agent_cfg, fake_opencode: FakeOpenCode):
     fake_opencode.set_control(text="TERM", sleep_seconds=30)
     runtime = JarvisRuntime(agent_cfg)
