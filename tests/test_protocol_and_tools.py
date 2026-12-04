@@ -80,6 +80,8 @@ async def test_modern_client_tools_lifecycle(server):
         prepare_update_tool = tools["prepare_update"]
         assert prepare_update_tool.annotations.read_only_hint is True
         assert prepare_update_tool.annotations.destructive_hint is False
+        assert "begin_maintenance" not in tools
+        assert "resume_maintenance" not in tools
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"
@@ -90,6 +92,9 @@ async def test_modern_client_tools_lifecycle(server):
         assert info["capabilities"]["events"]["supported"] is True
         assert info["execution"]["real_ai_models"] is False
         assert info["execution"]["arbitrary_shell"] is False
+        assert "get_maintenance_status" in info["capabilities"]["tools"]
+        assert "begin_maintenance" not in info["capabilities"]["tools"]
+        assert "resume_maintenance" not in info["capabilities"]["tools"]
         assert "executors" in info["execution"]["agent_runtime"]
         assert "control_data_dir" not in str(info["execution"]["agent_runtime"])
         assert "prepare_update" in info["capabilities"]["tools"]

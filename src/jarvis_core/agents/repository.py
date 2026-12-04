@@ -123,6 +123,10 @@ class AgentRepository:
                 return None
             return dict(conn.execute("SELECT * FROM agent_tasks WHERE id=?", (row["id"],)).fetchone())
 
+    def next_queued_id(self) -> str | None:
+        row = self.db.fetchone("SELECT id FROM agent_tasks WHERE status='queued' ORDER BY queued_at,id LIMIT 1")
+        return str(row["id"]) if row is not None else None
+
     def mark_running(
         self,
         task_id: str,

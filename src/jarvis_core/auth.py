@@ -45,7 +45,9 @@ logger = logging.getLogger(__name__)
 
 READ_SCOPE = "jarvis.read"
 WRITE_SCOPE = "jarvis.write"
-ALLOWED_SCOPES = (READ_SCOPE, WRITE_SCOPE)
+MAINTENANCE_SCOPE = "jarvis.maintenance"
+ALLOWED_SCOPES = (READ_SCOPE, WRITE_SCOPE, MAINTENANCE_SCOPE)
+DEFAULT_SCOPES = (READ_SCOPE, WRITE_SCOPE)
 SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -261,7 +263,7 @@ class SQLiteOAuthProvider:
         elif client.scope:
             scopes = list(dict.fromkeys(client.scope.split()))
         else:
-            scopes = list(ALLOWED_SCOPES)
+            scopes = list(DEFAULT_SCOPES)
         if READ_SCOPE not in scopes:
             scopes.insert(0, READ_SCOPE)
         if not set(scopes).issubset(ALLOWED_SCOPES):
@@ -702,7 +704,7 @@ def build_auth_settings(settings: Settings) -> AuthSettings:
         client_registration_options=ClientRegistrationOptions(
             enabled=True,
             valid_scopes=list(ALLOWED_SCOPES),
-            default_scopes=list(ALLOWED_SCOPES),
+            default_scopes=list(DEFAULT_SCOPES),
         ),
         revocation_options=RevocationOptions(enabled=True),
         required_scopes=[READ_SCOPE],

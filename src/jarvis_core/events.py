@@ -23,6 +23,7 @@ from .errors import (
     SubscriptionLimitReached,
     WebhookError,
 )
+from .maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from .secrets import SecretBox
 from .timeutil import canonical_json, iso_in, isoformat, parse_iso, utcnow
 from .webhooks import WebhookSender, decode_webhook_secret
@@ -369,12 +370,14 @@ class EventService:
         settings: Settings,
         *,
         principal: str = PRINCIPAL_LOCAL,
+        maintenance: MaintenanceGate | None = None,
     ) -> None:
         self.db = db
         self.secret_box = secret_box
         self.sender = sender
         self.settings = settings
         self.principal = principal
+        self.maintenance = maintenance
         self._wake = asyncio.Event()
         self._worker: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
@@ -713,11 +716,21 @@ class EventService:
             self._wake.clear()
 
     async def dispatch_once(self) -> bool:
-        delivery = self._claim_next_delivery()
-        if delivery is None:
-            return False
-        await self._deliver(delivery)
-        return True
+        activity = None
+        if self.maintenance is not None:
+            try:
+                activity = await asyncio.to_thread(self.maintenance.start_background_activity, "event_delivery")
+            except (MaintenanceError, MaintenanceFenced):
+                return False
+        try:
+            delivery = self._claim_next_delivery()
+            if delivery is None:
+                return False
+            await self._deliver(delivery)
+            return True
+        finally:
+            if activity is not None:
+                await asyncio.to_thread(self.maintenance.finish_worker_activity, activity)
 
     def _claim_next_delivery(self) -> dict[str, Any] | None:
         now = isoformat(utcnow())
