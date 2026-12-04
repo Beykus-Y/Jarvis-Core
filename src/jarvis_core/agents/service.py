@@ -12,6 +12,7 @@ from ..db import Database
 from ..errors import (
     AgentValidationError,
     ExecutorUnavailable,
+    ProjectNotAllowed,
 )
 from ..events import EventService
 from ..timeutil import parse_iso, utcnow
@@ -51,15 +52,19 @@ class AgentControlService:
         states = self.repository.get_executor_states()
         state = states.get("opencode", {})
         checked = state.get("checked_at")
-        stale = True
-        if checked:
-            stale = (utcnow() - parse_iso(checked)).total_seconds() > self.settings.agent_stale_after_seconds
+        health = freshness(checked, self.settings.agent_stale_after_seconds)
+        stale = health["status"] != "fresh"
+        worker_isolated = self.settings.worker_isolated
         return {
             "executors": [
                 {
                     "name": "opencode",
                     "kind": "local-cli",
-                    "available": bool(state.get("available")) and not stale,
+                    "available": None if worker_isolated else bool(state.get("available")) and not stale,
+                    "availability_status": "unknown" if worker_isolated else ("stale" if stale else "observed"),
+                    "observation_source": "control_process",
+                    "worker_probe": "not_available" if worker_isolated else "same_process",
+                    "freshness": health,
                     "version": state.get("version"),
                     "checked_at": checked,
                     "supervisor_running": not stale,
@@ -74,7 +79,9 @@ class AgentControlService:
             raise ExecutorUnavailable(f"Unknown executor: {executor}")
         states = self.repository.get_executor_states()
         state = states.get("opencode", {})
-        cli_models = (state.get("details") or {}).get("available_models")
+        details = state.get("details") or {}
+        cli_models = details.get("available_models")
+        worker_isolated = self.settings.worker_isolated
         models = []
         for model in self.settings.opencode_allowed_models:
             models.append(
@@ -84,7 +91,16 @@ class AgentControlService:
                     "subscription": subscription_for_model(model),
                     "executor": "opencode",
                     "reasoning_parameter": "opencode_model_variant",
-                    "cli_available": (model in cli_models) if isinstance(cli_models, list) else None,
+                    "cli_available": (model in cli_models)
+                    if isinstance(cli_models, list) and not worker_isolated
+                    else None,
+                    "cli_availability": {
+                        "status": "unknown"
+                        if worker_isolated or not isinstance(cli_models, list)
+                        else ("available" if model in cli_models else "unavailable"),
+                        "source": "worker_not_probed" if worker_isolated else "control_process",
+                        "checked_at": state.get("checked_at") if isinstance(cli_models, list) else None,
+                    },
                 }
             )
         return {
@@ -161,26 +177,39 @@ class AgentControlService:
         details = executor_state.get("details") or {}
         models = details.get("available_models")
         allowed = model in self.settings.opencode_allowed_models if executor == "opencode" else False
-        routed = (model in models) if isinstance(models, list) else None
+        worker_isolated = self.settings.worker_isolated
+        routed = (model in models) if isinstance(models, list) and not worker_isolated else None
         try:
             project_path = resolve_project(self.settings, project)
             project_ok: bool | None = project_path.is_dir()
-        except (AgentValidationError, OSError, ValueError):
+        except (AgentValidationError, ProjectNotAllowed, OSError, ValueError):
             project_path, project_ok = None, False
-        running = bool(executor_state.get("available")) and health["status"] == "fresh"
+        running = (
+            (bool(executor_state.get("available")) and health["status"] == "fresh") if not worker_isolated else None
+        )
         active = len(self.repository.list_active())
         providers = self.limits()["providers"]
         provider = next((p for p in providers if p["provider"] == provider_for_model(model)), None)
         return {
             "measured_at": now,
             "request": {"project": project, "model": model, "executor": executor},
-            "readiness": "ready"
-            if project_ok and running and allowed and routed is True and self.settings.agent_max_concurrency > active
-            else "not_ready",
+            "readiness": "unknown"
+            if worker_isolated and project_ok and allowed and self.settings.agent_max_concurrency > active
+            else (
+                "ready"
+                if project_ok
+                and running
+                and allowed
+                and routed is True
+                and self.settings.agent_max_concurrency > active
+                else "not_ready"
+            ),
             "executor": {
                 "available": running if health["status"] != "unknown" else None,
                 "declared": executor in {"opencode"},
                 "health": health,
+                "observation_source": "control_process",
+                "worker_probe": "not_available" if worker_isolated else "same_process",
                 "version": executor_state.get("version"),
                 "capabilities": self.adapter.describe(),
             },
@@ -194,6 +223,7 @@ class AgentControlService:
                 "route_available": routed,
                 "status": "unknown" if routed is None else ("available" if routed else "unavailable"),
                 "evidence": "configured" if routed is None else "observed",
+                "route_probe_source": "worker_not_probed" if worker_isolated else "control_process",
             },
             "slot": {
                 "active": active,

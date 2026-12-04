@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import httpx2
@@ -117,6 +118,43 @@ async def test_agent_task_completes_worktree_metrics_and_events(agent_cfg, fake_
     finally:
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=15)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_isolated_worker_model_probe_is_unknown_when_only_control_was_checked(
+    agent_cfg, fake_opencode: FakeOpenCode, tmp_path: Path
+):
+    cfg = replace(
+        agent_cfg,
+        worker_root=tmp_path / "worker",
+        executor_user="jarvis-exec",
+    )
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    try:
+        runtime.agents.repository.set_executor_state(
+            name="opencode",
+            version="fake-opencode",
+            available=True,
+            details={"available_models": []},
+        )
+        model = runtime.agents.list_models()["models"][0]
+        assert model["cli_available"] is None
+        assert model["cli_availability"] == {
+            "status": "unknown",
+            "source": "worker_not_probed",
+            "checked_at": runtime.agents.repository.get_executor_states()["opencode"]["checked_at"],
+        }
+        snapshot = runtime.agents.preflight(project="demo", model="opencode/test-model")
+        assert snapshot["readiness"] == "unknown"
+        assert snapshot["executor"]["available"] is None
+        assert snapshot["model"]["route_available"] is None
+        assert snapshot["model"]["route_probe_source"] == "worker_not_probed"
+        executor = runtime.agents.list_executors()["executors"][0]
+        assert executor["available"] is None
+        assert executor["availability_status"] == "unknown"
+    finally:
         await runtime.stop()
 
 
