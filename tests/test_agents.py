@@ -321,17 +321,21 @@ async def test_subprocess_supervisor_delivers_native_completion_webhook(
                 )
             ).structured_content
         assert task["status"] == "queued"
-        delivered = await wait_for(
-            lambda: next((e for e in receiver.events if e["payload"]["name"] == "task.completed"), None),
-            timeout=20,
-        )
+
+        def matching_events():
+            events = [event for event in receiver.events if event["payload"]["data"].get("task_id") == task["task_id"]]
+            names = {event["payload"]["name"] for event in events}
+            return events if names >= {"task.started", "task.completed"} else None
+
+        delivered_events = await wait_for(matching_events, timeout=20)
+        delivered = next(event for event in delivered_events if event["payload"]["name"] == "task.completed")
         payload = delivered["payload"]
         assert payload["name"] == "task.completed"
         assert payload["data"]["task_id"] == task["task_id"]
         assert payload["data"]["executor"] == "opencode"
         assert payload["data"]["model"] == "opencode/test-model"
         assert delivered["signature_valid"] is True
-        names = {event["payload"]["name"] for event in receiver.events}
+        names = {event["payload"]["name"] for event in delivered_events}
         assert {"task.started", "task.completed"} <= names
         async with Client(server.url) as client:
             result = (await client.call_tool("get_agent_task_result", {"task_id": task["task_id"]})).structured_content
