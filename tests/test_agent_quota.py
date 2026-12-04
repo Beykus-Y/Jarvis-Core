@@ -57,8 +57,8 @@ def test_three_windows_keep_raw_percent_and_explicit_unknown_semantics():
 def test_missing_windows_are_null_and_unknown_not_zero():
     snapshot = snapshot_from_limits(
         {"workspace": {"id": "raw-workspace-id"}},
-        provider="opencode",
-        subscription="OpenCode Personal",
+        provider="opencode-go",
+        subscription="OpenCode Go",
         measured_at="2026-12-04T12:00:00Z",
     )
 
@@ -93,11 +93,10 @@ def test_timeout_and_interrupted_snapshots_are_explicit():
 
 def test_free_and_go_share_contract_without_cross_provider_values():
     free = snapshot_from_limits(
-        None,
+        RAW,
         provider="opencode",
         subscription="OpenCode Personal",
         measured_at="2026-12-04T12:00:00Z",
-        status="not_applicable",
     )
     go = snapshot_from_limits(
         RAW,
@@ -108,11 +107,23 @@ def test_free_and_go_share_contract_without_cross_provider_values():
 
     assert free["provider"] == "opencode"
     assert free["subscription"] == "OpenCode Personal"
-    assert all(window["percent"] is None for window in free["windows"].values())
+    assert free["status"] == "not_applicable"
+    assert all(window["status"] == "not_applicable" for window in free["windows"].values())
+    assert all(window["percent"] is None and window["limited"] is None for window in free["windows"].values())
     assert go["provider"] == "opencode-go"
     assert go["subscription"] == "OpenCode Go"
     assert go["windows"]["rolling_5h"]["percent"] == 10
     assert set(free["windows"]) == set(go["windows"]) == {"rolling_5h", "weekly", "monthly"}
+
+    # A normalized Go snapshot from worker/persisted data must also be filtered
+    # against the control-owned Free task identity at publication time.
+    modern_free = normalize_snapshot(
+        go,
+        provider="opencode",
+        subscription="OpenCode Personal",
+    )
+    assert modern_free["status"] == "not_applicable"
+    assert all(window["percent"] is None and window["limited"] is None for window in modern_free["windows"].values())
 
 
 def test_normalization_drops_raw_workspace_and_unknown_keys():
@@ -163,6 +174,50 @@ def test_normalize_snapshot_ignores_untrusted_extra_fields():
     assert snapshot["windows"]["rolling_5h"]["percent_semantics"] == "used"
     assert "workspace" not in snapshot
     assert "raw" not in snapshot["windows"]["rolling_5h"]
+
+
+def test_malformed_worker_snapshot_fields_fail_soft_and_unknown_rate_status_stays_unknown():
+    snapshot = normalize_snapshot(
+        {
+            "status": {"unexpected": "mapping"},
+            "measured_at": [],
+            "windows": {
+                "rolling_5h": {
+                    "status": ["observed"],
+                    "percent_semantics": {"used": True},
+                    "percent": "10",
+                    "limited": "false",
+                    "resets_at": {"time": 1},
+                }
+            },
+        },
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        default_status={"bad": "default"},
+    )
+
+    assert snapshot["status"] == "unknown"
+    rolling = snapshot["windows"]["rolling_5h"]
+    assert rolling["status"] == "unknown"
+    assert rolling["percent_semantics"] == "unknown"
+    assert rolling["percent"] is None
+    assert rolling["limited"] is None
+    assert rolling["resets_at"] is None
+
+    unknown_rate = snapshot_from_limits(
+        {"go": {"rolling": {"status": "future-status"}}},
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:00:00Z",
+    )
+    limited_rate = snapshot_from_limits(
+        {"go": {"rolling": {"status": "rate-limited"}}},
+        provider="opencode-go",
+        subscription="OpenCode Go",
+        measured_at="2026-12-04T12:00:00Z",
+    )
+    assert unknown_rate["windows"]["rolling_5h"]["limited"] is None
+    assert limited_rate["windows"]["rolling_5h"]["limited"] is True
 
 
 def test_attribution_is_never_personal_even_without_known_overlap():

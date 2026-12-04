@@ -42,6 +42,12 @@ _WINDOW_STATUSES = {"observed", "unknown", "not_applicable"}
 _PERCENT_SEMANTICS = {"unknown", "used", "remaining"}
 
 
+def _is_go_task(provider: Any, subscription: Any) -> bool:
+    """The usage endpoint exposes the Go meter, not the task's chosen plan."""
+
+    return provider == "opencode-go" and subscription == "OpenCode Go"
+
+
 def _utc_timestamp(value: Any) -> str | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -101,8 +107,8 @@ def _window(source: str, value: Any) -> dict[str, Any]:
     percent = _raw_number(value.get("percent"))
     limited = _raw_bool(value.get("limited"))
     status = value.get("status")
-    if limited is None and isinstance(status, str):
-        limited = status == "rate-limited"
+    if limited is None and isinstance(status, str) and status == "rate-limited":
+        limited = True
     resets_at = _utc_timestamp(value.get("resetsAt", value.get("resets_at")))
 
     window.update(
@@ -133,7 +139,7 @@ def _go_container(raw: Any) -> dict[str, Any] | None:
 
 def unknown_window(*, status: str = "unknown", source: str = "rolling") -> dict[str, Any]:
     window = {
-        "status": status if status in _WINDOW_STATUSES else "unknown",
+        "status": status if isinstance(status, str) and status in _WINDOW_STATUSES else "unknown",
         "percent": None,
         "percent_semantics": "unknown",
         "limited": None,
@@ -164,7 +170,21 @@ def snapshot_from_limits(
     """Build one normalized, publishable snapshot from a raw usage response."""
 
     normalized_measured_at = _utc_timestamp(measured_at)
-    normalized_status = status if status in _SNAPSHOT_STATUSES else "unknown"
+    normalized_status = status if isinstance(status, str) and status in _SNAPSHOT_STATUSES else "unknown"
+    if not _is_go_task(provider, subscription):
+        return {
+            "schema_version": QUOTA_SCHEMA_VERSION,
+            "measured_at": normalized_measured_at,
+            "status": "not_applicable",
+            "source": QUOTA_SOURCE,
+            "provider": provider if isinstance(provider, str) else None,
+            "subscription": subscription if isinstance(subscription, str) else None,
+            "scope": QUOTA_SCOPE,
+            "windows": {
+                name: unknown_window(status="not_applicable", source=_WINDOW_SOURCES[name]) for name in WINDOW_ORDER
+            },
+            "attribution": _base_attribution(),
+        }
     container = _go_container(raw)
     windows = {
         name: _window(
@@ -215,10 +235,10 @@ def _sanitized_window(value: Any, name: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         return unknown_window(source=source)
     status = value.get("status")
-    if status not in _WINDOW_STATUSES:
+    if not isinstance(status, str) or status not in _WINDOW_STATUSES:
         status = "unknown"
     semantics = value.get("percent_semantics")
-    if semantics not in _PERCENT_SEMANTICS:
+    if not isinstance(semantics, str) or semantics not in _PERCENT_SEMANTICS:
         semantics = "unknown"
     return {
         "status": status,
@@ -244,7 +264,15 @@ def normalize_snapshot(
     subscription always come from the control-owned task row.
     """
 
-    fallback_status = default_status if default_status in _SNAPSHOT_STATUSES else "unknown"
+    fallback_status = (
+        default_status if isinstance(default_status, str) and default_status in _SNAPSHOT_STATUSES else "unknown"
+    )
+    if not _is_go_task(provider, subscription):
+        return unknown_snapshot(
+            provider=provider if isinstance(provider, str) else None,
+            subscription=subscription if isinstance(subscription, str) else None,
+            status="not_applicable",
+        )
     if not isinstance(value, dict):
         return unknown_snapshot(
             provider=provider,
@@ -252,7 +280,7 @@ def normalize_snapshot(
             status=fallback_status,
         )
     status = value.get("status")
-    if status not in _SNAPSHOT_STATUSES:
+    if not isinstance(status, str) or status not in _SNAPSHOT_STATUSES:
         status = fallback_status
     windows_value = value.get("windows") if isinstance(value.get("windows"), dict) else {}
     windows = {name: _sanitized_window(windows_value.get(name), name) for name in WINDOW_ORDER}

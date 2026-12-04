@@ -175,7 +175,7 @@ class AgentWorker:
         return self._execute(spec, directory)
 
     def _execute(self, spec: dict[str, Any], directory: Path) -> bool:
-        started_at = _now()
+        started_at: str | None = None
         started_path = Path(spec["started_path"])
         status_path = Path(spec["status_path"])
         cancel_path = Path(spec["cancel_path"])
@@ -235,6 +235,9 @@ class AgentWorker:
                 start_new_session=True,
                 close_fds=True,
             )
+            # Only a successfully spawned provider process counts as started.
+            # In particular, a launch OSError must not produce task.started.
+            started_at = _now()
             pgid = process.pid
             with suppress(OSError):
                 pgid = os.getpgid(process.pid)
