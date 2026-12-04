@@ -42,3 +42,10 @@ def test_fixture_unit_wait_requires_every_owned_unit_to_be_active():
     assert fixture._wait_for_fixture_units(units, lambda _unit: True, timeout=0)
     assert not fixture._wait_for_fixture_units(units, lambda unit: unit == "fixture-api", timeout=0)
     assert not fixture._wait_for_fixture_units({}, lambda _unit: True, timeout=0)
+
+
+def test_fixture_import_requires_its_exact_checkout_root(monkeypatch, tmp_path):
+    assert fixture._require_checkout_working_directory() == fixture.Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError, match="fixed test-only Git checkout root"):
+        fixture._require_checkout_working_directory()

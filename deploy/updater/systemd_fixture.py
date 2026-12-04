@@ -137,6 +137,10 @@ def _require_isolated_runner() -> str:
         raise RuntimeError("systemd fixture only runs on a GitHub-hosted Actions VM")
     if os.geteuid() != 0:
         raise RuntimeError("systemd fixture requires root only inside its disposable hosted VM")
+    checkout_root = _require_checkout_working_directory()
+    workspace = os.environ.get("GITHUB_WORKSPACE", "")
+    if not workspace or Path(workspace).resolve() != checkout_root:
+        raise RuntimeError("fixture checkout root does not match the fixed GitHub workspace")
     if not Path("/run/systemd/system").is_dir() or not Path(SYSTEMCTL).is_file():
         raise RuntimeError("GitHub-hosted VM has no systemd manager; no fixture was installed")
     try:
@@ -163,6 +167,19 @@ def _require_isolated_runner() -> str:
     if owner.pw_uid == 0:
         raise RuntimeError("fixture service user must be unprivileged")
     return owner.pw_name
+
+
+def _require_checkout_working_directory() -> Path:
+    source = Path(__file__).resolve(strict=True)
+    checkout_root = source.parents[2]
+    expected_source = checkout_root / "deploy" / "updater" / "systemd_fixture.py"
+    try:
+        working_directory = Path.cwd().resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError("fixture working directory could not be verified") from exc
+    if source != expected_source or working_directory != checkout_root:
+        raise RuntimeError("fixture must run from its fixed test-only Git checkout root")
+    return checkout_root
 
 
 def _fixture_diagnostics(units: dict[str, str], root: Path, token: str) -> dict[str, dict[str, Any]]:
@@ -721,7 +738,7 @@ def _install_units(
     port: int,
     installed_units: list[Path],
 ) -> None:
-    script = Path(__file__).resolve()
+    checkout_root = Path(__file__).resolve(strict=True).parents[2]
     env_file = root / "state" / "fixture.env"
     for role, unit in units.items():
         if not unit.startswith("jarvis-updater-fixture-") or "/" in unit:
@@ -741,9 +758,15 @@ def _install_units(
         if loaded.returncode != 0 or load_state != "not-found":
             raise RuntimeError("generated fixture unit name is already present in the system manager")
         if role == "api":
-            exec_args = f"{current}/.venv/bin/python {script} --fixture-role api --state {root}/state --current {current} --port {port}"
+            exec_args = (
+                f"{current}/.venv/bin/python -m deploy.updater.systemd_fixture "
+                f"--fixture-role api --state {root}/state --current {current} --port {port}"
+            )
         else:
-            exec_args = f"{current}/.venv/bin/python {script} --fixture-role {role} --state {root}/state"
+            exec_args = (
+                f"{current}/.venv/bin/python -m deploy.updater.systemd_fixture "
+                f"--fixture-role {role} --state {root}/state"
+            )
         contents = (
             "[Unit]\n"
             f"Description=Disposable Jarvis updater fixture {role}\n"
@@ -751,7 +774,7 @@ def _install_units(
             "[Service]\nType=simple\n"
             f"User={owner_name}\n"
             f"EnvironmentFile={env_file}\n"
-            f"WorkingDirectory={root}\n"
+            f"WorkingDirectory={checkout_root}\n"
             f"ExecStart={exec_args}\n"
             "Restart=no\nKillSignal=SIGTERM\nTimeoutStopSec=5\n"
             "NoNewPrivileges=true\nProtectSystem=strict\n"
@@ -1132,6 +1155,7 @@ def _main() -> None:
 
 def main() -> None:
     if len(sys.argv) >= 2 and sys.argv[1] == "--fixture-role":
+        _require_checkout_working_directory()
         if len(sys.argv) == 9 and sys.argv[3] == "--state" and sys.argv[5] == "--current" and sys.argv[7] == "--port":
             raise SystemExit(_role_process(sys.argv[2], Path(sys.argv[4]), Path(sys.argv[6]), int(sys.argv[8])))
         if len(sys.argv) == 5 and sys.argv[3] == "--state" and sys.argv[2] in {"worker", "supervisor"}:

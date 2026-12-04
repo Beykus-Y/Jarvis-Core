@@ -38,14 +38,19 @@ jobs:
       - name: Install verifier dependency
         run: python -m pip install "cryptography>=43,<47"
 
+      - name: Smoke-test fixture import from checkout root
+        working-directory: ${{ github.workspace }}
+        run: |
+          env -u PYTHONPATH "$(command -v python)" -c \
+            'from deploy.updater.systemd_fixture import _require_checkout_working_directory; print(_require_checkout_working_directory())'
+
       - name: Run disposable systemd cutover fixture
-        env:
-          PYTHONPATH: ${{ github.workspace }}
+        working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = "github-hosted"
           test "$GITHUB_ACTIONS" = "true"
           test -d /run/systemd/system
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,PYTHONPATH \
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_WORKSPACE \
             "$(command -v python)" -m deploy.updater.systemd_fixture | tee "$RUNNER_TEMP/systemd-fixture-result.json"
           cat "$RUNNER_TEMP/systemd-fixture-result.json" >> "$GITHUB_STEP_SUMMARY"
