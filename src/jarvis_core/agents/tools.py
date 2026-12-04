@@ -73,7 +73,8 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         description=(
             "Queue a real executor task in the independent supervisor and return immediately. "
             "Only allowlisted projects and exact allowlisted models are accepted. The task runs "
-            "in an isolated git worktree; large logs/results are retrieved separately. Write operation."
+            "in an isolated git worktree created from base_ref (default HEAD); expected_base_sha "
+            "can require an exact commit match. Large logs/results are retrieved separately. Write operation."
         ),
         annotations=WRITE_SAFE,
         meta=write_meta,
@@ -88,6 +89,8 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         task_id: str | None = None,
         branch: str | None = None,
         worktree: str | None = None,
+        base_ref: str | None = None,
+        expected_base_sha: str | None = None,
     ) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
@@ -101,6 +104,8 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                 task_id=task_id,
                 branch=branch,
                 worktree=worktree,
+                base_ref=base_ref,
+                expected_base_sha=expected_base_sha,
             )
         except (AgentValidationError, AgentTaskConflict, ExecutorUnavailable, ProjectNotAllowed) as exc:
             raise ToolError(str(exc)) from exc

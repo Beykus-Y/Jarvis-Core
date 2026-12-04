@@ -293,9 +293,22 @@ class Database:
             self.connection.executescript(AGENT_SCHEMA)
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 4:
-            self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_ref TEXT")
-            self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_sha TEXT")
-            self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            # Serialize first-start migrations and re-read after acquiring the
+            # write lock: another server process may have completed v5 while
+            # this connection was opening.
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+                if version == 4:
+                    self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_ref TEXT")
+                    self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_sha TEXT")
+                    self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                elif version != SCHEMA_VERSION:
+                    raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
+                self.connection.commit()
+            except BaseException:
+                self.connection.rollback()
+                raise
         elif version != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
@@ -160,6 +162,8 @@ class AgentControlService:
         task_id: str | None = None,
         branch: str | None = None,
         worktree: str | None = None,
+        base_ref: str | None = None,
+        expected_base_sha: str | None = None,
     ) -> dict[str, Any]:
         if executor != "opencode":
             raise ExecutorUnavailable(f"Unknown executor: {executor}")
@@ -180,6 +184,38 @@ class AgentControlService:
             raise AgentValidationError("worktree label must be alphanumeric, '-' or '_' and <=64 chars")
         project_path = resolve_project(self.settings, project)
         task_id = validate_task_id(task_id) if task_id else "agent_" + uuid.uuid4().hex[:20]
+        if base_ref is not None:
+            base_ref = validate_branch(base_ref)
+        base_ref = base_ref or "HEAD"
+        if expected_base_sha is not None and not re.fullmatch(r"[0-9a-fA-F]{40,64}", expected_base_sha):
+            raise AgentValidationError("expected_base_sha must be a full hexadecimal commit SHA")
+        try:
+            resolved = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"safe.directory={project_path}",
+                    "-C",
+                    str(project_path),
+                    "rev-parse",
+                    "--verify",
+                    f"{base_ref}^{{commit}}",
+                ],
+                cwd=project_path,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AgentValidationError("base ref could not be resolved") from exc
+        if resolved.returncode != 0:
+            raise AgentValidationError(f"base ref does not resolve to a commit: {base_ref}")
+        base_sha = resolved.stdout.strip().lower()
+        if expected_base_sha and base_sha != expected_base_sha.lower():
+            raise AgentValidationError(
+                f"base ref mismatch: {base_ref} resolved to {base_sha}, expected {expected_base_sha.lower()}"
+            )
         provider = provider_for_model(model)
         subscription = subscription_for_model(model)
         fingerprint = request_fingerprint(
@@ -192,6 +228,8 @@ class AgentControlService:
                 "timeout_seconds": timeout,
                 "branch": branch,
                 "worktree": worktree,
+                "base_ref": base_ref,
+                "expected_base_sha": expected_base_sha.lower() if expected_base_sha else None,
             }
         )
         row, created = self.repository.create(
@@ -209,6 +247,8 @@ class AgentControlService:
             timeout_seconds=timeout,
             branch=branch,
             worktree=worktree,
+            base_ref=base_ref,
+            base_sha=base_sha,
         )
         view = self._view(row)
         view["idempotent"] = not created
@@ -353,6 +393,8 @@ class AgentControlService:
             "model": row["model"],
             "reasoning": row["reasoning"],
             "branch": row.get("branch"),
+            "base_ref": row.get("base_ref"),
+            "base_sha": row.get("base_sha"),
             "worktree": row.get("worktree"),
             "status": row["status"],
             "created_at": row["created_at"],

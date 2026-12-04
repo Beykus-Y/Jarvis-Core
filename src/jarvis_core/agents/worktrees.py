@@ -27,10 +27,15 @@ class WorktreeManager:
         project_path: Path,
         branch: str | None,
         worktree_label: str | None,
+        base_sha: str,
     ) -> tuple[Path, str]:
         project_path = project_path.resolve()
         env = child_environment()
         env["GIT_TERMINAL_PROMPT"] = "0"
+        # Trust only the configured repository root and this task's worktree.
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "safe.directory"
+        env["GIT_CONFIG_VALUE_0"] = str(project_path)
         try:
             top = subprocess.run(
                 ["git", "-C", str(project_path), "rev-parse", "--show-toplevel"],
@@ -54,16 +59,39 @@ class WorktreeManager:
             raise WorktreeError(f"worktree path already exists for task {task_id}")
         ensure_shared_dir(worktree_path.parent, self.settings.executor_group)
         branch_check = subprocess.run(
-            ["git", "-C", str(project_path), "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            [
+                "git",
+                "-c",
+                f"safe.directory={project_path}",
+                "-C",
+                str(project_path),
+                "show-ref",
+                "--verify",
+                "--quiet",
+                f"refs/heads/{branch_name}",
+            ],
             cwd=project_path,
             env=env,
             timeout=30,
             check=False,
         )
         if branch_check.returncode == 0:
-            argv = ["git", "-C", str(project_path), "worktree", "add", str(worktree_path), branch_name]
-        else:
-            argv = ["git", "-C", str(project_path), "worktree", "add", str(worktree_path), "-b", branch_name, "HEAD"]
+            raise WorktreeError(f"task branch already exists: {branch_name}; choose a unique branch name")
+        if not base_sha or any(ch not in "0123456789abcdef" for ch in base_sha.lower()):
+            raise WorktreeError("verified base commit SHA is missing or invalid")
+        argv = [
+            "git",
+            "-c",
+            f"safe.directory={project_path}",
+            "-C",
+            str(project_path),
+            "worktree",
+            "add",
+            str(worktree_path),
+            "-b",
+            branch_name,
+            base_sha,
+        ]
         try:
             result = subprocess.run(
                 argv,

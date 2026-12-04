@@ -456,13 +456,15 @@ class AgentSupervisor:
 
             try:
                 project_path = resolve_project(self.settings, task["project"])
-                workdir, _branch = await asyncio.to_thread(
+                workdir, actual_branch = await asyncio.to_thread(
                     self.worktrees.prepare,
                     task_id=task_id,
                     project_path=project_path,
                     branch=task.get("branch"),
                     worktree_label=task.get("worktree"),
+                    base_sha=task.get("base_sha"),
                 )
+                self.repository.set_git_context(task_id, branch=actual_branch, base_sha=task["base_sha"])
             except Exception as exc:  # noqa: BLE001
                 await self._finish_without_process(
                     task,
@@ -724,13 +726,15 @@ class AgentSupervisor:
                 return
             try:
                 project_path = resolve_project(self.settings, task["project"])
-                workdir, _branch = await asyncio.to_thread(
+                workdir, actual_branch = await asyncio.to_thread(
                     self.worktrees.prepare,
                     task_id=task_id,
                     project_path=project_path,
                     branch=task.get("branch"),
                     worktree_label=task.get("worktree"),
+                    base_sha=task.get("base_sha"),
                 )
+                self.repository.set_git_context(task_id, branch=actual_branch, base_sha=task["base_sha"])
             except Exception as exc:  # noqa: BLE001
                 await self._finish_without_process(
                     task, status="failed", stop_reason="worktree_error", error=str(exc)[:1000]
