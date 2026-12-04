@@ -3,8 +3,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from deploy.updater import native_runtime_systemd_fixture as native_fixture
 from deploy.updater import systemd_fixture as fixture
 
 
@@ -47,3 +50,14 @@ def test_unhealthy_unit_report_is_scoped_to_generated_fixture_units() -> None:
     }
     states = {"api": healthy, "worker": {**healthy, "MainPID": "0"}}
     assert fixture._unhealthy_fixture_unit_states(units, states) == {"worker": states["worker"]}
+
+
+def test_native_runtime_systemd_fixture_refuses_nonfixture_unit_and_operations(monkeypatch) -> None:
+    def unexpected_run(*_args, **_kwargs):
+        raise AssertionError("systemctl must not run for rejected fixture arguments")
+
+    monkeypatch.setattr(native_fixture.subprocess, "run", unexpected_run)
+    with pytest.raises(RuntimeError, match="out-of-scope"):
+        native_fixture._systemctl("start", "jarvis-core.service")
+    with pytest.raises(RuntimeError, match="out-of-scope"):
+        native_fixture._systemctl("restart", "jarvis-native-fence-fixture-test.service")

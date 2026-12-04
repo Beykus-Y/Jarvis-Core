@@ -37,6 +37,11 @@ jobs:
       - name: Install verifier dependency
         run: python -m pip install "cryptography>=43,<47"
 
+      - name: Install Jarvis runtime for native fence fixture
+        run: |
+          python -m venv "$RUNNER_TEMP/jarvis-native-fence-venv"
+          "$RUNNER_TEMP/jarvis-native-fence-venv/bin/python" -m pip install .
+
       - name: Smoke-test fixture import from checkout root
         working-directory: ${{ github.workspace }}
         run: |
@@ -53,3 +58,14 @@ jobs:
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_WORKSPACE \
             "$(command -v python)" -m deploy.updater.systemd_fixture | tee "$RUNNER_TEMP/systemd-fixture-result.json"
           cat "$RUNNER_TEMP/systemd-fixture-result.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify native MCP fence across isolated systemd restart
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$GITHUB_ACTIONS" = "true"
+          test -d /run/systemd/system
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_WORKSPACE \
+            "$RUNNER_TEMP/jarvis-native-fence-venv/bin/python" -m deploy.updater.native_runtime_systemd_fixture | tee "$RUNNER_TEMP/native-runtime-fence-result.json"
+          cat "$RUNNER_TEMP/native-runtime-fence-result.json" >> "$GITHUB_STEP_SUMMARY"
