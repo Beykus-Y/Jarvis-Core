@@ -56,18 +56,19 @@ the runtime, wrong owners/groups, writable modes, other-access modes, and
 hard-linked records are rejected.
 
 The production handoff contract is strict: the fixed outbox directory must be
-root-owned, owned by the dedicated `jarvis-core` reader group, and exactly
+root-owned, owned by the dedicated `jarvis-control` reader group, and exactly
 `0750`; records must be root-owned, in that same reader group, single-link
-regular files, and exactly `0440`. Its parent must be root-owned, traversable
-by the reader group through its dedicated group, with no other access, and not
-group/other writable. The `jarvis-core` process
-must be a non-root member of the reader group. `jarvis-exec` must not belong to
-that group. ACLs must not grant access beyond this contract. The service opens
-fixed paths with no-follow flags and only reads bounded records. The current
-#15 writer still emits `0400` records, which this reader rejects; the writer
-and disposable VM owner must align and independently verify the handoff before
-host use. No host groups, directories, ACLs, chmod/chgrp, or permissions were
-changed here. Missing or rejected metadata prevents update notifications.
+regular files, and exactly `0440`. Its parent must be root-owned and not
+group/other writable; a conventional root-owned `0755` system parent is allowed
+because only the outbox itself grants listing/traverse to the control group.
+The `jarvis-core` process must be a non-root member of the reader group.
+`jarvis-exec` must not belong to that group. ACLs must not grant access beyond
+this contract. The service opens fixed paths with no-follow flags and only reads
+bounded records. The #15 writer now emits `root:jarvis-control 0440` records;
+the code and fixture contract match, but the hosted systemd acceptance run is
+still failed and must pass on a disposable VM before any host use. No host
+groups, directories, ACLs, chmod/chgrp, or permissions were changed here.
+Missing or rejected metadata prevents update notifications.
 
 Event IDs are stable hashes of the update ID. The app database uses that ID as
 its event-occurrence key. A separate service-owned

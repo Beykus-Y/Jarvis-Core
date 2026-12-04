@@ -43,10 +43,10 @@ schema migration fixture и подготовленный backup/rollback plan. �
 | Этап | Что уже есть | Чего ещё нет |
 | --- | --- | --- |
 | Кандидат | Workflow `CI` проверяет exact source SHA, lint/format/tests; `package-candidate` собирает wheel, внешний manifest и smoke-тестирует этот wheel. Actions artifact хранится 14 дней. | CI не подписывает bundle, не выпускает host release и не имеет полномочий/секретов для production публикации. Текущий workflow не производит требуемый updater-у `tar.zst` release tree. |
-| Inbox staging | `src/jarvis_core/release_inbox.py` задаёт read-only protocol и fixture-tested staging: проверяет owner ticket, exact run/attempt, test jobs и `package-candidate`, artifact id/name/digest/expiry, bounded ZIP, wheel digest и подпись manifest; затем атомарно публикует закрытый stage directory. | Сетевой Actions adapter, credential provider и подпись не установлены/подключены к host. Существующий `deploy/updater/ReleaseVerifier` всё ещё требует только две test jobs и пока не включает `package-candidate` в собственный hard gate. |
+| Inbox staging | `src/jarvis_core/release_inbox.py` задаёт read-only protocol и fixture-tested staging: проверяет owner ticket, exact run/attempt, все три успешных jobs, artifact id/name/digest/expiry, bounded ZIP, wheel digest и подпись manifest; затем атомарно публикует закрытый stage directory. | Сетевой Actions adapter, credential provider и подпись/approval issuer не подключены к host. |
 | Approval | Подписанный одноразовый ticket в verifier привязывается к repository, exact commit, manifest digest и artifact digest. В apply adapter approval проверяется отдельно от CI. | Ticket issuer и однозначный UX одного owner-подтверждения ещё не подключены к доставке. Поля manifest или зелёный CI не считаются approval. |
 | Применение | В #17 есть отдельный fixed-target adapter и maintenance/health/rollback контракты; он отключён по умолчанию и не доступен MCP/worker. Inbox staging не запускает и не применяет wheel. | Отдельный owner apply ticket остаётся обязательным. Тесты работают на fixture/fake target; adapter ожидает подписанный `tar.zst`, systemd и доверенную установку. Доказанного host apply, host health/rollback и disposable VM acceptance в этом кодовом пути пока нет. |
-| Итоговое событие | Runtime знает нативный `update.terminal` и стабильный `eventId`; доставка умеет дедупликацию с оговорённым at-least-once crash window. | Handoff файлов из updater outbox пока несовместим по правам: updater #15 выдаёт `0400`, а reader #17 разрешает только root-owned `0440` в выделенной группе. До согласованного writer и VM проверки уведомления fail closed. |
+| Итоговое событие | Runtime знает нативный `update.terminal` и стабильный `eventId`; доставка умеет дедупликацию с оговорённым at-least-once crash window. #15 пишет immutable записи как `root:jarvis-control 0440` в `root:jarvis-control 0750`; reader #17 требует ту же выделенную группу и только чтение. | UID/GID/mode контракт согласован кодом и fixture-тестами; GitHub-hosted systemd acceptance всё ещё failed, нужен успешный disposable VM run. На host права не менялись. |
 
 Для будущих обновлений узкий SSH-free транспорт может быть private release
 inbox с read-only credential, ограниченным только чтением нужного private
@@ -63,8 +63,8 @@ Actions:read для private artifact API и redirect `302` на временны
 Поэтому `release_inbox.py` пока оставляет transport интерфейсом: в нём нет
 HTTP/redirect-кода и он не принимает URL или token. Fake transport проверяет
 порядок вызовов, metadata, bounded ZIP и staging. Ни host adapter, ни его
-credential, ни подпись кандидата сейчас не подключены. До появления этого
-канала передача остаётся ручной и сама по себе не является SSH-free обновлением.
+credential, ни approval issuer сейчас не подключены. До появления этого канала
+передача остаётся ручной и сама по себе не является SSH-free обновлением.
 
 Desired approval — одно явное owner-подтверждение точной пары SHA-40 и
 SHA-256 артефакта, независимое от CI и действительное только для одного

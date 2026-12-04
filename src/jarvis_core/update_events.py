@@ -144,16 +144,13 @@ def _file_accessible_by_runtime(
     )
 
 
-def _parent_directory_trusted(info: os.stat_result, *, groups: set[int] | None = None) -> bool:
-    reader_groups = set(os.getgroups()) | {os.getegid()} if groups is None else groups
-    return (
-        stat.S_ISDIR(info.st_mode)
-        and info.st_uid == 0
-        and info.st_gid in reader_groups
-        and bool(info.st_mode & stat.S_IXGRP)
-        and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-        and not info.st_mode & 0o007
-    )
+def _parent_directory_trusted(info: os.stat_result) -> bool:
+    """The path parent must be root-owned and non-writable by other accounts.
+
+    The outbox directory itself carries the dedicated reader-group boundary;
+    its parent may be a conventional root-owned 0755 system directory.
+    """
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
 
 
 def _decode_object(raw: bytes) -> dict[str, Any]:

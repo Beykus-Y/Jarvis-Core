@@ -262,18 +262,14 @@ def test_root_control_group_metadata_allows_jarvis_and_denies_worker_and_bad_mod
         assert not update_events_module._file_accessible_by_runtime(unsafe_file, euid=1200, groups={4200})
     linked_record = SimpleNamespace(st_mode=stat.S_IFREG | 0o440, st_uid=0, st_gid=4200, st_nlink=2)
     assert not update_events_module._file_accessible_by_runtime(linked_record, euid=1200, groups={4200})
+    # A conventional root-owned 0755 parent is traversable; the outbox itself
+    # still rejects readers outside the dedicated group.
     assert update_events_module._parent_directory_trusted(
-        SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=4200), groups={4200}
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
     )
     assert not update_events_module._parent_directory_trusted(
-        SimpleNamespace(st_mode=stat.S_IFDIR | 0o770, st_uid=0, st_gid=4200), groups={4200}
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o775, st_uid=0, st_gid=0)
     )
     assert not update_events_module._parent_directory_trusted(
-        SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=1200, st_gid=4200), groups={4200}
-    )
-    assert not update_events_module._parent_directory_trusted(
-        SimpleNamespace(st_mode=stat.S_IFDIR | 0o751, st_uid=0, st_gid=4200), groups={4200}
-    )
-    assert not update_events_module._parent_directory_trusted(
-        SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=4300), groups={4200}
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=1200, st_gid=0)
     )

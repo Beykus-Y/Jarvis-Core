@@ -50,7 +50,13 @@ class ReleaseInboxError(ValueError):
 
 
 class ActionsArtifactSource(Protocol):
-    """Fixed-repository Actions API abstraction; implementations accept IDs only."""
+    """Fixed-repository Actions API abstraction; implementations accept IDs only.
+
+    Production HTTP remains intentionally unimplemented until the redirect
+    host is reviewed. A future adapter must keep authorization on api.github.com,
+    validate exactly one HTTPS redirect against a narrow host allowlist, and
+    never forward the API token to the blob host. Tests use fake sources only.
+    """
 
     def get_workflow_run(self, run_id: int) -> Mapping[str, Any]: ...
 
@@ -398,7 +404,12 @@ def _write_file(directory: Path, name: str, raw: bytes) -> None:
 
 
 class ReleaseInbox:
-    """Verify then atomically stage one approved Actions artifact; never apply it."""
+    """Verify then atomically stage one approved Actions artifact; never apply it.
+
+    The key and paths are constructor dependencies for isolated tests. A host
+    integration must source the key from its pre-installed trust anchor and
+    keep this class out of MCP/worker APIs.
+    """
 
     def __init__(
         self,
