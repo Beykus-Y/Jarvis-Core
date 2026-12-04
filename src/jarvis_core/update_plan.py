@@ -21,7 +21,6 @@ def prepare_update(commit: str) -> dict[str, Any]:
     if not isinstance(commit, str) or not _FULL_SHA.fullmatch(commit):
         return {
             "status": "rejected",
-            "requested_commit": commit if isinstance(commit, str) else None,
             "reasons": ["commit_must_be_full_40_character_lowercase_sha"],
         }
     if commit != PINNED_CANDIDATE_SHA:

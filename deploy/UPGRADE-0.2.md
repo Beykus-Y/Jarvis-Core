@@ -1,5 +1,10 @@
 # Safe production upgrade to 0.2.0-rc2 (manual)
 
+> Historical procedure for installing rc2. Its schema check describes the
+> earlier v3→v4 transition and is not the procedure for current DEV candidates.
+> For read-only candidate preparation and the v4→v5 planning/rollback limits,
+> see `docs/UPDATE-PREPARE.md`.
+
 Human administrator procedure. Jarvis Core does not update the host, Nginx,
 firewall, systemd, or credentials automatically. Do not run real paid agent
 tasks during the upgrade without explicit owner approval.
