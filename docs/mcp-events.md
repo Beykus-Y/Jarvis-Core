@@ -34,9 +34,18 @@ ChatGPT: **webhook delivery**. Polling, streaming и control-уведомлен�
 - `task.completed` — успешное завершение (симуляция или реальный executor);
 - `task.failed` — ненулевой exit, timeout, memory limit, ошибка старта;
 - `task.cancelled` — отмена до/во время выполнения;
-- `task.interrupted` — supervisor shutdown/restart или неизвестный исход.
+- `task.interrupted` — supervisor shutdown/restart или неизвестный исход;
+- `quota.snapshot` — нормализованный снимок квоты provider/scope/bucket, в том
+  числе before/after по `correlation_id`.
 
-Общая схема фильтра для всех событий — необязательный `task_id`.
+Общая схема фильтра для task-событий — необязательный `task_id`. Для
+`quota.snapshot` фильтры: `provider`, `scope`, `bucket`, `correlation_id`,
+`phase`.
+
+`quota.snapshot` не содержит credentials, raw auth/envelope, путей, email,
+account/workspace IDs или секретов. Дельты имеют `attribution=scope_delta` и
+`agent_attribution=false` и не приписываются одному агенту. Стабильный
+`event_id` дедуплицирует повторную публикацию того же снимка/окна.
 
 Пример `task.completed`:
 

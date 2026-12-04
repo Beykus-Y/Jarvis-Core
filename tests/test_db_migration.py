@@ -17,6 +17,22 @@ def make_v4_database(path: Path) -> None:
     connection.close()
 
 
+def test_v5_to_v6_adds_quota_tables(tmp_path: Path):
+    path = tmp_path / "v5.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY)")
+    connection.execute("PRAGMA user_version=5")
+    connection.commit()
+    connection.close()
+
+    db = Database(path)
+    db.open()
+    assert db.scalar("PRAGMA user_version") == 6
+    tables = {row[0] for row in db.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"quota_snapshots", "quota_collector_state"} <= tables
+    db.close()
+
+
 def test_v4_to_v5_migration_rolls_back_atomically(tmp_path: Path):
     path = tmp_path / "v4.sqlite"
     make_v4_database(path)
@@ -47,6 +63,7 @@ def test_v4_to_v5_migration_rolls_back_atomically(tmp_path: Path):
     columns = {row[1] for row in check.execute("PRAGMA table_info(agent_tasks)")}
     assert "base_ref" not in columns
     assert "base_sha" not in columns
+    assert not check.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='quota_snapshots'").fetchone()
     check.close()
 
 
@@ -75,7 +92,8 @@ def test_concurrent_v4_to_v5_migration_is_serialized(tmp_path: Path):
     assert not errors
 
     check = sqlite3.connect(path)
-    assert check.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 6
     columns = {row[1] for row in check.execute("PRAGMA table_info(agent_tasks)")}
     assert {"base_ref", "base_sha"} <= columns
+    assert check.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='quota_snapshots'").fetchone()
     check.close()

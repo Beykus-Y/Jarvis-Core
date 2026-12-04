@@ -73,6 +73,10 @@ async def test_modern_client_tools_lifecycle(server):
             "list_active_agent_tasks",
             "get_agent_limits",
             "get_agent_preflight",
+            "get_quota_status",
+            "refresh_quota",
+            "get_quota_history",
+            "capture_quota_snapshot",
         } <= set(tools)
         diagnostics_scheme = tools["get_task_event_delivery"].meta["securitySchemes"][0]
         assert diagnostics_scheme == {"type": "noauth"}
@@ -97,6 +101,10 @@ async def test_modern_client_tools_lifecycle(server):
         assert preflight["request"]["project"] == "not-configured"
         assert preflight["model"]["allowed"] is False
         assert preflight["billing"]["cli_cost_usd_is_confirmed_charge"] is False
+
+        quota = (await client.call_tool("get_quota_status", {"provider": "not-configured"})).structured_content
+        assert quota["snapshots"][0]["status"] == "unsupported"
+        assert quota["snapshots"][0]["windows"] == []
 
         task = (
             await client.call_tool("register_test_task", {"delay_seconds": 0.2, "label": "smoke"})
@@ -187,7 +195,14 @@ async def test_events_list_contract(server):
     assert response.status_code == 200
     result = read_json(response)["result"]
     names = {event["name"] for event in result["events"]}
-    assert names == {"task.completed", "task.started", "task.failed", "task.cancelled", "task.interrupted"}
+    assert names == {
+        "task.completed",
+        "task.started",
+        "task.failed",
+        "task.cancelled",
+        "task.interrupted",
+        "quota.snapshot",
+    }
     completed = next(event for event in result["events"] if event["name"] == "task.completed")
     assert completed["delivery"] == ["webhook"]
     assert completed["inputSchema"]["additionalProperties"] is False

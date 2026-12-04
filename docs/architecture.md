@@ -110,7 +110,9 @@ Principal берётся из OAuth subject (`owner`) или `local`, если a
 - v2/v3 — OAuth clients, pending authorizations, codes, access/refresh tokens,
   grant linkage для отзыва access+refresh одной сессией;
 - v4 — agent_tasks, agent_executor_state, task/run/session IDs, metrics,
-  heartbeat, stop reason и terminal-event flags.
+  heartbeat, stop reason и terminal-event flags;
+- v5 — base_ref/base_sha для задачи и привязка worktree к проверенной базе;
+- v6 — нормализованные quota_snapshots и quota_collector_state.
 
 Транзакции пишутся через `BEGIN IMMEDIATE`; MCP и supervisor — два процесса,
 которые сериализуют запись через SQLite. Это
@@ -176,6 +178,13 @@ Resource budget: system `jarvisworkers.slice` — один общий `MemoryMax
 Задачи не получают отдельный лимит 2 CPU/2 GiB. MCP/supervisor работают под
 `jarvis-core`; worker — под `jarvis-exec` с группой `jarvis-worker`.
 Control data (`/var/lib/jarvis-core`, 0700) недоступен worker UID.
+
+### `quotas/`
+
+Нормализованный слой лимитов Codex/OpenCode: contract, adapter API, Codex
+stdio JSON-RPC collector, OpenCode usage adapter, SQLite cache/history,
+single-flight refresh и before/after снимки. Не запускает модели и не
+сбрасывает квоты; подробнее — [quota-manager.md](quota-manager.md).
 
 ### `tasks.py`
 

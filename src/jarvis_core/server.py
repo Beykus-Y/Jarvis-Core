@@ -140,6 +140,10 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                     "list_active_agent_tasks",
                     "get_agent_limits",
                     "get_agent_preflight",
+                    "get_quota_status",
+                    "refresh_quota",
+                    "get_quota_history",
+                    "capture_quota_snapshot",
                 ],
                 "events": {
                     "supported": True,

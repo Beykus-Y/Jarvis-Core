@@ -21,6 +21,7 @@ from .capabilities import (
     OAuthDiscoveryMiddleware,
 )
 from .config import Settings
+from .quotas.tools import register_quota_tools
 from .runtime import JarvisRuntime
 from .server import register_event_methods, register_tools
 
@@ -109,6 +110,7 @@ def create_application(settings: Settings) -> JarvisApplication:
     )
     register_tools(mcp, runtime)
     register_agent_tools(mcp, runtime)
+    register_quota_tools(mcp, runtime)
     register_event_methods(mcp, runtime)
     if runtime.oauth_provider is not None:
         register_login_route(mcp, runtime.oauth_provider)

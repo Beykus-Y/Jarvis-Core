@@ -30,11 +30,15 @@ control supervisor + отдельный executor worker под `jarvis-exec`, OA
 | `cancel_agent_task` | Отмена дерева процессов | `jarvis.write` |
 | `list_active_agent_tasks` | Очередь и активные задачи | `jarvis.read` |
 | `get_agent_limits` | Ресурсы, concurrency, лимиты провайдеров | `jarvis.read` |
+| `get_quota_status` | Нормализованные квоты Codex/OpenCode | `jarvis.read` |
+| `refresh_quota` | Управляемый force refresh без сброса квоты | `jarvis.write` |
+| `get_quota_history` | Ограниченная история снимков | `jarvis.read` |
+| `capture_quota_snapshot` | Before/after снимок для Cloud-запуска | `jarvis.write` |
 
 MCP Events:
 
 - `events/list` — каталог `task.completed`, `task.started`, `task.failed`,
-  `task.cancelled`, `task.interrupted`;
+  `task.cancelled`, `task.interrupted`, `quota.snapshot`;
 - `events/subscribe` — постоянная подписка с TTL и проверкой callback URL;
 - `events/unsubscribe` — идемпотентная отписка;
 - подписанные webhook-доставки по Standard Webhooks;
@@ -378,13 +382,17 @@ OAuth-клиентом MCP SDK.
   задача помечается `interrupted`.
 - Лимиты провайдеров не объединяются. OpenCode 2.4.4 отдаёт
   `api --standalone GET /api/experimental/usage/limits`; worker сохраняет
-  raw-ответы до/после задачи, отсутствующие поля остаются unknown.
+  raw-ответы до/после задачи, отсутствующие поля остаются unknown. Отдельный
+  quota manager нормализует Codex/OpenCode и описан в
+  [docs/quota-manager.md](docs/quota-manager.md).
 - Cache read/write токены сохраняются раздельно; JSONL парсится потоково по
   всему файлу, ограничивается только текст summary.
 - Нет replay/cursor-истории для подписок: `cursor` всегда `null`.
 - Нет polling/streaming режимов MCP Events — только webhook.
-- В 0.2 включён только OpenCode; Codex/Antigravity/Alibaba остаются будущими
-  адаптерами. `register_test_task` по-прежнему безопасная имитация.
+- В 0.2 включён только OpenCode executor; Codex/Antigravity/Alibaba остаются
+  будущими executor-адаптерами. Codex quota collector — только read-only
+  измерение лимитов, не запуск задач. `register_test_task` по-прежнему
+  безопасная имитация.
 - Google Sheets/Google API не входят в Jarvis Core: журнал и аналитика
   принадлежат оркестратору Джарвис (Dots).
 - Rate limiter логина хранится в памяти и сбрасывается при рестарте; Nginx

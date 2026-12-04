@@ -51,7 +51,7 @@ Google Sheets/Google API в Jarvis Core не входят.
 - Python `>=3.10`.
 - Официальный SDK: `mcp==2.3.0` (точный pin, потому что используются
   низкоуровневые custom methods и OAuth routes).
-- SQLite + WAL, схема версионируется через `PRAGMA user_version` (сейчас v4).
+- SQLite + WAL, схема версионируется через `PRAGMA user_version` (сейчас v6).
 - Streamable HTTP, JSON responses, endpoint `/mcp`.
 - MCP 2.0 / protocol `2026-07-28`: `server/discover` и per-request `_meta`.
 - Legacy handshake `initialize` также поддерживается SDK (2024-11-05 … 2025-11-25).
@@ -88,7 +88,7 @@ src/jarvis_core/
   app.py           MCPServer + OAuth settings + ASGI + lifespan
   server.py        MCP tools, events/* handlers, scopes/principal
   runtime.py       жизненный цикл сервисов
-  db.py            SQLite схема и миграции v1→v4
+  db.py            SQLite схема и миграции v1→v6
   events.py        каталог task.* событий, подписки, outbox, delivery worker
   tasks.py         безопасные тестовые задачи и восстановление
   webhooks.py      SSRF, Standard Webhooks, доставка
