@@ -10,10 +10,12 @@ and service-control doubles.
 from __future__ import annotations
 
 import fcntl
+import grp
 import hashlib
 import http.client
 import json
 import os
+import pwd
 import shutil
 import sqlite3
 import stat
@@ -58,6 +60,7 @@ MAX_CONFIG_BYTES = 16 * 1024**2
 MAX_KEY_BYTES = 1024 * 1024
 MAX_DB_BYTES = 8 * 1024**3
 DEFAULT_DRAIN_SECONDS = 300
+APPROVED_OUTBOX_GROUP = "jarvis-control"
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -67,6 +70,32 @@ def _write_all(fd: int, data: bytes) -> None:
         if written <= 0:
             raise OSError("short write to fixed updater file")
         view = view[written:]
+
+
+def approved_outbox_reader_gid() -> int:
+    """Resolve the dedicated control reader group from the local system database."""
+    try:
+        group = grp.getgrnam(APPROVED_OUTBOX_GROUP)
+        worker = pwd.getpwnam("jarvis-exec")
+    except KeyError as exc:
+        raise UpdateApplyDisabled("approved outbox reader group or worker account is not installed") from exc
+    try:
+        worker_groups = os.getgrouplist(worker.pw_name, worker.pw_gid)
+    except OSError as exc:
+        raise UpdateApplyDisabled("isolated worker group membership could not be verified") from exc
+    if group.gr_gid <= 0 or group.gr_gid in worker_groups or worker.pw_name in group.gr_mem:
+        raise UpdateApplyDisabled("approved outbox reader group overlaps the isolated worker account")
+    readers = set(group.gr_mem)
+    try:
+        readers.update(account.pw_name for account in pwd.getpwall() if account.pw_gid == group.gr_gid)
+        for name in readers:
+            pwd.getpwnam(name)
+    except KeyError as exc:
+        raise UpdateApplyDisabled("approved outbox group contains an unresolved local account") from exc
+    readers.discard("root")
+    if not readers:
+        raise UpdateApplyDisabled("approved outbox group has no installed control reader")
+    return group.gr_gid
 
 
 @dataclass(frozen=True)
@@ -772,6 +801,18 @@ class FixedSystemApplyTarget:
             self.paths.disposable_root,
         ):
             _check_fixed_directory_chain(directory, owner_uid=self.owner_uid)
+        outbox_info = self.paths.terminal_outbox.lstat()
+        reader_gid = approved_outbox_reader_gid()
+        if outbox_info.st_gid != reader_gid or stat.S_IMODE(outbox_info.st_mode) != 0o750:
+            raise UpdateApplyDisabled("fixed update outbox lacks the approved group-read boundary")
+        try:
+            DurableOutcomeOutbox(
+                self.paths.terminal_outbox,
+                owner_uid=self.owner_uid,
+                reader_gid=reader_gid,
+            ).preflight()
+        except UpdateVerificationError as exc:
+            raise UpdateApplyDisabled("fixed update outbox failed preflight checks") from exc
 
     def initial_release(self) -> str:
         return self.files.current_commit()
@@ -831,7 +872,11 @@ class FixedSystemApplyTarget:
         self._journal(release, phase, generation, backup_id)
 
     def record_outcome(self, outcome: TerminalOutcome) -> None:
-        DurableOutcomeOutbox(self.paths.terminal_outbox, owner_uid=self.owner_uid).record(outcome)
+        DurableOutcomeOutbox(
+            self.paths.terminal_outbox,
+            owner_uid=self.owner_uid,
+            reader_gid=approved_outbox_reader_gid(),
+        ).record(outcome)
 
     @contextmanager
     def apply_lock(self):

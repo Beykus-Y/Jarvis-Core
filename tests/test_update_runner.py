@@ -130,7 +130,11 @@ def signed_stage(tmp_path: Path):
                 "completed",
                 "success",
                 1,
-                (CIJob("test (3.10)", "completed", "success"), CIJob("test (3.12)", "completed", "success")),
+                (
+                    CIJob("test (3.10)", "completed", "success"),
+                    CIJob("test (3.12)", "completed", "success"),
+                    CIJob("package-candidate", "completed", "success"),
+                ),
             )
 
         def get_run(self, run_id):
@@ -150,7 +154,7 @@ def test_verifies_exact_signed_local_release(signed_stage):
     assert release.artifact_sha256 == hashlib.sha256(b"fixture wheel bytes").hexdigest()
     assert release.approval_id == "approval-fixture-0001"
     assert release.ci_run.head_sha == COMMIT
-    assert {job.name for job in release.ci_run.jobs} == {"test (3.10)", "test (3.12)"}
+    assert {job.name for job in release.ci_run.jobs} == {"test (3.10)", "test (3.12)", "package-candidate"}
 
 
 @pytest.mark.parametrize(
@@ -160,12 +164,28 @@ def test_verifies_exact_signed_local_release(signed_stage):
         ("status", "in_progress", "pending"),
         ("conclusion", "failure", "did not succeed"),
         ("job_312", CIJob("test (3.12)", "completed", "skipped"), "pending, failed, or skipped"),
+        (
+            "job_package",
+            CIJob("package-candidate", "completed", "failure"),
+            "pending, failed, or skipped",
+        ),
+        (
+            "job_package",
+            CIJob("package-candidate", "completed", "skipped"),
+            "pending, failed, or skipped",
+        ),
+        (
+            "job_package",
+            CIJob("package-candidate", "in_progress", None),
+            "pending, failed, or skipped",
+        ),
     ],
 )
 def test_ci_gate_rejects_wrong_sha_pending_failed_and_skipped(signed_stage, field, value, message):
     verifier, _, _, client = signed_stage
     run = client.run
-    if field == "job_312":
+    if field in {"job_312", "job_package"}:
+        index = 1 if field == "job_312" else 2
         client.run = CIRun(
             run.run_id,
             run.repository,
@@ -174,7 +194,7 @@ def test_ci_gate_rejects_wrong_sha_pending_failed_and_skipped(signed_stage, fiel
             run.status,
             run.conclusion,
             run.attempt,
-            (run.jobs[0], value),
+            tuple(job if position != index else value for position, job in enumerate(run.jobs)),
         )
     else:
         fields = {
@@ -215,6 +235,19 @@ def test_ci_gate_rejects_wrong_repository_workflow_and_missing_required_job(sign
             ),
             "missing a required",
         ),
+        (
+            CIRun(
+                valid.run_id,
+                valid.repository,
+                valid.workflow_name,
+                COMMIT,
+                "completed",
+                "success",
+                1,
+                tuple(job for job in valid.jobs if job.name != "package-candidate"),
+            ),
+            "missing a required",
+        ),
     ]
     for run, message in invalid_runs:
         client.run = run
@@ -234,9 +267,10 @@ def test_github_client_queries_only_fixed_repository_run_and_jobs(monkeypatch):
         "run_attempt": 1,
     }
     jobs_json = {
-        "total_count": 2,
+        "total_count": 3,
         "jobs": [
-            {"name": name, "status": "completed", "conclusion": "success"} for name in ("test (3.10)", "test (3.12)")
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in ("test (3.10)", "test (3.12)", "package-candidate")
         ],
     }
 

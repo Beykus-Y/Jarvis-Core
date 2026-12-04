@@ -33,6 +33,15 @@ service name, or shell string. The public verification path remains dry-run.
    becomes `manual_recovery`; it never triggers automatic database restore.
    Terminal outcome and progress are written outside the rollback database.
 
+The terminal outbox is provisioned as `root:jarvis-control` mode `0750`; each
+immutable result is atomically published as `root:jarvis-control` mode `0440`.
+The writer resolves that group from the local system group database, rejects a
+missing group or any overlap with the isolated `jarvis-exec` account, and
+checks the outbox directory before draining. It never accepts a GID from MCP,
+the signed release, or a command-line caller. If the group or directory
+ownership/mode is unavailable, preflight fails closed. `jarvis-control` must
+contain only the approved local reader, never the worker UID.
+
 The terminal outcome can be imported by the separate idempotent Event bridge
 after MCP is back. This module does not perform that import or dispatch events.
 
@@ -70,3 +79,12 @@ The candidate bundle format must be produced by a separately reviewed release
 builder. Existing CI does not publish the required `.tar.zst` application tree.
 Operational apply remains unexposed and disabled until those contracts and the
 actual systemd integration test are complete.
+
+The independent workflow `Updater disposable systemd fixture` is a synthetic
+hosted-runner integration test. It creates uniquely named units in `/run`, a
+temporary local group, test-only Ed25519 approvals, offline wheels, and a
+loopback-only authenticated MCP fixture. It runs the existing `ApplyAdapter`
+state machine against those synthetic services; its fence is a temporary
+fixture sidecar, not the application maintenance service. It never addresses
+the three fixed production unit names or production paths. Passing this test
+does not verify the application runtime's fence or enable apply.
