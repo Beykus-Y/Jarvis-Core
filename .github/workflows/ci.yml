@@ -106,7 +106,7 @@ jobs:
           test "$(uname -s)" = Linux
           test "$(uname -m)" = x86_64
           test "$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = 3.12
-          RUNTIME_PYTHON=/usr/bin/python3
+          RUNTIME_PYTHON=/usr/bin/python3.12
           test -x "$RUNTIME_PYTHON"
           "$RUNTIME_PYTHON" -c 'import platform,sys; assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12) and platform.machine() == "x86_64"'
           SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")"
@@ -222,7 +222,7 @@ jobs:
               "python": "3.12",
               "abi": "cp312",
               "soabi": sysconfig.get_config_var("SOABI"),
-              "system_python": "/usr/bin/python3",
+              "system_python": "/usr/bin/python3.12",
           }
           if target["soabi"] != "cpython-312-x86_64-linux-gnu" or platform.machine() != "x86_64":
               raise SystemExit("runtime interpreter does not match the documented fixture target")
