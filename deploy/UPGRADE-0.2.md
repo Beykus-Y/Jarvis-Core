@@ -14,8 +14,14 @@ unless a separate scope change is made.
 
 ## 1. Freeze services and back up
 
+Stop the system services and, if present, the old executor under the `jarvis`
+user manager. Both managers must be idle before the backup and schema migration:
+
 ```bash
 sudo systemctl stop jarvis-core jarvis-core-supervisor jarvis-core-worker || true
+# Only if an old user-manager executor exists:
+sudo -u jarvis systemctl --user list-units 'jarvis*'
+sudo -u jarvis systemctl --user disable --now <old-unit>
 
 BACKUP=/var/backups/jarvis-core/$(date -u +%Y%m%dT%H%M%SZ)
 sudo install -d -o root -g root -m 0700 "$BACKUP"
@@ -62,7 +68,7 @@ sudo install -d -o jarvis-core -g jarvis-core -m 0700 /var/lib/jarvis-core
 sudo install -d -o jarvis-exec -g jarvis-worker -m 2770 \
   /var/lib/jarvis-worker /var/lib/jarvis-worker/tasks \
   /var/lib/jarvis-worker/worktrees /var/lib/jarvis-worker/projects
-sudo install -d -o jarvis-exec -g jarvis-exec -m 0700 /var/lib/jarvis-worker/home
+sudo install -d -o jarvis-exec -g jarvis-worker -m 0700 /var/lib/jarvis-worker/home
 ```
 
 Keep `/etc/jarvis-core/jarvis.env` (control) and
@@ -79,18 +85,40 @@ sudo -u jarvis-exec test ! -r /etc/jarvis-core/jarvis.env
 sudo -u jarvis-core test ! -r /var/lib/jarvis-worker/home/.config/opencode/auth.json
 ```
 
-## 4. Verify the shared resource budget
+## 4. Verify the system/user slice boundary
 
-The existing `jarvisworkers.slice` is the only owner of the worker budget:
+`jarvis-core-worker.service` is a system unit. A slice with the same name under
+the `jarvis` user manager is a separate cgroup hierarchy: a system service
+cannot join it, and the two do not share a 2 CPU / 2 GiB budget.
+
+Inspect both:
 
 ```bash
-systemctl show jarvisworkers.slice -p MemoryMax -p CPUQuota
+systemctl show jarvisworkers.slice -p MemoryMax -p CPUQuota            # system
+sudo -u jarvis systemctl --user show jarvisworkers.slice -p MemoryMax -p CPUQuota
+systemd-cgls | head -40
 ```
 
-Expected `MemoryMax=2G`, `CPUQuota=200%`. If the old executor is already in the
-slice, the new worker joins the same slice; do not add a second 2G/200% limit to
-the new service. If limits are absent, merge
-`deploy/systemd/jarvisworkers.slice.example` manually.
+Expected for the system slice after installation: `MemoryMax=2G`,
+`CPUQuota=200%`. If the system slice is missing, install
+`deploy/systemd/jarvisworkers.slice.example`; do not add a second 2G/200% limit
+to the new service.
+
+Migration order:
+
+1. The old user-manager executor was stopped in step 1. If it was not present,
+   skip this step.
+2. Confirm the user slice no longer runs the old executor:
+   `sudo -u jarvis systemctl --user status jarvisworkers.slice` and
+   `systemd-cgls --user-unit <old-unit>`.
+3. Install the system-level slice and units (step 6), then `daemon-reload`.
+4. Start the system worker (step 7) and verify
+   `systemctl show jarvis-core-worker -p Slice,ControlGroup` plus
+   `systemd-cgls /jarvisworkers.slice` show it in the system slice.
+
+Never run the old user-manager executor and the new system worker at once while
+assuming a shared budget. The control supervisor is not in this slice and has
+only a small control-plane budget.
 
 ## 5. Migrate the DB (additive v3 → v4)
 
@@ -106,7 +134,66 @@ sqlite3 /var/lib/jarvis-core/jarvis.db 'PRAGMA user_version;'
 Expected schema version: `4`. Existing `oauth_*`, `subscriptions`, and token
 rows are preserved; the migration only adds agent tables.
 
-## 6. Switch and start
+## 6. Install units and environment without touching OAuth state
+
+Review and install the examples from the release checkout:
+
+```bash
+sudo install -d -o root -g root -m 0755 /etc/jarvis-core /etc/jarvis-worker /etc/systemd/system
+sudo install -m 0644 deploy/systemd/jarvisworkers.slice.example /etc/systemd/system/jarvisworkers.slice
+sudo install -m 0644 deploy/systemd/jarvis-core.service.example /etc/systemd/system/jarvis-core.service
+sudo install -m 0644 deploy/systemd/jarvis-core-supervisor.service.example   /etc/systemd/system/jarvis-core-supervisor.service
+sudo install -m 0644 deploy/systemd/jarvis-core-worker.service.example   /etc/systemd/system/jarvis-core-worker.service
+```
+
+If `/etc/systemd/system/jarvisworkers.slice` already exists, merge the limits
+manually instead of overwriting it. If `jarvis-core.service` or the supervisor
+unit already exists, review the diff before replacing it; do not blindly
+overwrite local hardening.
+
+Control env: **never replace an existing** `/etc/jarvis-core/jarvis.env`. It
+contains `JARVIS_OAUTH_PASSWORD_HASH`, webhook keys, and other control secrets.
+Replacing it can invalidate the existing OAuth setup. Create it only when
+absent, then append only missing worker keys:
+
+```bash
+if [ ! -e /etc/jarvis-core/jarvis.env ]; then
+  sudo install -o root -g root -m 0600 deploy/systemd/jarvis-core.env.example \
+    /etc/jarvis-core/jarvis.env
+  echo "Set JARVIS_OAUTH_PASSWORD_HASH manually before starting services" >&2
+fi
+
+for line in \
+  'JARVIS_WORKER_ROOT=/var/lib/jarvis-worker' \
+  'JARVIS_EXECUTOR_USER=jarvis-exec' \
+  'JARVIS_EXECUTOR_GROUP=jarvis-worker' \
+  'JARVIS_PROJECTS_ROOT=/var/lib/jarvis-worker/projects' \
+  'JARVIS_WORKTREES_ROOT=/var/lib/jarvis-worker/worktrees' \
+  'JARVIS_ARTIFACTS_ROOT=/var/lib/jarvis-worker/tasks'; do
+  key=${line%%=*}
+  sudo grep -q "^${key}=" /etc/jarvis-core/jarvis.env || \
+    printf '%s\n' "$line" | sudo tee -a /etc/jarvis-core/jarvis.env >/dev/null
+done
+sudo chown root:root /etc/jarvis-core/jarvis.env
+sudo chmod 0600 /etc/jarvis-core/jarvis.env
+```
+
+Do not modify the existing `JARVIS_PUBLIC_BASE_URL`, `JARVIS_AUTH_MODE`, owner
+password hash, or webhook settings during this upgrade.
+
+Worker env: create `/etc/jarvis-worker/worker.env` only if absent, from
+`deploy/systemd/jarvis-worker.env.example`, mode 0600 root-owned. It must not
+contain `JARVIS_DATA_DIR`, `JARVIS_DB_PATH`, `JARVIS_OAUTH_PASSWORD_HASH`, or
+webhook secrets.
+
+```bash
+if [ ! -e /etc/jarvis-worker/worker.env ]; then
+  sudo install -o root -g root -m 0600 deploy/systemd/jarvis-worker.env.example \
+    /etc/jarvis-worker/worker.env
+fi
+```
+
+## 7. Switch and start
 
 ```bash
 sudo ln -sfn "$RELEASE" /opt/jarvis-core-current
@@ -117,8 +204,9 @@ sudo systemctl start jarvis-core
 sudo systemctl status jarvis-core-worker jarvis-core-supervisor jarvis-core --no-pager
 ```
 
-Start order matters only for readiness: worker first, then supervisor, then MCP.
-The control supervisor independently recovers queued tasks and events.
+Before starting, confirm the old user-manager executor is stopped (step 4).
+Start order matters only for readiness: system worker first, then supervisor,
+then MCP. The control supervisor independently recovers queued tasks and events.
 
 Check logs:
 
@@ -128,7 +216,7 @@ sudo journalctl -u jarvis-core-supervisor -n 100 --no-pager
 sudo journalctl -u jarvis-core -n 100 --no-pager
 ```
 
-## 7. Verify without paid tasks
+## 8. Verify without paid tasks
 
 ```bash
 curl -s https://jarvis.beykus.fun/.well-known/oauth-protected-resource/mcp | jq
@@ -152,7 +240,7 @@ sudo -u jarvis-exec test ! -r /var/lib/jarvis-core/jarvis.db
 sudo -u jarvis-exec test ! -r /var/lib/jarvis-core/secrets.key
 ```
 
-## 8. Rollback
+## 9. Rollback
 
 Stop services, restore the prior DB/key and symlink, then start the prior release:
 
@@ -171,13 +259,17 @@ sudo systemctl start jarvis-core
 
 There is no down-migration for schema v4; restoring the DB backup is the rollback
 path. If the previous release did not have a worker service, do not start it.
+If the previous executor ran under the `jarvis` user manager, stop the system
+worker (`sudo systemctl disable --now jarvis-core-worker`) before re-enabling
+the old user unit; do not run both managers' executors at once.
 
-## 9. Post-upgrade checks
+## 10. Post-upgrade checks
 
 - Existing OAuth clients/tokens remain valid; no plugin reconnection is expected.
 - Worker cannot read control SQLite, `secrets.key`, control env, or worker HOME
   credentials are not readable by control.
-- `jarvisworkers.slice` shows one shared budget, not per-agent 2G/200% units.
+- The **system** `jarvisworkers.slice` shows one shared budget, not per-agent
+  2G/200% units. No old user-manager executor is left running alongside it.
 - `task.started`/terminal events are delivered once; retry remains webhook-based.
 - Large logs/artifacts stay on disk and are fetched in bounded chunks.
 - The Edge CSP/303 hotfix is present in the deployed `auth.py`.

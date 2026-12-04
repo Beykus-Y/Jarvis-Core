@@ -111,9 +111,12 @@ stop the supervisor.
   project **name**, never a path.
 - Every task gets an isolated git worktree under `JARVIS_WORKTREES_ROOT`; the
   worktree and task directory are group-shared with `jarvis-worker` (2770).
-- The **worker service** joins `jarvisworkers.slice`; the slice owns the one
-  shared 2 CPU / 2 GiB budget for old and new executors. Do not add a second
-  2G/200% limit to each worker service.
+- The **worker service** is a system unit and joins the system-level
+  `jarvisworkers.slice`; that slice owns the one shared 2 CPU / 2 GiB budget.
+  A slice with the same name under `systemctl --user` is a different cgroup
+  hierarchy and does not share it. Stop the old user-manager executor before
+  starting the system worker, and do not add a second 2G/200% limit to each
+  worker service.
 - Initial concurrency: 1 (`JARVIS_AGENT_MAX_CONCURRENCY`). Future increases
   share the same slice.
 - Worker CPU affinity pins the child tree to at most two CPUs; worker RSS is

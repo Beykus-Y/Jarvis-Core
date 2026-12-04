@@ -16,7 +16,7 @@ from typing import Any
 
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .resources import ProcessTracker, ResourceGovernor
-from .util import child_environment, disk_usage, read_tail
+from .util import child_environment, disk_usage, read_tail, secure_read_text
 from .worker_protocol import (
     WorkerProtocolError,
     atomic_write_json,
@@ -155,7 +155,7 @@ class AgentWorker:
                 )
                 return True
             return False
-        spec = read_json(spec_path)
+        spec = read_json(spec_path, root=self.worker_root, allowed_uids=None, max_bytes=256 * 1024)
         if spec is None:
             self._write_status(directory, {"state": "failed", "stop_reason": "invalid_spec", "exit_code": None})
             return True
@@ -216,6 +216,7 @@ class AgentWorker:
                     "heartbeat_at": _now(),
                     "session_id": None,
                 },
+                root=self.worker_root,
             )
             tracker = ProcessTracker(process.pid)
             tracker.observe()
@@ -227,7 +228,7 @@ class AgentWorker:
                 if self._stop:
                     reason = "worker_shutdown"
                     break
-                cancel_reason = _read_cancel(cancel_path)
+                cancel_reason = _read_cancel(self.worker_root, cancel_path)
                 if cancel_reason:
                     reason = cancel_reason
                     break
@@ -243,7 +244,7 @@ class AgentWorker:
                     break
                 now = time.monotonic()
                 if now - last_heartbeat >= self.config.heartbeat_seconds:
-                    write_text_atomic(heartbeat_path, _now() + "\n", mode=0o660)
+                    write_text_atomic(heartbeat_path, _now() + "\n", root=self.worker_root, mode=0o660)
                     last_heartbeat = now
                 session = read_session_id(stdout_path)
                 if session and session != last_session:
@@ -258,12 +259,14 @@ class AgentWorker:
                             "heartbeat_at": _now(),
                             "session_id": session_id,
                         },
+                        root=self.worker_root,
                     )
                 if now - last_metrics >= 2:
                     snapshot = tracker.metrics(active_seconds=now - active_started)
                     atomic_write_json(
                         status_path.with_name("progress.json"),
                         {"resource_usage": snapshot, "updated_at": _now()},
+                        root=self.worker_root,
                     )
                     last_metrics = now
                 time.sleep(min(self.config.poll_seconds, 0.5))
@@ -428,14 +431,14 @@ class AgentWorker:
         return True
 
     def _write_status(self, directory: Path, payload: dict[str, Any]) -> None:
-        atomic_write_json(directory / "status.json", payload, mode=0o660)
+        atomic_write_json(directory / "status.json", payload, root=self.worker_root, mode=0o660)
 
 
-def _read_cancel(path: Path) -> str | None:
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-    except OSError:
+def _read_cancel(root: Path, path: Path) -> str | None:
+    text = secure_read_text(root, path, allowed_uids=None, max_bytes=4096)
+    if text is None:
         return None
+    text = text.strip()
     if not text:
         return None
     return text if text in {"cancelled", "timeout", "memory_limit", "worker_shutdown"} else "cancelled"

@@ -107,9 +107,11 @@ Jarvis Core — локальный процесс, который публику
 - Every real task uses an isolated git worktree under `JARVIS_WORKTREES_ROOT`.
 - The worker owns the OpenCode process group and kills it on timeout/cancel/
   shutdown. The control supervisor handles only specs/heartbeats/cancel files.
-- The worker joins `jarvisworkers.slice`, which owns the one shared
-  `MemoryMax=2G`, `CPUQuota=200%` budget. There is no per-agent or per-worker
-  second 2 CPU/2 GiB limit. Initial concurrency is 1.
+- The worker is a system unit and joins the system-level
+  `jarvisworkers.slice`, which owns the one shared `MemoryMax=2G`,
+  `CPUQuota=200%` budget. A same-named user-manager slice is a different cgroup
+  hierarchy; the old user executor must be stopped before cutover. There is no
+  per-agent or per-worker second 2 CPU/2 GiB limit. Initial concurrency is 1.
 - Large stdout/stderr/session artifacts stay under the task artifact root and are
   served only through bounded offset/limit log tools.
 - A crashed/unknown process outcome becomes `interrupted`; it is never retried

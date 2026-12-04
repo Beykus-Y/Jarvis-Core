@@ -24,8 +24,9 @@ Implemented:
   `task.cancelled`, `task.interrupted`;
 - structured technical metrics: provider/subscription/model, task/run/session
   IDs, tokens/cost when available, CPU/RAM peak, disk, exit code, stop reason;
-- one shared `jarvisworkers.slice` resource boundary: 2 CPU / 2 GiB, concurrency 1;
-- 60 automated tests (including real HTTP OAuth, native webhook delivery,
+- one shared system `jarvisworkers.slice` resource boundary: 2 CPU / 2 GiB,
+  concurrency 1 (user-manager slice is separate);
+- 68 automated tests (including real HTTP OAuth, native webhook delivery,
   parallel completion, crash recovery, timeout, and process-tree cancel).
 
 Not in scope: Google Sheets/Google API, autonomous orchestration, arbitrary

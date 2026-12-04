@@ -5,7 +5,8 @@
 # running agents. This unit only owns the control plane (SQLite, events,
 # worktree/spec preparation). Isolated OpenCode execution runs in
 # jarvis-core-worker.service as jarvis-exec. The shared 2 CPU / 2 GiB budget
-# lives in jarvisworkers.slice, not here and not per task.
+# lives in the system-level jarvisworkers.slice, not here and not per task.
+# A same-named user-manager slice is unrelated.
 #
 # Target: /etc/systemd/system/jarvis-core-supervisor.service
 

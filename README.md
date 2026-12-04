@@ -50,8 +50,9 @@ MCP Events:
   control-слоя; worker получает только task spec/worktree/свои credentials;
 - изолированные git worktree, heartbeat, timeout, отмена дерева процессов,
   сохранение stdout/stderr и восстановление после падения control supervisor;
-- общий бюджет `jarvisworkers.slice`: 2 CPU / 2 GiB для старых и новых
-  исполнителей, без отдельного лимита на агента;
+- общий бюджет **system** `jarvisworkers.slice`: 2 CPU / 2 GiB для всех
+  system-исполнителей, без отдельного лимита на агента; user-слайс с тем же
+  именем — другая cgroup и не разделяет бюджет;
 - структурированные технические метрики запуска через MCP (токены, стоимость,
   CPU/RAM peak, диск, exit code, stop reason, стабильные task/run/session ID).
 
@@ -322,7 +323,7 @@ HMAC-SHA256(
 Текущий результат (2026-12-04):
 
 ```text
-60 passed in 38s
+68 passed in 37s
 ruff: All checks passed!
 ```
 
@@ -365,8 +366,9 @@ OAuth-клиентом MCP SDK.
 - MCP и control supervisor используют одну SQLite-базу и один UID; worker —
   отдельный UID с файловым spool. Несколько независимых control-реплик пока не
   поддерживаются.
-- Worker и control используют общий `jarvisworkers.slice`; нельзя добавлять
-  второй независимый бюджет 2 CPU / 2 GiB.
+- Worker и control используют system `jarvisworkers.slice`; нельзя добавлять
+  второй независимый бюджет 2 CPU / 2 GiB. Старый user-manager executor
+  останавливается до запуска system worker.
 - Webhook-доставка at-least-once: при аварии между отправкой и подтверждением
   возможна повторная отправка с тем же `eventId`; получатель дедуплицирует по
   `webhook-id`/`eventId`.

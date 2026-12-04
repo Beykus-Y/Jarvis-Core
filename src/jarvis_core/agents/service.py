@@ -20,11 +20,13 @@ from .publisher import AgentEventPublisher
 from .repository import AgentRepository
 from .util import (
     PROVIDER_SUBSCRIPTIONS,
+    allowed_spool_uids,
     provider_for_model,
-    read_slice,
-    read_tail,
     request_fingerprint,
     resolve_project,
+    secure_list_files,
+    secure_read_slice,
+    secure_read_tail,
     subscription_for_model,
     validate_branch,
     validate_task_id,
@@ -40,6 +42,7 @@ class AgentControlService:
         self.repository = AgentRepository(db)
         self.publisher = AgentEventPublisher(db, events, self.repository)
         self.adapter = OpenCodeAdapter(settings)
+        self._artifact_uids = allowed_spool_uids(settings.executor_user)
 
     # ------------------------------------------------------------------ catalog
 
@@ -230,24 +233,21 @@ class AgentControlService:
         view = self._view(row)
         max_chars = max(256, min(max_chars, 64 * 1024))
         summary = row.get("result_summary") or ""
+        root = self.settings.resolved_artifacts_root
         if not summary and row.get("stdout_path"):
-            try:
-                stdout_path = Path(row["stdout_path"]).resolve()
-                stdout_path.relative_to(self.settings.resolved_artifacts_root.resolve())
-                summary = read_tail(stdout_path, max_chars)
-            except (OSError, ValueError):
-                summary = ""
-        artifacts = []
+            summary = secure_read_tail(
+                root,
+                Path(row["stdout_path"]),
+                max_chars,
+                allowed_uids=self._artifact_uids,
+            )
+        artifacts: list[dict[str, Any]] = []
         if row.get("artifact_dir"):
-            try:
-                root = Path(row["artifact_dir"]).resolve()
-                root.relative_to(self.settings.resolved_artifacts_root.resolve())
-                if root.exists():
-                    for item in sorted(root.iterdir()):
-                        if item.is_file():
-                            artifacts.append({"name": item.name, "bytes": item.stat().st_size})
-            except (OSError, ValueError):
-                pass
+            artifacts = secure_list_files(
+                root,
+                Path(row["artifact_dir"]),
+                allowed_uids=self._artifact_uids,
+            )
         return {
             **view,
             "result_available": bool(row["result_available"]),
@@ -271,14 +271,15 @@ class AgentControlService:
         path_value = row.get(f"{stream}_path")
         if not path_value:
             return {"task_id": task_id, "stream": stream, "text": "", "next_offset": 0, "has_more": False}
-        path = Path(path_value).resolve()
-        root = self.settings.resolved_artifacts_root.resolve()
-        try:
-            path.relative_to(root)
-        except ValueError as exc:
-            raise AgentValidationError("log path is outside the artifacts root") from exc
+        root = self.settings.resolved_artifacts_root
         limit = max(1, min(limit, 64 * 1024))
-        text, next_offset, has_more = read_slice(path, offset=max(0, offset), limit=limit)
+        text, next_offset, has_more = secure_read_slice(
+            root,
+            Path(path_value),
+            offset=max(0, offset),
+            limit=limit,
+            allowed_uids=self._artifact_uids,
+        )
         return {
             "task_id": task_id,
             "stream": stream,

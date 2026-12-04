@@ -29,8 +29,9 @@ Google Sheets/Google API в Jarvis Core не входят.
   только allowlisted project name и точный provider/model.
 - Control data `/var/lib/jarvis-core` (SQLite/secrets/OAuth env) должна быть
   недоступна worker UID; worker env — отдельный файл без control secrets.
-- Ресурсный лимит 2 CPU/2 GiB — общий `jarvisworkers.slice`, не на задачу и не
-  на каждый worker-сервис.
+- Ресурсный лимит 2 CPU/2 GiB — общий system `jarvisworkers.slice`, не на
+  задачу и не на каждый worker-сервис; user-слайс с тем же именем не считается
+  общим бюджетом.
 - Провайдерские квоты разных провайдеров/подписок не объединять; сохранять
   raw-ответ OpenCode usage limits до/после.
 - Cache read/write токены хранить раздельно; JSONL разбирать потоково, не

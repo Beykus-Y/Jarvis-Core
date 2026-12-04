@@ -169,8 +169,10 @@ Dots -> MCP start_agent_task -> SQLite queued
                     control supervisor -> EventService outbox -> webhook
 ```
 
-Resource budget: `jarvisworkers.slice` — один общий `MemoryMax=2G`,
-`CPUQuota=200%` для старых и новых исполнителей; начальная concurrency 1.
+Resource budget: system `jarvisworkers.slice` — один общий `MemoryMax=2G`,
+`CPUQuota=200%` для system-исполнителей; начальная concurrency 1. Слайс с тем
+же именем в user-менеджере `jarvis` — другая cgroup и не разделяет бюджет;
+старый user-executor останавливается до запуска system worker.
 Задачи не получают отдельный лимит 2 CPU/2 GiB. MCP/supervisor работают под
 `jarvis-core`; worker — под `jarvis-exec` с группой `jarvis-worker`.
 Control data (`/var/lib/jarvis-core`, 0700) недоступен worker UID.

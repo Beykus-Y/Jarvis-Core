@@ -11,8 +11,9 @@ Architecture:
   and task-spec preparation.
 - `jarvis-core-worker` (`jarvis-exec`) — isolated OpenCode execution. It never
   receives the control SQLite path, `secrets.key`, OAuth env, or webhook secrets.
-- `jarvisworkers.slice` — one shared 2 CPU / 2 GiB budget for old and new
-  executors. Do not create a second per-worker budget.
+- system-level `jarvisworkers.slice` — one shared 2 CPU / 2 GiB budget for all
+  system-manager executor units. A same-named user-manager slice is a different
+  cgroup hierarchy; see section 5. Do not create a second per-worker budget.
 
 ## 1. Accounts and directories
 
@@ -33,7 +34,9 @@ sudo install -d -o jarvis-exec -g jarvis-worker -m 2770 \
   /var/lib/jarvis-worker/projects
 
 # Agent-only HOME: OpenCode auth/config. Do not share it with control.
-sudo install -d -o jarvis-exec -g jarvis-exec -m 0700 /var/lib/jarvis-worker/home
+# jarvis-exec's primary group is jarvis-worker; keep that group, but 0700 keeps
+# the control user out.
+sudo install -d -o jarvis-exec -g jarvis-worker -m 0700 /var/lib/jarvis-worker/home
 ```
 
 Project repositories must be git roots directly under
@@ -101,7 +104,7 @@ The worker has its own `/etc/jarvis-worker/worker.env`, mode 0600, based on
 Install OpenCode and authenticate it only as `jarvis-exec` with the worker HOME:
 
 ```bash
-sudo install -d -o jarvis-exec -g jarvis-exec -m 0700 /var/lib/jarvis-worker/home
+sudo install -d -o jarvis-exec -g jarvis-worker -m 0700 /var/lib/jarvis-worker/home
 sudo -u jarvis-exec env HOME=/var/lib/jarvis-worker/home \
   /opt/opencode/bin/opencode auth login
 sudo -u jarvis-exec env HOME=/var/lib/jarvis-worker/home \
@@ -113,19 +116,43 @@ credentials. Keep `JARVIS_OPENCODE_ALLOWED_MODELS` as an exact allowlist; the
 default example uses the free `opencode/deepseek-v4.1-flash-free`. Add paid
 models only after confirming the provider/tariff permits automated execution.
 
-## 5. Shared resource slice
+## 5. System slice and the user-manager migration
 
-Verify the existing slice already owns the shared budget:
+`jarvis-core-worker.service` is a **system** unit. A system service cannot join
+a slice owned by a user systemd manager, even if the slice has the same name.
+If the existing `jarvisworkers.slice` lives under `systemctl --user` for the
+`jarvis` user, it is unrelated to the new worker and does not share its cgroup
+budget.
+
+Inspect both managers explicitly:
 
 ```bash
-systemctl show jarvisworkers.slice -p MemoryMax -p CPUQuota
+systemctl show jarvisworkers.slice -p MemoryMax -p CPUQuota   # system manager
+sudo -u jarvis systemctl --user show jarvisworkers.slice -p MemoryMax -p CPUQuota
+systemd-cgls | head -40
 ```
 
-Expected: `MemoryMax=2G`, `CPUQuota=200%`. If it is missing or has different
-limits, merge `systemd/jarvisworkers.slice.example` manually. Put every old and
-new executor unit into `jarvisworkers.slice`; do not add `MemoryMax=2G` or
-`CPUQuota=200%` to each worker service. The control supervisor is not in this
-slice and has only a small control-plane budget.
+Expected for the system manager after installation: `MemoryMax=2G`,
+`CPUQuota=200%`. If the system slice is missing or has different limits, install
+or merge `systemd/jarvisworkers.slice.example` manually. Do not add
+`MemoryMax=2G`/`CPUQuota=200%` to each worker service.
+
+Migration order to avoid two independent budgets:
+
+1. Identify and stop the old executor under the user manager:
+   `sudo -u jarvis systemctl --user disable --now <old-unit>`.
+2. Confirm the user slice is empty/inactive:
+   `sudo -u jarvis systemctl --user status jarvisworkers.slice` and
+   `systemd-cgls --user-unit <old-unit>`.
+3. Install the system-level slice and units (section 6), then `daemon-reload`.
+4. Start `jarvis-core-worker` and verify it is in the system slice:
+   `systemctl show jarvis-core-worker -p Slice,ControlGroup` and
+   `systemd-cgls /jarvisworkers.slice`.
+5. Only then enable the control supervisor and MCP.
+
+Never run the old user-manager executor and the new system worker at the same
+time while assuming they share 2 CPU / 2 GiB. They do not. The control supervisor
+is not in this slice and has only a small control-plane budget.
 
 ## 6. systemd
 

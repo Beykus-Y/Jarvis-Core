@@ -4,9 +4,11 @@
 # Runs as a dedicated unprivileged user, outside the control UID. It has no
 # access to /var/lib/jarvis-core (SQLite/OAuth secrets/webhook keys).
 #
-# Put this service into the existing jarvisworkers.slice. The slice, not this
-# unit, owns the shared 2 CPU / 2 GiB budget, so old and new executors cannot
-# each receive a separate 2 CPU / 2 GiB allowance.
+# This is a SYSTEM unit and joins the system-level jarvisworkers.slice. A
+# user-manager slice with the same name (systemctl --user) is a different cgroup
+# hierarchy and does not share the budget. Stop the old user-manager executor
+# before starting this unit; see deploy/UPGRADE-0.2.md. The system slice, not
+# this unit, owns the shared 2 CPU / 2 GiB budget.
 
 [Unit]
 Description=Jarvis Core isolated OpenCode executor worker
