@@ -32,6 +32,42 @@ wheel. Одного `conclusion` из JSON недостаточно. Прове�
 schema migration fixture и подготовленный backup/rollback plan. Пока нет
 независимого проверяющего интерфейса, эти факты остаются pending/unknown.
 
+## Карта bootstrap и доставки
+
+Это карта границ текущего кода, не инструкция для действий на production host.
+Первую установку trusted updater всё ещё должен сделать администратор через
+уже доверенный локальный канал: установить updater, его закреплённый public key,
+фиксированную конфигурацию и ограниченный read-only credential. Процедура
+безопасной первичной установки здесь не автоматизирована.
+
+| Этап | Что уже есть | Чего ещё нет |
+| --- | --- | --- |
+| Кандидат | Workflow `CI` проверяет exact source SHA, lint/format/tests; `package-candidate` собирает wheel, внешний manifest и smoke-тестирует этот wheel. Actions artifact хранится 14 дней. | CI не подписывает bundle, не выпускает host release и не имеет полномочий/секретов для production публикации. Текущий workflow не производит требуемый updater-у `tar.zst` release tree. |
+| Независимая проверка | `update_runner.py` проверяет фиксированный GitHub CI run, точный commit и jobs `test (3.10)`/`test (3.12)`; `prepare_update` показывает manifest как declared и read-only. | ReleaseVerifier пока не требует job `package-candidate`; значит, несмотря на то что workflow запускает его после tests, release hard gate не доказывает успешную сборку и smoke именно из CI. Нет интегрированного процесса, который проверяет CI и переносит Actions artifact в host staging. `prepare_update` сам этого не делает. |
+| Approval | Подписанный одноразовый ticket в verifier привязывается к repository, exact commit, manifest digest и artifact digest. В apply adapter approval проверяется отдельно от CI. | Ticket issuer и однозначный UX одного owner-подтверждения ещё не подключены к доставке. Поля manifest или зелёный CI не считаются approval. |
+| Применение | В #17 есть отдельный fixed-target adapter и maintenance/health/rollback контракты; он отключён по умолчанию и не доступен MCP/worker. | Тесты работают на fixture/fake target; adapter ожидает подписанный `tar.zst`, systemd и доверенную установку. Доказанного host apply, host health/rollback и disposable VM acceptance в этом кодовом пути пока нет. |
+| Итоговое событие | Runtime знает нативный `update.terminal` и стабильный `eventId`; доставка умеет дедупликацию с оговорённым at-least-once crash window. | Handoff файлов из updater outbox пока несовместим по правам: updater #15 выдаёт `0400`, а reader #17 разрешает только root-owned `0440` в выделенной группе. До согласованного writer и VM проверки уведомления fail closed. |
+
+Для будущих обновлений узкий SSH-free транспорт может быть private release
+inbox с read-only credential, ограниченным только чтением нужного private
+release/repository. Он должен выдавать только подписанный manifest, его
+подпись, approval ticket с отдельной подписью и точные байты артефакта.
+Updater сверяет подписанный payload и digest локально до drain. Credential
+хранится только в root-owned файле updater, недоступен `jarvis-exec`, MCP и
+workflow; никаких credentials или signing secrets в GitHub workflow/logs.
+Канал должен быть исходящим pull с фиксированного endpoint: входящий root HTTP,
+remote command и caller-supplied URL/path не нужны. Ни такой inbox, ни его
+credential, ни подпись кандидата сейчас не созданы. До появления этого канала
+передача остаётся ручной и сама по себе не является SSH-free обновлением.
+
+Desired approval — одно явное owner-подтверждение точной пары SHA-40 и
+SHA-256 артефакта, независимое от CI и действительное только для одного
+истечения/применения. После первой доверенной установки это подтверждение
+может разрешать проверенному локальному updater забрать пакет из inbox;
+после него updater обязан выполнить hard CI gate, drain, проверенный backup,
+fenced health и rollback-критерии ниже. Эта схема описывает целевое разделение
+bootstrap, transport, approval и apply, но не объявляет их end-to-end путём.
+
 Подписанный approval ticket хранится отдельно от manifest. Owner сверяет ticket
 с repository, точным commit и wheel SHA; ticket одноразовый, истекающий,
 аудируемый и может быть отозван до переключения. Наличие ticket не доказывает
