@@ -170,6 +170,7 @@ def _read_file(path: Path, *, owner_uid: int, max_bytes: int, immutable: bool = 
             or info.st_uid != owner_uid
             or info.st_nlink != 1
             or info.st_size > max_bytes
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
             or (immutable and info.st_mode & stat.S_IWUSR)
         ):
             raise UpdateVerificationError("opened staged file failed ownership checks")
@@ -220,7 +221,12 @@ def _hash_file(path: Path, *, owner_uid: int) -> str:
         raise UpdateVerificationError("artifact changed during verification") from exc
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or opened.st_uid != owner_uid or opened.st_nlink != 1:
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_uid != owner_uid
+            or opened.st_nlink != 1
+            or opened.st_mode & (stat.S_IWGRP | stat.S_IWOTH | stat.S_IWUSR)
+        ):
             raise UpdateVerificationError("opened artifact failed ownership checks")
         if opened.st_size != info.st_size or opened.st_size > MAX_ARTIFACT_BYTES:
             raise UpdateVerificationError("artifact changed during verification")
@@ -463,7 +469,12 @@ class ReplayLedger:
         lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             lock_info = os.fstat(lock_fd)
-            if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != self.owner_uid or lock_info.st_nlink != 1:
+            if (
+                not stat.S_ISREG(lock_info.st_mode)
+                or lock_info.st_uid != self.owner_uid
+                or lock_info.st_nlink != 1
+                or lock_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            ):
                 raise UpdateVerificationError("updater lock file failed ownership checks")
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             ledger_path = self.state_root / "used-approvals.json"
