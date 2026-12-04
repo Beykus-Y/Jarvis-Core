@@ -1,81 +1,81 @@
 # Подготовка обновления Jarvis Core без SSH
 
-## Контракт manifest
+## Контракт `prepare_update`
 
-`prepare_update(commit)` читает только фиксированный package resource
-`jarvis_core/release_manifest.json`; вызывающий не задаёт путь, URL или источник.
-Manifest не содержится в исходном DEV по умолчанию: пока release packaging не
-вложил его, инструмент возвращает `manifest.state=missing`, `status=blocked`,
-CI и artifact `not_performed` и остальные live facts как `unknown`.
-
-При выпуске разработчик/доверенный release builder формирует manifest для
-конкретного artifact и включает его в wheel/package. Версионированная форма:
+`prepare_update(commit)` принимает полный lowercase SHA-40 и читает только
+`<sys.prefix>/share/jarvis-core/release-manifest.json` (до 16 KiB). Путь,
+URL или источник от вызывающего не принимаются. Manifest — внешний sidecar,
+не включённый в wheel, поэтому hash wheel не образует циклической зависимости.
+JSON должен быть canonical UTF-8: ключи отсортированы, разделители `,` и `:` без
+пробелов, без завершающего перевода строки. Неизвестные/лишние поля запрещены.
 
 ```json
-{
-  "schema_version": 1,
-  "repository": "Beykus-Y/Jarvis-Core",
-  "candidates": [{
-    "commit": "<полный lowercase SHA-40>",
-    "artifact": {"id": "<bounded-id>", "sha256": "<SHA-256-64>"},
-    "attestations": {
-      "artifact": "declared",
-      "ci": {"run_id": 123, "conclusion": "success"},
-      "schema_migration": {"from": 4, "to": 5, "fixture_result": "passed"},
-      "backup_rollback_plan": "documented"
-    }
-  }]
-}
+{"artifact":{"id":"jarvis_core-0.3.0-py3-none-any.whl","sha256":"<SHA256>"},"attestations":{"backup_rollback_plan":"documented","ci":{"conclusion":"success","run_id":123},"schema_migration":{"fixture_result":"passed","from":4,"to":5}},"commit":"<SHA-40>","repository":"Beykus-Y/Jarvis-Core","schema_version":1}
 ```
 
-Builder должен получить commit из проверенного source checkout, связать artifact ID
-и его SHA-256 после сборки, сохранить exact CI run identity и результат migration
-fixture, а также указать, что backup/rollback план имеется в документации. Это
-лишь декларация manifest: текущий код проверяет размер (не более 16 KiB), схему,
-фиксированный repository, полный SHA и ограниченное число кандидатов. Он
-вычисляет digest самого manifest, но **не проверяет подпись, CI в GitHub, digest
-артефакта или наличие резервной копии на target**. Все значения manifest
-публикуются в `declared`; независимые проверки остаются `not_independently_verified`
-либо `not_observed`. Отсутствующие attestation поля явно попадают в `pending`.
-Некорректный, чрезмерный или недоступный manifest блокирует план.
+CI job проверяет точный checkout SHA, lint, формат, тесты и собирает wheel. Затем
+вычисляет wheel SHA-256, создаёт внешний manifest и smoke-тестирует установку
+именно собранного wheel в чистом venv. Sidecar и wheel выдаются как ручной
+скачиваемый Actions artifact с ограниченным сроком хранения. Workflow имеет
+только `contents: read`, не использует secrets и не запускает deploy. Для fork
+PR artifact job отключён. Это позволяет воспроизвести сборку, но **не является
+само по себе независимым доверием к CI**.
 
-Manifest не должен содержать URL, пути, команды, host data, credentials или
-секреты. CI и backup нельзя помечать в ответе как проверенные только на основании
-JSON декларации. Добавление manifest в release package и внешняя проверка его
-attestations — отдельная задача release pipeline; в этом PR они не реализованы.
+Manifest — декларация сборщика, а не подпись. `prepare_update` валидирует лишь
+форму, canonical encoding, лимиты и SHA запроса; показывает сведения в
+`declared`, а CI и wheel integrity помечает `not_independently_verified`.
+Внешний release runner/оператор должен независимо получить из GitHub API run
+по `run_id`, сверить repository, workflow, event/ref и `head_sha` с exact commit,
+проверить conclusion и каждый обязательный job (включая матрицу тестов,
+package-candidate и wheel smoke), а затем скачать артефакт и пересчитать SHA-256
+wheel. Одного `conclusion` из JSON недостаточно. Проверка должна закрыть также
+schema migration fixture и подготовленный backup/rollback plan. Пока нет
+независимого проверяющего интерфейса, эти факты остаются pending/unknown.
 
-## Текущий предел
+Подписанный approval ticket хранится отдельно от manifest. Owner сверяет ticket
+с repository, точным commit и wheel SHA; ticket одноразовый, истекающий,
+аудируемый и может быть отозван до переключения. Наличие ticket не доказывает
+готовность target. Отсутствующий/невалидный manifest, неподтверждённый SHA,
+CI/job mismatch, неверный wheel digest, отсутствие owner approval либо любое
+unknown по обязательному precondition означает **fail closed: update запрещён**.
 
-Инструмент read-only: не выполняет fetch/build/install, не запускает system
-commands, не читает live host/database, не вызывает deployment target и не
-изменяет сервисы. Apply в этом интерфейсе остаётся `false`; план всегда
-`ready_to_apply=false`, пока отдельный доверенный процесс не реализует и не
-проверит операционные preconditions.
+## Разделение ответственности и acceptance для будущего updater
 
-Будущий no-SSH путь должен быть отдельным доверенным apply-сервисом/оператором.
-Он должен перепроверять источник и artifact digest, независимо валидировать CI
-и миграционные испытания, до действия показать SHA и hash оператору и требовать
-одноразовое истекающее подтверждение, связанное с обоими. До переключения должна
-быть отмена и аудит подготовки/решения/результата. Клиент не задаёт команды,
-пути, URL, systemd параметры или способ повышения привилегий.
+MCP `prepare_update` остаётся read-only: не скачивает и не собирает, не вызывает
+системные команды, не повышает привилегии, не меняет config/services/database и
+не делает update. `apply` постоянно `implemented=false` и `automatic=false` в
+этой реализации. Следующий этап — отдельный updater с отдельным интерфейсом
+status/outbox и durable update events; MCP не получает полномочий обновлять
+хост. Внешнее ручное одобрение и hard CI gate обязательны до вызова updater.
 
-## SQLite v4→v5, backup и rollback
+До переключения updater обязан:
 
-В текущем source миграция v4→v5 транзакционно добавляет `base_ref` и `base_sha`
-в `agent_tasks`. Успешная fixture миграция не доказывает совместимость живой
-базы. Существующая процедура `deploy/UPGRADE-0.2.md` относится к исторической
-установке rc2 (v3→v4); процедуру v4→v5 следует проводить только после
-независимой проверки кандидата.
+1. Повторно независимо проверить точный SHA, обязательные CI jobs, artifact hash
+   и отдельный owner approval ticket.
+2. Записать durable drain event, закрыть приём новой работы и дождаться
+   подтверждённого `active=0`; потерянное/неоднозначное состояние блокирует ход.
+3. Создать и проверить согласованный backup SQLite вместе с соответствующими
+   ключами и конфигурацией. Секреты не печатать и не включать в обычные логи.
+4. Выполнить один контролируемый atomic switch, затем проверить здоровье трёх
+   служб, целостность/схему БД и MCP. Update events должны фиксировать запрос,
+   drain, backup, switch, проверки и итог с точной версией.
+5. Разрешать автоматический rollback только пока запись удерживается запрещённой
+   и подтверждено, что после switch не было ни одной записи. Если запись началась
+   либо её отсутствие неизвестно, не восстанавливать старую БД поверх новых
+   данных: остановиться и восстанавливаться вперёд.
 
-Перед отдельным подтверждённым обновлением оператор должен остановить запись в
-приложение согласно утверждённой процедуре, сделать согласованную резервную копию
-SQLite и сохранить вместе с ней соответствующий `secrets.key`, затем проверить
-целостность копии. Секреты не выводить в журнал. Этот read-only tool не узнаёт,
-создана ли копия и соответствует ли она target.
+Это acceptance-контракт для отдельного updater, а не реализованная здесь
+операционная возможность. Любой неуспех/unknown в drain, backup, switch,
+проверках служб/БД/MCP или журнале событий оставляет систему закрытой и требует
+ручного разбора. Никакого автоматического deploy workflow здесь нет.
 
-Для v4→v5 нет down-migration. Предыдущую БД и парный `secrets.key` можно
-восстанавливать только при доказанном отсутствии любых post-cutover записей.
-Если новые записи появились или их отсутствие неизвестно, откат старой копией
-запрещён: сохранить live data и восстанавливаться вперёд либо вручную
-согласовывать данные. Это ограничение нельзя снять одной CI-галочкой или
-manifest декларацией.
+## SQLite migration и rollback
+
+Текущая миграция v4→v5 транзакционно добавляет `base_ref` и `base_sha` в
+`agent_tasks`. Fixture test не доказывает состояние production database.
+В `deploy/UPGRADE-0.2.md` описан исторический rc2 (v3→v4), не текущая операция.
+Для v4→v5 down-migration нет. Backup должен включать согласованную SQLite и
+парные секреты/config; его существование и пригодность этим инструментом не
+наблюдаются. Возврат старой БД разрешён лишь до первой post-cutover записи и
+при сохранённом write lock/drain. После появления записи или при unknown
+состоянии rollback запрещён — сохранить live data и восстанавливаться вперёд.

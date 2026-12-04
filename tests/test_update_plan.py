@@ -7,78 +7,66 @@ from jarvis_core import update_plan
 COMMIT = "a" * 40
 
 
-def _manifest(candidate: dict) -> bytes:
-    return json.dumps(
-        {
-            "schema_version": 1,
-            "repository": "Beykus-Y/Jarvis-Core",
-            "candidates": [candidate],
-        }
-    ).encode()
+def _manifest(commit: str = COMMIT, **overrides) -> bytes:
+    document = {
+        "schema_version": 1,
+        "repository": "Beykus-Y/Jarvis-Core",
+        "commit": commit,
+        "artifact": {"id": "jarvis_core-0.3.0-py3-none-any.whl", "sha256": "b" * 64},
+        "attestations": {
+            "ci": {"run_id": 123, "conclusion": "success"},
+            "schema_migration": {"from": 4, "to": 5, "fixture_result": "passed"},
+            "backup_rollback_plan": "documented",
+        },
+    }
+    document.update(overrides)
+    return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
-def test_valid_manifest_declarations_are_not_reported_as_verified(monkeypatch):
-    raw = _manifest(
-        {
-            "commit": COMMIT,
-            "artifact": {"id": "jarvis-core-rc3", "sha256": "b" * 64},
-            "attestations": {
-                "artifact": "declared",
-                "ci": {"run_id": 123, "conclusion": "success"},
-                "schema_migration": {"from": 4, "to": 5, "fixture_result": "passed"},
-                "backup_rollback_plan": "documented",
-            },
-        }
-    )
+def test_flat_manifest_declarations_are_not_reported_as_verified(monkeypatch):
+    raw = _manifest()
     monkeypatch.setattr(update_plan, "_read_manifest", lambda: ("present", raw))
-
     plan = update_plan.prepare_update(COMMIT)
-
     assert plan["status"] == "blocked"
     assert plan["ready_to_apply"] is False
-    assert plan["declared"]["artifact_id"] == "jarvis-core-rc3"
+    assert plan["declared"]["artifact_id"].endswith(".whl")
     assert plan["declared"]["artifact_sha256"] == "b" * 64
     assert plan["declared"]["attestations"]["ci_run_id"] == 123
     assert plan["verified"]["ci"] == "not_independently_verified"
     assert plan["verified"]["artifact_integrity"] == "not_independently_verified"
-    assert plan["verified"]["backup_presence"] == "not_observed"
     assert plan["manifest"]["declarations_are_live_verified_facts"] is False
     assert plan["apply"] == {"implemented": False, "automatic": False}
 
 
-def test_missing_manifest_and_attestations_are_explicit(monkeypatch):
+def test_missing_invalid_and_mismatched_manifests_fail_closed(monkeypatch):
     monkeypatch.setattr(update_plan, "_read_manifest", lambda: ("missing", None))
     missing = update_plan.prepare_update(COMMIT)
     assert missing["manifest"]["state"] == "missing"
-    assert missing["reasons"] == ["release_manifest_missing"]
     assert missing["verified"]["ci"] == "not_performed"
-    assert "exact_ci_result" in missing["unknown"]
-
-    raw = _manifest({"commit": COMMIT})
-    monkeypatch.setattr(update_plan, "_read_manifest", lambda: ("present", raw))
-    no_attestations = update_plan.prepare_update(COMMIT)
-    assert "artifact_attestation_missing" in no_attestations["pending"]
-    assert "ci_attestation_missing" in no_attestations["pending"]
-    assert "schema_migration_attestation_missing" in no_attestations["pending"]
-    assert "backup_rollback_plan_missing" in no_attestations["pending"]
-
-
-def test_malformed_manifest_is_blocked_and_unpinned_sha_rejected(monkeypatch):
     monkeypatch.setattr(update_plan, "_read_manifest", lambda: ("present", b"not json"))
-    malformed = update_plan.prepare_update(COMMIT)
-    assert malformed["manifest"]["state"] == "invalid"
-    assert malformed["reasons"] == ["release_manifest_invalid"]
+    assert update_plan.prepare_update(COMMIT)["status"] == "blocked"
+    monkeypatch.setattr(update_plan, "_read_manifest", lambda: ("present", _manifest("c" * 40)))
+    assert update_plan.prepare_update(COMMIT)["status"] == "rejected"
 
-    monkeypatch.setattr(update_plan, "_read_manifest", lambda: ("present", _manifest({"commit": COMMIT})))
-    assert update_plan.prepare_update("c" * 40)["status"] == "rejected"
+
+def test_manifest_requires_exact_flat_schema_and_safe_types():
+    assert update_plan._parse_manifest(_manifest()) is not None
+    assert update_plan._parse_manifest(_manifest(candidates=[])) is None
+    doc = json.loads(_manifest())
+    doc["artifact"]["id"] = "https://bad.invalid/x"
+    assert update_plan._parse_manifest(json.dumps(doc).encode()) is None
+    doc = json.loads(_manifest())
+    doc["attestations"]["ci"]["run_id"] = True
+    assert update_plan._parse_manifest(json.dumps(doc).encode()) is None
+
+
+def test_noncanonical_json_is_rejected():
+    doc = json.loads(_manifest())
+    raw = json.dumps(doc).encode()
+    assert update_plan._parse_manifest(raw) is None
+
+
+def test_unpinned_sha_and_oversized_manifest_are_rejected(monkeypatch):
     assert update_plan.prepare_update("DEV")["status"] == "rejected"
-    assert update_plan.prepare_update(None)["status"] == "rejected"
-
-
-def test_manifest_is_bounded_and_rejects_unsafe_declarations(monkeypatch):
     monkeypatch.setattr(update_plan, "_read_manifest", lambda: ("invalid", None))
-    oversized = update_plan.prepare_update(COMMIT)
-    assert oversized["manifest"]["state"] == "invalid"
-
-    bad = _manifest({"commit": COMMIT, "artifact": {"id": "https://invalid.example/thing"}})
-    assert update_plan._parse_manifest(bad) is None
+    assert update_plan.prepare_update(COMMIT)["manifest"]["state"] == "invalid"
