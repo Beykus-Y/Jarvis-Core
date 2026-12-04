@@ -296,6 +296,7 @@ principal.
 {
   "task_id": "agent_...",
   "run_id": "run_...",
+  "event_found": true,
   "event": {
     "event_id": "evt_...",
     "name": "task.completed",
@@ -308,7 +309,8 @@ principal.
       "subscription_id": "sub_...",
       "status": "pending",
       "attempts": 2,
-      "last_attempt_at": "2026-12-04T12:00:01.000Z",
+      "last_attempt_at": null,
+      "delivery_state_updated_at": "2026-12-04T12:00:01.000Z",
       "next_attempt_at": "2026-12-04T12:00:03.000Z",
       "delivered_at": null,
       "reason": "http_500"
@@ -318,11 +320,17 @@ principal.
 ```
 
 `status` доставки нормализуется в `pending`, `sent`, `abandoned` или
-`not-subscribed`. `not-subscribed` означает, что для события нет доставок
-собственных подписок; факт наличия или ошибки чужих подписок не раскрывается.
+`not-subscribed`. `event_found` различает отсутствие терминального события
+(`false`) и записанное событие без доставок собственных подписок (`true` при
+`status: "not-subscribed"`); факт наличия или ошибки чужих подписок не
+раскрывается. В схеме outbox нет отдельного времени попытки, поэтому
+`last_attempt_at` остаётся `null`; `delivery_state_updated_at` отражает любое
+изменение состояния доставки и не является временем попытки.
 Ответ не содержит callback URL, секретов, payload события, произвольных
 `last_error` и серверных путей. Диагностика не создаёт событий, не меняет
-retry/backoff и не выполняет replay.
+retry/backoff и не выполняет replay. Если SQLite не поддерживает JSON1,
+инструмент завершает запрос безопасной ошибкой и не сканирует всю историю
+outbox в памяти.
 
 ## 8. Хранение и восстановление
 

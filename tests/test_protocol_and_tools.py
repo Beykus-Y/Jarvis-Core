@@ -7,6 +7,14 @@ import pytest
 from conftest import make_settings, modern_params, read_json, rpc
 from mcp import Client
 
+from jarvis_core.auth import READ_SCOPE
+from jarvis_core.server import _tool_meta
+
+
+def test_diagnostics_tool_meta_uses_read_scope():
+    metadata = _tool_meta("oauth", [READ_SCOPE])
+    assert metadata["securitySchemes"][0]["scopes"] == [READ_SCOPE]
+
 
 @pytest.mark.asyncio
 async def test_modern_discover_advertises_events_capability(server):
@@ -46,7 +54,8 @@ async def test_legacy_initialize_advertises_events_capability(server):
 async def test_modern_client_tools_lifecycle(server):
     async with Client(server.url) as client:
         assert client.protocol_version == "2026-07-28"
-        tools = {tool.name for tool in (await client.list_tools()).tools}
+        listed_tools = (await client.list_tools()).tools
+        tools = {tool.name: tool for tool in listed_tools}
         assert {
             "ping",
             "get_server_info",
@@ -64,7 +73,9 @@ async def test_modern_client_tools_lifecycle(server):
             "list_active_agent_tasks",
             "get_agent_limits",
             "get_agent_preflight",
-        } <= tools
+        } <= set(tools)
+        diagnostics_scheme = tools["get_task_event_delivery"].meta["securitySchemes"][0]
+        assert diagnostics_scheme == {"type": "noauth"}
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 
 import httpx2
 import pytest
@@ -9,6 +10,7 @@ from conftest import TEST_SECRET, CallbackReceiver, make_settings, read_json, su
 from mcp import Client
 
 from jarvis_core.db import Database
+from jarvis_core.delivery_diagnostics import DeliveryDiagnosticsUnavailable
 from jarvis_core.events import EventService
 from jarvis_core.secrets import SecretBox
 from jarvis_core.timeutil import isoformat, utcnow
@@ -78,6 +80,7 @@ async def test_report_filters_by_task_id_and_shows_missing_delivery(server):
         receiver.close()
 
     assert report_a["status"] == "sent"
+    assert report_a["event_found"] is True
     assert report_a["event"]["name"] == "task.completed"
     assert report_a["event"]["event_id"].startswith("evt_")
     assert report_a["event"]["occurred_at"].endswith("Z")
@@ -86,12 +89,14 @@ async def test_report_filters_by_task_id_and_shows_missing_delivery(server):
     assert sent["subscription_id"] == subscription_id
     assert sent["status"] == "sent"
     assert sent["attempts"] == 1
-    assert sent["last_attempt_at"]
+    assert sent["last_attempt_at"] is None
+    assert sent["delivery_state_updated_at"]
     assert sent["next_attempt_at"] is None
     assert sent["delivered_at"]
     assert sent["reason"] is None
 
     assert report_b["event"] is not None
+    assert report_b["event_found"] is True
     assert report_b["event"]["event_id"] != report_a["event"]["event_id"]
     assert report_b["status"] == "not-subscribed"
     assert report_b["deliveries"] == []
@@ -122,7 +127,8 @@ async def test_report_keeps_http_5xx_pending_with_next_attempt(settings, server_
     assert delivery["status"] == "pending"
     assert delivery["attempts"] == 1
     assert delivery["reason"] == "http_500"
-    assert delivery["last_attempt_at"]
+    assert delivery["last_attempt_at"] is None
+    assert delivery["delivery_state_updated_at"]
     assert delivery["next_attempt_at"]
     assert delivery["delivered_at"] is None
 
@@ -278,9 +284,11 @@ async def test_report_is_principal_scoped_and_hides_sensitive_values(settings):
 
     serialized = json.dumps(report, sort_keys=True)
     assert report["event"]["event_id"] == event_id
+    assert report["event_found"] is True
     assert report["event"]["run_id"] == "run_alice"
     assert report["run_id"] == "run_alice"
     assert wrong_run["event"] is None
+    assert wrong_run["event_found"] is False
     assert wrong_run["status"] == "not-subscribed"
     assert report["status"] == "pending"
     assert [delivery["subscription_id"] for delivery in report["deliveries"]] == [alice["id"]]
@@ -291,6 +299,57 @@ async def test_report_is_principal_scoped_and_hides_sensitive_values(settings):
     assert "token=abc" not in serialized
     assert TEST_SECRET not in serialized
     assert report["deliveries"][0]["reason"] == "delivery_failed"
+
+
+@pytest.mark.asyncio
+async def test_report_distinguishes_event_absence_from_no_own_deliveries(settings):
+    database, service = _open_event_service(settings)
+    try:
+        absent = service.terminal_delivery_report(task_id="task_without_terminal_event", principal="alice")
+        completed_at = isoformat(utcnow())
+        event_id = service.emit_event(
+            "task.completed",
+            {
+                "task_id": "task_without_own_delivery",
+                "run_id": "run_without_own_delivery",
+                "status": "completed",
+                "label": None,
+                "completed_at": completed_at,
+                "result_available": True,
+                "message": "done",
+            },
+            occurred_at=completed_at,
+        )
+        no_delivery = service.terminal_delivery_report(task_id="task_without_own_delivery", principal="alice")
+    finally:
+        database.close()
+
+    assert absent["event"] is None
+    assert absent["event_found"] is False
+    assert absent["status"] == "not-subscribed"
+    assert no_delivery["event"]["event_id"] == event_id
+    assert no_delivery["event_found"] is True
+    assert no_delivery["status"] == "not-subscribed"
+    assert no_delivery["deliveries"] == []
+
+
+@pytest.mark.asyncio
+async def test_json1_failure_fails_closed_without_outbox_scan(settings, monkeypatch):
+    database, service = _open_event_service(settings)
+    try:
+
+        def json1_unavailable(*_args, **_kwargs):
+            raise sqlite3.OperationalError("no such function: json_extract")
+
+        def unexpected_scan(*_args, **_kwargs):
+            pytest.fail("diagnostics must not scan historical events into memory")
+
+        monkeypatch.setattr(database, "fetchone", json1_unavailable)
+        monkeypatch.setattr(database, "fetchall", unexpected_scan)
+        with pytest.raises(DeliveryDiagnosticsUnavailable):
+            service.terminal_delivery_report(task_id="task_json1_unavailable", principal="alice")
+    finally:
+        database.close()
 
 
 @pytest.mark.asyncio

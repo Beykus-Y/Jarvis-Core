@@ -234,7 +234,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         title="Get terminal event delivery",
         description=(
             "Return the recorded terminal task event and delivery state for the caller's own "
-            "webhook subscriptions. Shows status, attempts, timestamps, and a bounded reason; "
+            "webhook subscriptions. Shows status, attempt counts, state timestamps, and a bounded reason; "
             "never returns callback URLs, secrets, raw errors, or event payloads. Read-only."
         ),
         annotations=READ_ONLY,
@@ -243,6 +243,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     async def get_task_event_delivery(task_id: str, run_id: str | None = None) -> dict[str, Any]:
         """Diagnose whether a terminal event was recorded and delivered."""
 
+        require_tool_scope(READ_SCOPE)
         try:
             return runtime.events.terminal_delivery_report(
                 task_id=task_id,

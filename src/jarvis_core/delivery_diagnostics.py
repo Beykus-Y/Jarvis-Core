@@ -7,7 +7,6 @@ secrets, event payloads, and server-side paths are never returned.
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 from typing import Any
@@ -20,6 +19,11 @@ TERMINAL_EVENT_NAMES = (
     "task.cancelled",
     "task.interrupted",
 )
+
+
+class DeliveryDiagnosticsUnavailable(RuntimeError):
+    """The indexed terminal event lookup cannot be served safely."""
+
 
 # Restart and delivery workers already produce these bounded reasons. Anything
 # else is collapsed so an old or unexpected value cannot leak a URL, token, or
@@ -113,31 +117,11 @@ def _find_terminal_event(db: Database, task_id: str, run_id: str | None) -> dict
     sql += " ORDER BY occurred_at DESC, event_id DESC LIMIT 1"
     try:
         row = db.fetchone(sql, parameters)
-        return dict(row) if row is not None else None
-    except sqlite3.OperationalError:
-        # SQLite builds without JSON1 still get a correct, if less efficient,
-        # result by parsing the bounded event catalog in Python.
-        rows = db.fetchall(
-            "SELECT event_id, name, occurred_at, data_json FROM event_occurrences "
-            f"WHERE name IN ({placeholders}) ORDER BY occurred_at DESC, event_id DESC",
-            TERMINAL_EVENT_NAMES,
-        )
-        for candidate in rows:
-            try:
-                data = json.loads(candidate["data_json"])
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(data, dict) or data.get("task_id") != task_id:
-                continue
-            if run_id is not None and data.get("run_id") != run_id:
-                continue
-            return {
-                "event_id": candidate["event_id"],
-                "name": candidate["name"],
-                "occurred_at": candidate["occurred_at"],
-                "run_id": data.get("run_id"),
-            }
-        return None
+    except sqlite3.OperationalError as exc:
+        # Never scan the historical outbox into memory as a compatibility fallback.
+        # The public tool converts this failure to a generic, non-sensitive error.
+        raise DeliveryDiagnosticsUnavailable("indexed terminal event lookup unavailable") from exc
+    return dict(row) if row is not None else None
 
 
 def _own_deliveries(db: Database, event_id: str, principal: str) -> list[dict[str, Any]]:
@@ -160,7 +144,10 @@ def _own_deliveries(db: Database, event_id: str, principal: str) -> list[dict[st
                 "subscription_id": row["subscription_id"],
                 "status": status,
                 "attempts": attempts,
-                "last_attempt_at": row["updated_at"] if attempts > 0 else None,
+                # The schema has no attempt timestamp; updated_at is rewritten by
+                # retries, cancellation, recovery, and expiry transitions.
+                "last_attempt_at": None,
+                "delivery_state_updated_at": row["updated_at"],
                 "next_attempt_at": row["next_attempt_at"] if status == "pending" else None,
                 "delivered_at": row["delivered_at"] if status == "sent" else None,
                 "reason": reason,
@@ -189,6 +176,7 @@ def terminal_delivery_report(
             "task_id": clean_task_id,
             "run_id": clean_run_id,
             "event": None,
+            "event_found": False,
             "status": "not-subscribed",
             "deliveries": [],
         }
@@ -198,6 +186,7 @@ def terminal_delivery_report(
         "task_id": clean_task_id,
         "run_id": clean_run_id if clean_run_id is not None else event.get("run_id"),
         "event": event,
+        "event_found": True,
         "status": _overall_status(deliveries),
         "deliveries": deliveries,
     }
