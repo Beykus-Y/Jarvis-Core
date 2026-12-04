@@ -52,6 +52,16 @@ fence записывается `ready_to_unfence`; `succeeded` фиксируе�
 
 ## Почему apply выключен
 
+В `apply_adapter.py` добавлен независимый фиксированный компонент для будущей
+интеграции с доверенной operator boundary. Он не имеет CLI, не вызывается MCP
+или worker и по умолчанию закрыт. Для его включения требуется точное
+owner-approved подтверждение, успешная проверка exact CI и явный root-owned
+маркер disposable target. Протокол, порядок и текущие ограничения описаны в
+[`APPLY-ADAPTER-CONTRACT.md`](APPLY-ADAPTER-CONTRACT.md). В Cloud нет
+работающего systemd и привилегированного disposable host, поэтому компонент
+прошёл только локальные fixture и временные файловые проверки; фактические
+службы не запускались.
+
 Текущий runtime startup запускает OAuth cleanup и фоновые workers; блокировка
 только `start_agent_task` не гарантирует отсутствие записей. Пока нет общей
 durable maintenance fence, которая атомарно запрещает все записи и внешние

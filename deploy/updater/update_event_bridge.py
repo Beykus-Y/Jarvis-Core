@@ -114,8 +114,8 @@ def validate_outcome(value: Mapping[str, Any]) -> dict[str, Any]:
     expected_rollback = {"succeeded": "not_needed", "rolled_back": "completed"}.get(record["status"])
     if expected_rollback is not None and rollback != expected_rollback:
         raise UpdateVerificationError("update outcome rollback status conflicts with terminal status")
-    if record["status"] == "manual_recovery" and rollback not in {"failed", "not_attempted"}:
-        raise UpdateVerificationError("manual recovery outcome requires an incomplete rollback")
+    if record["status"] == "manual_recovery" and rollback not in {"failed", "not_attempted", "completed"}:
+        raise UpdateVerificationError("manual recovery outcome has an invalid rollback state")
     return {
         "schema_version": OUTCOME_SCHEMA_VERSION,
         "update_id": update_id,

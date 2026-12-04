@@ -1,0 +1,72 @@
+# Fixed-target apply adapter contract
+
+`apply_adapter.py` is an integrable operator component. It is not imported by
+the MCP server or worker, has no CLI, and is disabled unless both the adapter
+feature gate and a root-owned disposable-target marker pass. Its system target
+uses only the paths and three system units compiled into the module. It accepts
+only a locally staged ID; it has no caller-supplied command, URL, target path,
+service name, or shell string. The public verification path remains dry-run.
+
+## Required order
+
+1. Acquire the persistent updater apply lock. Verify the owner-signed,
+   non-expired one-time ticket, exact release SHA and digest, and the exact
+   successful CI run/jobs through `ReleaseVerifier`; consume the ticket in the
+   external replay ledger.
+2. Read a known normal maintenance generation. Request the server-side drain
+   with a bounded timeout. Require a newer generation with `health_only`,
+   `active_tasks_known=true`, `active=0`, and `accepting_work=false`. A timeout
+   or unknown response does not signal or stop active tasks.
+3. Stop the fixed worker, supervisor, and MCP service units. Back up SQLite
+   through SQLite's backup API plus the encryption key and service config;
+   verify snapshot integrity, preserve owner/mode, hash every file, and write
+   metadata outside the database. Install only an offline signed `.tar.zst`
+   `release/` tree, rechecking the artifact digest at install time. Files and
+   directories become read-only before the atomic release symlink switch.
+4. Start the fixed units and check SQLite integrity, system manager state,
+   service activity, and authenticated loopback MCP `ping`/server-info while
+   the same fence generation remains closed. Commit is recorded only after a
+   confirmed fence resume with a newer normal generation.
+5. On a known, non-degraded health failure, re-read the exact closed fence
+   before switching back and again immediately before restoring the database.
+   Any unknown/lost/changed fence, any attempted resume, or degraded state
+   becomes `manual_recovery`; it never triggers automatic database restore.
+   Terminal outcome and progress are written outside the rollback database.
+
+The terminal outcome can be imported by the separate idempotent Event bridge
+after MCP is back. This module does not perform that import or dispatch events.
+
+## Integration blockers
+
+The current checkout does not contain the shared maintenance fence contract
+from the separate maintenance PR. Do not enable the adapter until it is
+integrated and reviewed with its separate `jarvis.maintenance` owner scope,
+health-only SQLite mode, generation sidecar, active-task count, and writer
+shutdown guarantees. The three fixed unit names, paths, installed bundle
+layout, key/config ownership, local token source, MCP protocol headers, and
+health checks also need confirmation against a disposable host.
+
+The adapter does not run a separate migration executable. `Database` currently
+migrates when the application opens the database, so the future fence
+integration must prove that startup migrations are allowed and safely isolated
+under `health_only`, and that health checks cannot reopen writers. Until that
+is tested on the disposable target, a restart that encounters a schema change
+is an integration blocker; the adapter must not be enabled.
+
+This Cloud environment has no running system manager (`/run/systemd/system`
+is absent and `systemctl is-system-running` reports `offline`), and the process
+is not root. Therefore no actual service stop/start, privileged target
+preflight, trusted token use, or systemd-backed apply was run. Tests cover the
+transaction model and filesystem operations on temporary files only. Before
+any apply-capable integration can be considered, test on a disposable
+root-owned VM with actual systemd and exactly these three units; use temporary
+SQLite/key/config files, a loopback MCP server with a trusted ephemeral
+maintenance capability, and an explicit root-owned disposable marker. Prove
+drain timeout preserves running tasks, happy health/resume, known-health
+rollback, and lost-fence manual recovery. This is a test prerequisite, not a
+recommendation to run on the panel host.
+
+The candidate bundle format must be produced by a separately reviewed release
+builder. Existing CI does not publish the required `.tar.zst` application tree.
+Operational apply remains unexposed and disabled until those contracts and the
+actual systemd integration test are complete.
