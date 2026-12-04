@@ -326,6 +326,12 @@ if len(sys.argv) > 1 and sys.argv[1] == "api":
     })}))
     raise SystemExit(0)
 if len(sys.argv) > 1 and sys.argv[1] == "run":
+    active_marker = None
+    if control.get("active_dir"):
+        active_dir = Path(control["active_dir"])
+        active_dir.mkdir(parents=True, exist_ok=True)
+        active_marker = active_dir / str(os.getpid())
+        active_marker.write_text("active")
     if control.get("run_count_file"):
         with open(control["run_count_file"], "a", encoding="utf-8") as handle:
             handle.write("run\\n")
@@ -354,6 +360,8 @@ if len(sys.argv) > 1 and sys.argv[1] == "run":
                             "reasoning": control.get("reasoning_tokens", 2),
                             "cache": {"read": 3, "write": 1}}}
     }), flush=True)
+    if active_marker:
+        active_marker.unlink(missing_ok=True)
     raise SystemExit(int(control.get("exit_code", 0)))
 print(json.dumps({"error": "unsupported fake command", "argv": sys.argv}))
 raise SystemExit(2)

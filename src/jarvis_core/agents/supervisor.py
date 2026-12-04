@@ -40,6 +40,12 @@ from .util import (
     secure_read_json,
     secure_read_text,
 )
+from .worker_admission import (
+    LEASE_REFRESH_SECONDS,
+    MAX_CAPACITY,
+    read_worker_state,
+    write_capacity_lease,
+)
 from .worker_protocol import (
     atomic_write_json,
     build_spec,
@@ -78,6 +84,7 @@ class AgentSupervisor:
         self._monitor_task: asyncio.Task[None] | None = None
         self._state_task: asyncio.Task[None] | None = None
         self._last_models_update = 0.0
+        self._last_capacity_lease_update = 0.0
         self._available_models: list[str] | None = None
         self._spool_uids = allowed_spool_uids(settings.executor_user)
 
@@ -91,6 +98,7 @@ class AgentSupervisor:
         self.secret_box.load()
         await self.events.start_worker()
         await self._recover()
+        self._refresh_worker_capacity_lease(force=True)
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             with suppress(NotImplementedError):
@@ -100,8 +108,9 @@ class AgentSupervisor:
         logger.info("Agent supervisor started")
         try:
             while not self._stop.is_set():
+                self._refresh_worker_capacity_lease()
                 self._reap_finished()
-                while len(self._active) < self.settings.agent_max_concurrency:
+                while len(self._active) < self._task_slot_limit():
                     task = self.repository.claim_next()
                     if task is None:
                         break
@@ -161,13 +170,21 @@ class AgentSupervisor:
 
     async def _shutdown_active(self) -> None:
         self._stop.set()
+        self._refresh_worker_capacity_lease(force=True, capacity=1)
         if not self._active:
             return
         logger.info("Stopping %d active agent task(s)", len(self._active))
         try:
             await asyncio.wait_for(
                 asyncio.gather(*list(self._active.values()), return_exceptions=True),
-                timeout=self.settings.agent_cancel_grace_seconds + 15,
+                timeout=(
+                    self.settings.worker_start_timeout_seconds
+                    + self.settings.agent_max_timeout_seconds * min(self.settings.agent_max_concurrency, MAX_CAPACITY)
+                    + self.settings.agent_cancel_grace_seconds
+                    + 15
+                    if self.settings.worker_isolated
+                    else self.settings.agent_cancel_grace_seconds + 15
+                ),
             )
         except asyncio.TimeoutError:
             for task in self._active.values():
@@ -185,6 +202,23 @@ class AgentSupervisor:
             self.publisher.emit_started(row)
         for row in self.repository.list_terminal_event_backlog():
             self.publisher.emit_terminal(row)
+
+    def _task_slot_limit(self) -> int:
+        if self.settings.worker_isolated:
+            return min(self.settings.agent_max_concurrency, MAX_CAPACITY)
+        return self.settings.agent_max_concurrency
+
+    def _refresh_worker_capacity_lease(self, *, force: bool = False, capacity: int | None = None) -> None:
+        if not self.settings.worker_isolated or self.settings.worker_root is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_capacity_lease_update < LEASE_REFRESH_SECONDS:
+            return
+        write_capacity_lease(
+            self.settings.worker_root,
+            min(capacity or self._task_slot_limit(), MAX_CAPACITY),
+        )
+        self._last_capacity_lease_update = now
 
     async def _recover_direct(self) -> None:
         for row in self.repository.list_unfinished():
@@ -759,7 +793,8 @@ class AgentSupervisor:
                 workdir=str(workdir),
             )
             start_deadline = time.monotonic() + self.settings.worker_start_timeout_seconds
-            while time.monotonic() < start_deadline:
+            last_worker_seen: float | None = None
+            while True:
                 status = self._spool_json(status_path)
                 if status is not None:
                     await self._finalize_worker(task, spec, status)
@@ -768,12 +803,6 @@ class AgentSupervisor:
                 if started is not None:
                     await self._monitor_worker_job(task, spec, started)
                     return
-                if self._stop.is_set():
-                    write_cancel(self.settings.worker_root, task_dir, "worker_shutdown")
-                    with suppress(OSError):
-                        spec_path.unlink()
-                    await self._finish_without_process(task, status="interrupted", stop_reason="worker_shutdown")
-                    return
                 fresh = self.repository.get(task_id)
                 if fresh["cancel_requested"]:
                     write_cancel(self.settings.worker_root, task_dir, "cancelled")
@@ -781,12 +810,20 @@ class AgentSupervisor:
                         spec_path.unlink()
                     await self._finish_without_process(task, status="cancelled", stop_reason="cancelled")
                     return
+                worker_fresh = self._worker_heartbeat_fresh()
+                if worker_fresh:
+                    last_worker_seen = time.monotonic()
+                elif last_worker_seen is not None:
+                    if time.monotonic() - last_worker_seen >= self.settings.worker_start_timeout_seconds:
+                        break
+                elif time.monotonic() >= start_deadline:
+                    break
                 await asyncio.sleep(self.settings.worker_poll_seconds)
             write_cancel(self.settings.worker_root, task_dir, "worker_shutdown")
             with suppress(OSError):
                 spec_path.unlink()
             await self._finish_without_process(
-                task, status="failed", stop_reason="worker_unavailable", error="executor worker did not start"
+                task, status="failed", stop_reason="worker_unavailable", error="executor worker heartbeat unavailable"
             )
         except asyncio.CancelledError:
             if spec is not None:
@@ -834,7 +871,7 @@ class AgentSupervisor:
                 return
             now = time.monotonic()
             if pending_reason is None:
-                if self._stop.is_set():
+                if self._stop.is_set() and not self.settings.worker_isolated:
                     pending_reason = "worker_shutdown"
                 elif self._memory_violation:
                     pending_reason = "memory_limit"
@@ -889,6 +926,18 @@ class AgentSupervisor:
                     write_cancel(self.settings.worker_root, task_dir, "worker_shutdown")
                     pending_since = now
             await asyncio.sleep(self.settings.worker_poll_seconds)
+
+    def _worker_heartbeat_fresh(self) -> bool:
+        if self.settings.worker_root is None:
+            return False
+        state = read_worker_state(self.settings.worker_root)
+        if state is None or state.get("phase") == "stopped":
+            return False
+        try:
+            age = (utcnow() - parse_iso(str(state["heartbeat_at"]))).total_seconds()
+        except (KeyError, ValueError):
+            return False
+        return 0 <= age <= self.settings.worker_heartbeat_stale_seconds
 
     async def _finalize_worker(self, task: dict[str, Any], spec: dict[str, Any], status: dict[str, Any]) -> None:
         task_id = task["id"]

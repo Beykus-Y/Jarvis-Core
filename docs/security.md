@@ -111,7 +111,9 @@ Jarvis Core — локальный процесс, который публику
   `jarvisworkers.slice`, which owns the one shared `MemoryMax=2G`,
   `CPUQuota=200%` budget. A same-named user-manager slice is a different cgroup
   hierarchy; the old user executor must be stopped before cutover. There is no
-  per-agent or per-worker second 2 CPU/2 GiB limit. Initial concurrency is 1.
+  per-agent or per-worker second 2 CPU/2 GiB limit. Initial concurrency is 1;
+  the isolated worker supports a limit through 4 inside this same shared
+  budget, without promising that four heavy processes will fit.
 - Large stdout/stderr/session artifacts stay under the task artifact root and are
   served only through bounded offset/limit log tools.
 - A crashed/unknown process outcome becomes `interrupted`; it is never retried

@@ -9,6 +9,7 @@ import os
 import signal
 import subprocess
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .resources import ProcessTracker, ResourceGovernor
 from .util import child_environment, disk_usage, read_tail, secure_read_text
+from .worker_admission import MAX_CAPACITY, read_capacity_lease, write_worker_state
 from .worker_protocol import (
     WorkerProtocolError,
     atomic_write_json,
@@ -39,12 +41,20 @@ class WorkerConfig:
     session_export_timeout_seconds: int = 20
     cpu_limit: int = 2
     memory_limit_mb: int = 2048
+    max_concurrency: int = MAX_CAPACITY
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.max_concurrency <= MAX_CAPACITY:
+            raise ValueError(f"worker max_concurrency must be between 1 and {MAX_CAPACITY}")
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
         raw = os.environ.get("JARVIS_WORKER_ROOT")
         if not raw:
             raise ValueError("JARVIS_WORKER_ROOT is required for agent-worker")
+        max_concurrency = int(os.environ.get("JARVIS_WORKER_MAX_CONCURRENCY", MAX_CAPACITY))
+        if not 1 <= max_concurrency <= MAX_CAPACITY:
+            raise ValueError(f"JARVIS_WORKER_MAX_CONCURRENCY must be between 1 and {MAX_CAPACITY}")
         return cls(
             worker_root=Path(raw).expanduser().resolve(),
             home=os.environ.get("HOME", str(Path(raw) / "home")),
@@ -55,6 +65,7 @@ class WorkerConfig:
             session_export_timeout_seconds=int(os.environ.get("JARVIS_WORKER_SESSION_EXPORT_TIMEOUT_SECONDS", 20)),
             cpu_limit=int(os.environ.get("JARVIS_WORKER_CPU_LIMIT", 2)),
             memory_limit_mb=int(os.environ.get("JARVIS_WORKER_MEMORY_LIMIT_MB", 2048)),
+            max_concurrency=max_concurrency,
         )
 
 
@@ -78,29 +89,65 @@ class AgentWorker:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, self._on_signal)
         logger.info("Agent worker started under UID %s", os.getuid())
+        active: dict[Future[bool], str] = {}
+        executor = ThreadPoolExecutor(max_workers=self.config.max_concurrency, thread_name_prefix="jarvis-worker")
         try:
-            while not self._stop:
+            while True:
+                for future, task_id in list(active.items()):
+                    if future.done():
+                        active.pop(future)
+                        try:
+                            future.result()
+                        except Exception:  # noqa: BLE001 - one bad task must not stop the worker
+                            logger.exception("Agent worker task failed: %s", task_id)
+
+                if self._stop and not active:
+                    break
+                capacity = (
+                    1 if self._stop else read_capacity_lease(self.worker_root, maximum=self.config.max_concurrency)
+                )
+                available = max(0, capacity - len(active))
+                queued: list[str] = []
                 tasks = sorted(self.tasks_root.iterdir()) if self.tasks_root.exists() else []
-                worked = False
                 for directory in tasks:
                     if self._stop:
                         break
                     if not directory.is_dir():
                         continue
                     spec_path = directory / "launch.json"
-                    if not spec_path.exists():
+                    if not spec_path.is_file() or (directory / "status.json").exists():
                         continue
-                    if (directory / "status.json").exists():
+                    if directory.name in active.values():
                         continue
-                    if self._run_spec(spec_path, directory):
-                        worked = True
-                        break
-                if not worked:
-                    time.sleep(self.config.poll_seconds)
+                    queued.append(directory.name)
+                    if available:
+                        active[executor.submit(self._run_spec, spec_path, directory)] = directory.name
+                        available -= 1
+                        queued.pop()
+                self._publish_admission_state(
+                    capacity, active.values(), queued, phase="draining" if self._stop else "running"
+                )
+                time.sleep(self.config.poll_seconds)
         finally:
+            executor.shutdown(wait=True, cancel_futures=False)
+            self._publish_admission_state(1, (), (), phase="stopped")
             self._release_lock()
             logger.info("Agent worker stopped")
         return 0
+
+    def _publish_admission_state(self, capacity: int, active, queued, *, phase: str) -> None:
+        write_worker_state(
+            self.worker_root,
+            {
+                "phase": phase,
+                "heartbeat_at": _now(),
+                "capacity": capacity,
+                "active_count": len(active),
+                "active_task_ids": sorted(active),
+                "queued_count": len(queued),
+                "queued_task_ids": sorted(queued),
+            },
+        )
 
     def _on_signal(self, _signum, _frame) -> None:
         self._stop = True
@@ -225,9 +272,6 @@ class AgentWorker:
             last_metrics = 0.0
             last_session = ""
             while True:
-                if self._stop:
-                    reason = "worker_shutdown"
-                    break
                 cancel_reason = _read_cancel(self.worker_root, cancel_path)
                 if cancel_reason:
                     reason = cancel_reason

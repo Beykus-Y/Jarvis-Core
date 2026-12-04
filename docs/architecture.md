@@ -170,7 +170,9 @@ Dots -> MCP start_agent_task -> SQLite queued
 ```
 
 Resource budget: system `jarvisworkers.slice` — один общий `MemoryMax=2G`,
-`CPUQuota=200%` для system-исполнителей; начальная concurrency 1. Слайс с тем
+`CPUQuota=200%` для system-исполнителей; начальная concurrency 1. Изолированный
+worker поддерживает настройку до 4 задач в этом общем бюджете; это потолок, а не
+гарантия размещения четырёх тяжёлых процессов. Слайс с тем
 же именем в user-менеджере `jarvis` — другая cgroup и не разделяет бюджет;
 старый user-executor останавливается до запуска system worker.
 Задачи не получают отдельный лимит 2 CPU/2 GiB. MCP/supervisor работают под

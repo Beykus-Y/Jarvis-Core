@@ -140,8 +140,8 @@ class Settings:
         for model in self.opencode_allowed_models:
             if not model_pattern.fullmatch(model):
                 raise ConfigurationError(f"Invalid allowed OpenCode model: {model!r}")
-        if self.agent_max_concurrency < 1:
-            raise ConfigurationError("agent_max_concurrency must be at least 1")
+        if not 1 <= self.agent_max_concurrency <= 4:
+            raise ConfigurationError("agent_max_concurrency must be between 1 and 4")
         if self.agent_cpu_limit < 1 or self.agent_memory_limit_mb < 128:
             raise ConfigurationError("Agent CPU/memory limits are invalid")
         if not 1 <= self.agent_min_timeout_seconds <= self.agent_default_timeout_seconds:

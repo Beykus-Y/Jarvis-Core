@@ -117,8 +117,11 @@ stop the supervisor.
   hierarchy and does not share it. Stop the old user-manager executor before
   starting the system worker, and do not add a second 2G/200% limit to each
   worker service.
-- Initial concurrency: 1 (`JARVIS_AGENT_MAX_CONCURRENCY`). Future increases
-  share the same slice.
+- Initial concurrency remains 1 (`JARVIS_AGENT_MAX_CONCURRENCY`). The isolated
+  worker accepts a configured limit from 1 to 4, coordinated by short-lived
+  admission leases; pending work stays queued while all slots are occupied.
+  Every task still shares the same slice, so the limit of 4 is a supported
+  ceiling, not a promise that four resource-heavy tasks fit in 2 CPU / 2 GiB.
 - Worker CPU affinity pins the child tree to at most two CPUs; worker RSS is
   sampled and the slice cgroup is the hard production boundary.
 - The control supervisor has only a small control-plane budget and never runs

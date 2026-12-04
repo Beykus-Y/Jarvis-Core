@@ -37,6 +37,7 @@ from .util import (
     validate_task_id,
     validate_variant,
 )
+from .worker_admission import read_worker_state
 
 
 class AgentControlService:
@@ -58,6 +59,7 @@ class AgentControlService:
         health = freshness(checked, self.settings.agent_stale_after_seconds)
         stale = health["status"] != "fresh"
         worker_isolated = self.settings.worker_isolated
+        worker_admission = self._worker_admission()
         return {
             "executors": [
                 {
@@ -67,6 +69,7 @@ class AgentControlService:
                     "availability_status": "unknown" if worker_isolated else ("stale" if stale else "observed"),
                     "observation_source": "control_process",
                     "worker_probe": "not_available" if worker_isolated else "same_process",
+                    "worker_admission": worker_admission,
                     "freshness": health,
                     "version": state.get("version"),
                     "checked_at": checked,
@@ -91,6 +94,7 @@ class AgentControlService:
                         "availability_status",
                         "observation_source",
                         "worker_probe",
+                        "worker_admission",
                         "freshness",
                         "version",
                     )
@@ -189,6 +193,7 @@ class AgentControlService:
             "available_slots": max(0, self.settings.agent_max_concurrency - active),
             "supervisor_running": not stale,
             "executor_freshness": freshness_info,
+            "worker_admission": self._worker_admission(),
             "executor_available": (
                 None
                 if self.settings.worker_isolated
@@ -242,6 +247,7 @@ class AgentControlService:
             )
         )
         observed_resources = resource_evidence(project_path)
+        worker_admission = self._worker_admission()
         return {
             "measured_at": now,
             "request": {"project": project, "model": model, "executor": executor},
@@ -255,6 +261,7 @@ class AgentControlService:
                 "version": executor_state.get("version"),
                 "runtime_kind": "isolated_worker" if worker_isolated else "local_cli",
             },
+            "worker_admission": worker_admission,
             "project": {
                 "allowed": project_ok,
                 "configured": project in self._project_names(),
@@ -424,6 +431,8 @@ class AgentControlService:
             view["heartbeat_age_seconds"] = round((utcnow() - parse_iso(heartbeat)).total_seconds(), 3)
         else:
             view["heartbeat_age_seconds"] = None
+        if self.settings.worker_isolated:
+            view["worker_admission"] = self._worker_admission(task_id=task_id, task_status=row["status"])
         return view
 
     def active(self) -> dict[str, Any]:
@@ -504,6 +513,48 @@ class AgentControlService:
             "worker_root": str(self.settings.worker_root) if self.settings.worker_root else None,
             "shared_budget": "jarvisworkers.slice",
             "control_data_dir": str(self.settings.data_dir),
+        }
+
+    def _worker_admission(self, *, task_id: str | None = None, task_status: str | None = None) -> dict[str, Any]:
+        if not self.settings.worker_isolated or self.settings.worker_root is None:
+            return {"status": "not_isolated"}
+        state = read_worker_state(self.settings.worker_root)
+        if state is None:
+            return {
+                "status": "unavailable",
+                "capacity": None,
+                "active_tasks": 0,
+                "queued_tasks": 0,
+                "available_slots": 0,
+                "task_state": "pending_supervisor" if task_status == "queued" else "worker_unavailable",
+            }
+        heartbeat_at = parse_iso(state["heartbeat_at"])
+        age = max(0.0, (utcnow() - heartbeat_at).total_seconds())
+        phase = state.get("phase")
+        fresh = age <= self.settings.worker_heartbeat_stale_seconds and phase != "stopped"
+        active_ids = state.get("active_task_ids") if isinstance(state.get("active_task_ids"), list) else []
+        queued_ids = state.get("queued_task_ids") if isinstance(state.get("queued_task_ids"), list) else []
+        if task_status == "queued":
+            task_state = "pending_supervisor"
+        elif not fresh:
+            task_state = "worker_unavailable"
+        elif task_id in queued_ids:
+            task_state = "queued_worker_capacity"
+        elif task_id in active_ids:
+            task_state = "admitted"
+        else:
+            task_state = "pending_admission"
+        capacity = state.get("capacity") if isinstance(state.get("capacity"), int) else None
+        active_count = state.get("active_count") if isinstance(state.get("active_count"), int) else 0
+        queued_count = state.get("queued_count") if isinstance(state.get("queued_count"), int) else 0
+        return {
+            "status": phase if fresh else "unavailable",
+            "capacity": capacity,
+            "active_tasks": active_count,
+            "queued_tasks": queued_count,
+            "available_slots": max(0, (capacity or 0) - active_count),
+            "heartbeat_age_seconds": round(age, 3),
+            "task_state": task_state,
         }
 
     def _latest_provider_limits(self) -> dict[str, dict[str, Any]]:
