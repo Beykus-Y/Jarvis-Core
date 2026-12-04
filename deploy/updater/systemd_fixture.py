@@ -62,6 +62,63 @@ GROUPADD = "/usr/sbin/groupadd"
 GROUPDEL = "/usr/sbin/groupdel"
 REQUIRED_JOBS = ("test (3.10)", "test (3.12)", "package-candidate")
 HEALTH_TIMEOUT_SECONDS = 20
+UNIT_SHOW_PROPERTIES = "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID"
+SYSTEMD_MANAGER_STATE = "unknown"
+SYSTEMD_MANAGER_VERSION = "unknown"
+
+
+def _validate_systemd_readiness(manager_state: str, *, pid1_is_systemd: bool, manager_version: str) -> bool:
+    """Accept startup only when PID 1 and systemd's manager API are verified."""
+    if not manager_version.strip():
+        return False
+    if manager_state in {"running", "degraded"}:
+        return True
+    return manager_state == "starting" and pid1_is_systemd
+
+
+def _systemd_properties(output: str) -> dict[str, str]:
+    properties: dict[str, str] = {}
+    for line in output.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key and key not in properties:
+            properties[key] = value
+    return properties
+
+
+def _fixture_unit_state_is_healthy(properties: dict[str, str]) -> bool:
+    return (
+        properties.get("LoadState") == "loaded"
+        and properties.get("ActiveState") == "active"
+        and properties.get("SubState") == "running"
+        and properties.get("Result") == "success"
+        and properties.get("ExecMainCode") == "0"
+        and properties.get("ExecMainStatus") == "0"
+        and properties.get("MainPID", "0").isdigit()
+        and int(properties.get("MainPID", "0")) > 0
+    )
+
+
+def _fixture_unit_states(units: dict[str, str]) -> dict[str, dict[str, str]]:
+    states: dict[str, dict[str, str]] = {}
+    for role, unit in units.items():
+        if not unit.startswith("jarvis-updater-fixture-") or "/" in unit:
+            raise RuntimeError("fixture refused a non-fixture systemd unit")
+        result = _command(
+            [SYSTEMCTL, "show", f"--property={UNIT_SHOW_PROPERTIES}", unit],
+            timeout=10,
+            check=False,
+        )
+        if result.returncode:
+            states[role] = {}
+        else:
+            states[role] = _systemd_properties(result.stdout)
+    return states
+
+
+def _unhealthy_fixture_unit_states(
+    units: dict[str, str], states: dict[str, dict[str, str]]
+) -> dict[str, dict[str, str]]:
+    return {role: states.get(role, {}) for role in units if not _fixture_unit_state_is_healthy(states.get(role, {}))}
 
 
 def _command(argv: list[str], *, timeout: int = 30, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -82,6 +139,7 @@ def _command(argv: list[str], *, timeout: int = 30, check: bool = True) -> subpr
 
 
 def _require_isolated_runner() -> str:
+    global SYSTEMD_MANAGER_STATE, SYSTEMD_MANAGER_VERSION
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("systemd fixture only runs on a GitHub-hosted Actions VM")
     if os.geteuid() != 0:
@@ -92,17 +150,25 @@ def _require_isolated_runner() -> str:
         raise RuntimeError("fixture checkout root does not match the fixed GitHub workspace")
     if not Path("/run/systemd/system").is_dir() or not Path(SYSTEMCTL).is_file():
         raise RuntimeError("GitHub-hosted VM has no systemd manager; no fixture was installed")
-    deadline = time.monotonic() + 30
-    manager_state = "unknown"
-    while time.monotonic() < deadline:
-        manager = _command([SYSTEMCTL, "is-system-running"], timeout=10, check=False)
-        manager_state = manager.stdout.strip()
-        if manager_state != "starting":
-            break
-        time.sleep(0.5)
-    if manager_state not in {"running", "degraded"}:
+    pid1_is_systemd = False
+    try:
+        pid1_is_systemd = Path("/proc/1/comm").read_text().strip() == "systemd"
+        pid1_is_systemd = pid1_is_systemd and Path("/proc/1/exe").resolve().name == "systemd"
+    except OSError:
+        pid1_is_systemd = False
+    manager = _command([SYSTEMCTL, "is-system-running"], timeout=10, check=False)
+    manager_state = manager.stdout.strip()
+    version_result = _command([SYSTEMCTL, "show", "--property=Version", "--value"], timeout=10, check=False)
+    manager_version = version_result.stdout.strip() if version_result.returncode == 0 else ""
+    if not _validate_systemd_readiness(
+        manager_state,
+        pid1_is_systemd=pid1_is_systemd,
+        manager_version=manager_version,
+    ):
         safe_state = manager_state if manager_state in {"offline", "starting", "maintenance", "stopping"} else "unknown"
         raise RuntimeError(f"GitHub-hosted systemd manager is unavailable (state={safe_state})")
+    SYSTEMD_MANAGER_STATE = manager_state
+    SYSTEMD_MANAGER_VERSION = manager_version
     owner_name = os.environ.get("SUDO_USER", "")
     try:
         owner = pwd.getpwnam(owner_name)
@@ -912,16 +978,10 @@ def _main() -> None:
         target._set_state(MaintenanceState("normal", 1, 0, True, True, "observed"))
         target.start_services()
         api_ok, mcp_ok = target._wait_authenticated_health()
-        if not (api_ok and mcp_ok and all(target.active(unit) for unit in units.values())):
-            states = {
-                role: _command(
-                    [SYSTEMCTL, "show", "--property=ActiveState,SubState,Result,ExecMainStatus", unit],
-                    timeout=10,
-                    check=False,
-                ).stdout.strip()
-                for role, unit in units.items()
-            }
-            raise RuntimeError(f"initial synthetic systemd service health failed: {states}")
+        initial_unit_states = _fixture_unit_states(units)
+        unhealthy = _unhealthy_fixture_unit_states(units, initial_unit_states)
+        if not (api_ok and mcp_ok) or unhealthy:
+            raise RuntimeError(f"initial synthetic systemd service health failed: {unhealthy}")
         _test_unauthenticated_ping_is_rejected(port)
 
         ledger = ReplayLedger(root / "approval-state", owner_uid=0)
@@ -939,8 +999,10 @@ def _main() -> None:
             raise AssertionError(f"healthy systemd fixture cutover failed: {good_result.status}")
         if _read_fixture_value(target.paths.database) != "good-candidate":
             raise AssertionError("successful cutover did not preserve the migrated fixture value")
-        if not all(target.active(unit) for unit in units.values()):
-            raise AssertionError("successful cutover left a fixture service inactive")
+        success_unit_states = _fixture_unit_states(units)
+        unhealthy = _unhealthy_fixture_unit_states(units, success_unit_states)
+        if unhealthy:
+            raise AssertionError(f"successful cutover left a fixture service unhealthy: {unhealthy}")
 
         before_failed_apply = target.current_release
         before_value = _read_fixture_value(target.paths.database)
@@ -957,8 +1019,10 @@ def _main() -> None:
             or target.paths.service_config.read_bytes() != before_config
         ):
             raise AssertionError("failed health gate did not restore fixture key/config bytes")
-        if not all(target.active(unit) for unit in units.values()):
-            raise AssertionError("rollback left a fixture service inactive")
+        rollback_unit_states = _fixture_unit_states(units)
+        unhealthy = _unhealthy_fixture_unit_states(units, rollback_unit_states)
+        if unhealthy:
+            raise AssertionError(f"rollback left a fixture service unhealthy: {unhealthy}")
         if not any(event.startswith(f"switch:{bad_release.commit}") for event in target.events):
             raise AssertionError("failure scenario never cut over to the bad candidate")
         _verify_outbox_access(target, reader_group)
@@ -967,8 +1031,13 @@ def _main() -> None:
                 {
                     "result": "passed",
                     "runner_environment": os.environ["RUNNER_ENVIRONMENT"],
-                    "systemd": "running",
+                    "systemd": SYSTEMD_MANAGER_STATE,
+                    "systemd_manager_version": SYSTEMD_MANAGER_VERSION,
+                    "systemd_manager_api_responded": True,
                     "units": sorted(units.values()),
+                    "unit_states_initial": initial_unit_states,
+                    "unit_states_after_success": success_unit_states,
+                    "unit_states_after_rollback": rollback_unit_states,
                     "loopback_only": True,
                     "authenticated_mcp": True,
                     "offline_wheel_install": True,
