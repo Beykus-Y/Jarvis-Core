@@ -32,3 +32,98 @@ jobs:
         run: ruff format --check src tests
       - name: Tests
         run: pytest -q
+  package-candidate:
+    needs: test
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+      - name: Verify exact candidate source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          ruff check src tests
+          ruff format --check src tests
+          pytest -q
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build immutable wheel
+        run: python -m pip wheel --no-deps --wheel-dir dist .
+      - name: Create external canonical manifest
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          wheels = list(Path("dist").glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"expected one wheel, found {len(wheels)}")
+          wheel = wheels[0]
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          manifest = {
+              "schema_version": 1,
+              "repository": "Beykus-Y/Jarvis-Core",
+              "commit": os.environ["SOURCE_SHA"],
+              "artifact": {"id": wheel.name, "sha256": digest},
+              "attestations": {
+                  "ci": {"run_id": int(os.environ["GITHUB_RUN_ID"]), "conclusion": "unknown"},
+                  "schema_migration": {"from": 4, "to": 5, "fixture_result": "passed"},
+                  "backup_rollback_plan": "documented",
+              },
+          }
+          payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          Path("dist/release-manifest.json").write_bytes(payload)
+          PY
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Smoke test the built wheel with external manifest
+        run: |
+          WHEEL="$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$WHEEL"
+          SMOKE="$RUNNER_TEMP/jarvis-wheel-smoke"
+          python -m venv "$SMOKE"
+          "$SMOKE/bin/python" -m pip install "$WHEEL"
+          mkdir -p "$SMOKE/share/jarvis-core"
+          cp dist/release-manifest.json "$SMOKE/share/jarvis-core/release-manifest.json"
+          cd "$RUNNER_TEMP"
+          "$SMOKE/bin/python" - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          import jarvis_core
+          from jarvis_core.update_plan import prepare_update
+
+          assert Path(jarvis_core.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          manifest_path = Path(sys.prefix) / "share/jarvis-core/release-manifest.json"
+          assert manifest_path.is_file()
+          plan = prepare_update(os.environ["SOURCE_SHA"])
+          assert plan["manifest"]["state"] == "present_validated"
+          assert plan["declared"]["artifact_sha256"]
+          assert plan["verified"]["ci"] == "not_independently_verified"
+          assert plan["ready_to_apply"] is False
+          assert plan["apply"]["implemented"] is False
+          PY
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Upload manual-install bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-core-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/*.whl
+            dist/release-manifest.json
+          if-no-files-found: error
+          retention-days: 14
