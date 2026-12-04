@@ -47,6 +47,7 @@ SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 COMMIT_RE = re.compile(r"^[a-f0-9]{40}$")
 ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,159}$")
 APPROVAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,95}$")
+GITHUB_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]{1,512}$")
 
 
 class UpdateVerificationError(ValueError):
@@ -95,7 +96,7 @@ class GitHubActionsClient:
     """Read one fixed-repository Actions run over HTTPS; never follows redirects."""
 
     def __init__(self, token: str, *, timeout_seconds: float = 10) -> None:
-        if not token or len(token) > 512 or "\n" in token or "\r" in token:
+        if not isinstance(token, str) or not GITHUB_TOKEN_RE.fullmatch(token):
             raise UpdateVerificationError("GitHub read token is invalid")
         self.token = token
         self.timeout_seconds = timeout_seconds
@@ -176,7 +177,8 @@ class GitHubActionsClient:
             or not isinstance(after_repository, dict)
             or after_repository.get("full_name") != REPOSITORY
             or after_jobs.get("name") != workflow
-            or after_jobs.get("run_attempt") != attempt
+            or type(after_jobs.get("run_attempt")) is not int
+            or after_jobs["run_attempt"] != attempt
             or after_jobs.get("head_sha") != sha
             or after_jobs.get("status") != status
             or after_jobs.get("conclusion") != conclusion

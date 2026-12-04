@@ -243,7 +243,7 @@ def test_github_client_queries_only_fixed_repository_run_and_jobs(monkeypatch):
             return None
 
     monkeypatch.setattr(_runner["http"].client, "HTTPSConnection", Connection)
-    run = GitHubActionsClient("test-read-token").get_run(12345)
+    run = GitHubActionsClient("test_read_token").get_run(12345)
     assert run.head_sha == COMMIT
     assert [request[1] for request in requests] == [
         "/repos/Beykus-Y/Jarvis-Core/actions/runs/12345",
@@ -251,7 +251,13 @@ def test_github_client_queries_only_fixed_repository_run_and_jobs(monkeypatch):
         "/repos/Beykus-Y/Jarvis-Core/actions/runs/12345",
     ]
     assert all(request[0] == "GET" for request in requests)
-    assert all(request[2]["Authorization"] == "Bearer test-read-token" for request in requests)
+    assert all(request[2]["Authorization"] == "Bearer test_read_token" for request in requests)
+
+
+@pytest.mark.parametrize("token", ["", "token with spaces", "token\r\nInjected: yes"])
+def test_github_client_rejects_malformed_token_header(token):
+    with pytest.raises(UpdateVerificationError, match="token is invalid"):
+        GitHubActionsClient(token)
 
 
 def test_rejects_digest_tampering_and_unknown_files(signed_stage):
