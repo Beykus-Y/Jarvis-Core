@@ -42,7 +42,7 @@ schema migration fixture и подготовленный backup/rollback plan. �
 
 | Этап | Что уже есть | Чего ещё нет |
 | --- | --- | --- |
-| Кандидат | Workflow `CI` проверяет exact source SHA, lint/format/tests; `package-candidate` собирает wheel, внешний manifest и smoke-тестирует этот wheel. Actions artifact хранится 14 дней. | CI не подписывает bundle, не выпускает host release и не имеет полномочий/секретов для production публикации. Текущий workflow не производит требуемый updater-у `tar.zst` release tree. |
+| Кандидат | Workflow `CI` проверяет exact source SHA, lint/format/tests; `package-candidate` собирает wheel-кандидат и отдельно `release/` tar.zst с приложением, offline runtime wheelhouse и CPython 3.12 venv. Отдельный workflow artifact содержит tar.zst и unsigned candidate evidence, хранится 14 дней. | Ни wheel, ни unsigned bundle evidence не являются финальным подписанным release. CI не подписывает и не применяет пакет. |
 | Inbox staging | `src/jarvis_core/release_inbox.py` задаёт read-only protocol и fixture-tested staging: проверяет owner ticket, exact run/attempt, все три успешных jobs, artifact id/name/digest/expiry, bounded ZIP, wheel digest и подпись manifest; затем атомарно публикует закрытый stage directory. | Сетевой Actions adapter, credential provider и подпись/approval issuer не подключены к host. |
 | Approval | Подписанный одноразовый ticket в verifier привязывается к repository, exact commit, manifest digest и artifact digest. В apply adapter approval проверяется отдельно от CI. | Ticket issuer и однозначный UX одного owner-подтверждения ещё не подключены к доставке. Поля manifest или зелёный CI не считаются approval. |
 | Применение | В #17 есть отдельный fixed-target adapter и maintenance/health/rollback контракты; он отключён по умолчанию и не доступен MCP/worker. Inbox staging не запускает и не применяет wheel. | Отдельный owner apply ticket остаётся обязательным. Тесты работают на fixture/fake target; adapter ожидает подписанный `tar.zst`, systemd и доверенную установку. Доказанного host apply, host health/rollback и disposable VM acceptance в этом кодовом пути пока нет. |
@@ -57,9 +57,29 @@ run/attempt/jobs, сохраняя его `release-manifest.json` неизмен
 apply approval ticket и binding, связывающий оба с digest исходного артефакта,
 SHA, run и attempt. В тесте эти документы подписаны временным fixture key;
 автоматической подписи, реального owner ticket или разрешения на apply нет.
-Обычный Actions artifact сейчас содержит только wheel и manifest, без wheel
-dependencies; это не self-contained offline bundle и не ожидаемый updater `tar.zst`.
-| Итоговое событие | Runtime знает нативный `update.terminal` и стабильный `eventId`; доставка умеет дедупликацию с оговорённым at-least-once crash window. #15 пишет immutable записи как `root:jarvis-control 0440` в `root:jarvis-control 0750`; reader #17 требует ту же выделенную группу и только чтение. | UID/GID/mode контракт согласован кодом и fixture-тестами; GitHub-hosted systemd acceptance всё ещё failed, нужен успешный disposable VM run. На host права не менялись. |
+Поддерживаемая цель именно этого fixture build: GitHub-hosted Ubuntu 24.04,
+x86_64, CPython 3.12 (`cp312`, `cpython-312-x86_64-linux-gnu`) с system Python
+по `/usr/bin/python3.12`. Это проверенный build/test target, а не утверждение о
+совместимости с panel host. Runtime lock отражает зависимости из
+`pyproject.toml`, закрепляет версии и hashes; build-tools lock отдельно
+закрепляет wheel builder и zstd encoder. Оба lock-файла были сгенерированы
+`uv 0.13.9` для Ubuntu 24.04 x86_64 / Python 3.12 и проверяются pip с
+`--require-hashes --only-binary=:all:`.
+
+Package job создаёт новый чистый target venv и устанавливает runtime lock и
+wheel приложения только через `pip install --no-index --require-hashes` из
+bundle wheelhouse. Затем проверяет import, CLI, `pip check`, целевой ABI, и
+повторную byte-for-byte сборку tar.zst с нормализованными путями, владельцем,
+mtime и порядком записей. Tar имеет формат, ожидаемый `ZstdReleaseInstaller`:
+корень `release/`, `.venv/bin/python`, `.venv/bin/jarvis-core` и
+`src/jarvis_core/__init__.py`; в него включены wheelhouse и runtime lock для
+offline воспроизведения установки. External `candidate-evidence.json`
+содержит measured hash bundle и указывает `workflow_run.conclusion=unknown`;
+он не заменяет signed ReleaseVerifier manifest или owner approval ticket.
+Текущий wheel-only inbox не подключён к этому новому Actions artifact, и
+owner-signing/staging этого tar.zst остаётся отдельным шагом. Никакие ключи,
+credentials, panel host или deploy в package workflow не задействуются.
+| Итоговое событие | Runtime знает нативный `update.terminal` и стабильный `eventId`; доставка умеет дедупликацию с оговорённым at-least-once crash window. #15 пишет immutable записи как `root:jarvis-control 0440` в `root:jarvis-control 0750`; reader #17 требует ту же выделенную группу и только чтение. | UID/GID/mode контракт согласован кодом и fixture-тестами; предыдущие GitHub-hosted systemd attempts на #17 завершались ошибкой, новый exact-head run должен подтвердить combined результат. На host права не менялись. |
 
 Для будущих обновлений узкий SSH-free транспорт может быть private release
 inbox с read-only credential, ограниченным только чтением нужного private

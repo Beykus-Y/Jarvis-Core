@@ -58,8 +58,19 @@ jobs:
           pytest -q
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install hash-pinned bundle builder tools
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          -r .github/offline-bundle-build.txt
+
       - name: Build immutable wheel
-        run: python -m pip wheel --no-deps --wheel-dir dist .
+        run: |
+          mkdir -p dist/wheel
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")" \
+            python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist/wheel .
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Create external canonical manifest
         run: |
           python - <<'PY'
@@ -68,7 +79,7 @@ jobs:
           import os
           from pathlib import Path
 
-          wheels = list(Path("dist").glob("*.whl"))
+          wheels = list(Path("dist/wheel").glob("*.whl"))
           if len(wheels) != 1:
               raise SystemExit(f"expected one wheel, found {len(wheels)}")
           wheel = wheels[0]
@@ -89,9 +100,184 @@ jobs:
           PY
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build deterministic offline bundle and install from its wheelhouse
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          test "$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = 3.12
+          RUNTIME_PYTHON=/usr/bin/python3.12
+          test -x "$RUNTIME_PYTHON"
+          "$RUNTIME_PYTHON" -c 'import platform,sys; assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12) and platform.machine() == "x86_64"'
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")"
+          BUNDLE_ROOT=dist/offline/release
+          WHEELHOUSE="$BUNDLE_ROOT/wheelhouse"
+          VENV="$BUNDLE_ROOT/.venv"
+          mkdir -p "$WHEELHOUSE" "$BUNDLE_ROOT/src"
+          cp deploy/updater/runtime-requirements-py312-linux-x86_64.txt "$WHEELHOUSE/runtime-requirements.txt"
+          python - <<'PY'
+          import re
+          import tomllib
+          from pathlib import Path
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+
+          lock = Path("deploy/updater/runtime-requirements-py312-linux-x86_64.txt").read_text(encoding="utf-8")
+          pins = {}
+          for line in lock.splitlines():
+              match = re.match(r"^([A-Za-z0-9_.-]+)==([^\\ ]+)", line)
+              if match:
+                  pins[re.sub(r"[-_.]+", "-", match.group(1).lower())] = Version(match.group(2))
+          requirements = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+          for raw in requirements:
+              requirement = Requirement(raw)
+              version = pins.get(re.sub(r"[-_.]+", "-", requirement.name.lower()))
+              if version is None or version not in requirement.specifier:
+                  raise SystemExit(f"runtime lock does not satisfy pyproject dependency: {raw}")
+          PY
+          python -m pip download --only-binary=:all: --require-hashes --no-deps \
+            --dest "$WHEELHOUSE" -r "$WHEELHOUSE/runtime-requirements.txt"
+          APP_WHEEL="$(find dist/wheel -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$APP_WHEEL"
+          cp "$APP_WHEEL" "$WHEELHOUSE/"
+          APP_VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          APP_SHA256="$(sha256sum "$WHEELHOUSE/$(basename "$APP_WHEEL")" | cut -d' ' -f1)"
+          printf 'jarvis-core==%s --hash=sha256:%s\n' "$APP_VERSION" "$APP_SHA256" \
+            > "$WHEELHOUSE/app-wheel-requirements.txt"
+          "$RUNTIME_PYTHON" -m venv --copies "$VENV"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip install --no-index --no-compile \
+            --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$WHEELHOUSE/runtime-requirements.txt"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip install --no-index --no-compile \
+            --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$WHEELHOUSE/app-wheel-requirements.txt"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip check
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
+          import platform
+          import sys
+          import cryptography
+          import mcp
+          import jarvis_core
+          from pathlib import Path
+
+          assert sys.prefix != sys.base_prefix
+          assert sys.version_info[:2] == (3, 12)
+          assert platform.machine() == "x86_64"
+          assert Path(jarvis_core.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          PY
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/jarvis-core" --help >/dev/null
+          cp -a src/jarvis_core "$BUNDLE_ROOT/src/"
+          find "$BUNDLE_ROOT/src" -type d -name __pycache__ -prune -exec rm -rf {} +
+          printf 'home = /usr/bin\ninclude-system-site-packages = false\n' > "$VENV/pyvenv.cfg"
+          "$RUNTIME_PYTHON" - "$VENV/bin/jarvis-core" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          launcher = Path(sys.argv[1])
+          lines = launcher.read_text(encoding="utf-8").splitlines()
+          if len(lines) < 2 or not lines[0].startswith("#!"):
+              raise SystemExit("installed jarvis-core launcher has an unexpected format")
+          from deploy.updater.apply_adapter import TargetPaths
+
+          current_link = TargetPaths.system().current_link
+          launcher.write_text(f"#!{current_link}/.venv/bin/python\n" + "\n".join(lines[1:]) + "\n", encoding="utf-8")
+          launcher.chmod(0o755)
+          lib64 = launcher.parent.parent / "lib64"
+          if lib64.is_symlink():
+              if os.readlink(lib64) != "lib":
+                  raise SystemExit("venv contains an unexpected lib64 link")
+              lib64.unlink()
+          for entry in (launcher.parent / "pip", launcher.parent / "pip3", launcher.parent / "pip3.12"):
+              entry.unlink(missing_ok=True)
+          for entry in launcher.parent.iterdir():
+              if entry.name not in {"python", "python3", "python3.12", "jarvis-core"}:
+                  if entry.is_dir() and not entry.is_symlink():
+                      import shutil
+                      shutil.rmtree(entry)
+                  else:
+                      entry.unlink()
+          for base in (launcher.parent.parent / "lib" / "python3.12" / "site-packages",):
+              for pattern in ("pip", "pip-*.dist-info", "setuptools", "setuptools-*.dist-info", "_distutils_hack"):
+                  for entry in base.glob(pattern):
+                      if entry.is_dir() and not entry.is_symlink():
+                          import shutil
+                          shutil.rmtree(entry)
+                      else:
+                          entry.unlink()
+          if launcher.is_symlink() or not os.access(launcher, os.X_OK):
+              raise SystemExit("release launcher is not a regular executable")
+          PY
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
+            'import jarvis_core,sys; from pathlib import Path; assert Path(jarvis_core.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())'
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
+          import json
+          import platform
+          import sys
+          import sysconfig
+          from pathlib import Path
+
+          target = {
+              "os": "Ubuntu 24.04",
+              "architecture": "x86_64",
+              "implementation": "CPython",
+              "python": "3.12",
+              "abi": "cp312",
+              "soabi": sysconfig.get_config_var("SOABI"),
+              "system_python": "/usr/bin/python3.12",
+          }
+          if target["soabi"] != "cpython-312-x86_64-linux-gnu" or platform.machine() != "x86_64":
+              raise SystemExit("runtime interpreter does not match the documented fixture target")
+          Path("dist/offline/release/runtime-target.json").write_text(
+              json.dumps(target, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+          )
+          PY
+          python .github/scripts/build_offline_bundle.py "$BUNDLE_ROOT" \
+            "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst" \
+            --epoch "$SOURCE_DATE_EPOCH" --check-reproducible
+          test -x /usr/bin/zstd
+          /usr/bin/zstd -t "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst"
+          python - "$SOURCE_SHA" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          source_sha = sys.argv[1]
+          artifact = Path(f"dist/offline/jarvis-core-offline-{source_sha}.tar.zst")
+          target = json.loads(Path("dist/offline/release/runtime-target.json").read_text(encoding="utf-8"))
+          evidence = {
+              "schema_version": 1,
+              "kind": "unsigned-offline-bundle-candidate",
+              "repository": "Beykus-Y/Jarvis-Core",
+              "commit": source_sha,
+              "workflow_run": {
+                  "id": int(os.environ["GITHUB_RUN_ID"]),
+                  "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                  "conclusion": "unknown",
+              },
+              "artifact": {"id": artifact.name, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()},
+              "application_wheel_sha256": hashlib.sha256(
+                  next(Path("dist/wheel").glob("*.whl")).read_bytes()
+              ).hexdigest(),
+              "target": target,
+              "runtime_lock_sha256": hashlib.sha256(
+                  Path("deploy/updater/runtime-requirements-py312-linux-x86_64.txt").read_bytes()
+              ).hexdigest(),
+              "build_tools_lock_sha256": hashlib.sha256(
+                  Path(".github/offline-bundle-build.txt").read_bytes()
+              ).hexdigest(),
+              "offline_install": "passed",
+          }
+          Path("dist/offline/candidate-evidence.json").write_bytes(
+              json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          )
+          PY
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Smoke test the built wheel with external manifest
         run: |
-          WHEEL="$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
+          WHEEL="$(find dist/wheel -maxdepth 1 -name '*.whl' -print -quit)"
           test -n "$WHEEL"
           SMOKE="$RUNNER_TEMP/jarvis-wheel-smoke"
           python -m venv "$SMOKE"
@@ -123,7 +309,16 @@ jobs:
         with:
           name: jarvis-core-candidate-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
-            dist/*.whl
+            dist/wheel/*.whl
             dist/release-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload offline bundle candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-core-offline-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/offline/*.tar.zst
+            dist/offline/candidate-evidence.json
           if-no-files-found: error
           retention-days: 14
