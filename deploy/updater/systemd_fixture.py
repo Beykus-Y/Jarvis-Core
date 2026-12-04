@@ -446,7 +446,10 @@ class _SystemdFixtureTarget:
             raise RuntimeError("fixture release already exists")
         final.mkdir(mode=0o755)
         env_dir = final / ".venv"
-        venv.EnvBuilder(with_pip=True).create(env_dir)
+        # The fixture's own updater modules need cryptography, which the
+        # workflow installs into this interpreter. Keep the candidate wheel
+        # isolated while making that test dependency available to its venv.
+        venv.EnvBuilder(with_pip=True, system_site_packages=True).create(env_dir)
         pip = env_dir / "bin/pip"
         subprocess.run(
             [
@@ -612,7 +615,7 @@ def _install_units(
         if role == "api":
             exec_args = f"{current}/.venv/bin/python {script} --fixture-role api --state {root}/state --current {current} --port {port}"
         else:
-            exec_args = f"/usr/bin/python3 {script} --fixture-role {role} --state {root}/state"
+            exec_args = f"{current}/.venv/bin/python {script} --fixture-role {role} --state {root}/state"
         contents = (
             "[Unit]\n"
             f"Description=Disposable Jarvis updater fixture {role}\n"
@@ -882,6 +885,17 @@ def _main() -> None:
         target._migrate_fixture_state(old_release)
         target._set_state(MaintenanceState("normal", 1, 0, True, True, "observed"))
         target.start_services()
+        api_ok, mcp_ok = target._wait_authenticated_health()
+        if not (api_ok and mcp_ok and all(target.active(unit) for unit in units.values())):
+            states = {
+                role: _command(
+                    [SYSTEMCTL, "show", "--property=ActiveState,SubState,Result,ExecMainStatus", unit],
+                    timeout=10,
+                    check=False,
+                ).stdout.strip()
+                for role, unit in units.items()
+            }
+            raise RuntimeError(f"initial synthetic systemd service health failed: {states}")
         _test_unauthenticated_ping_is_rejected(port)
 
         ledger = ReplayLedger(root / "approval-state", owner_uid=0)
