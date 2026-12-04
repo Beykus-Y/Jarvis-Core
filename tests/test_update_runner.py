@@ -33,6 +33,7 @@ APPROVAL_SIGNATURE_NAME = _runner["APPROVAL_SIGNATURE_NAME"]
 MANIFEST_NAME = _runner["MANIFEST_NAME"]
 MANIFEST_SIGNATURE_NAME = _runner["MANIFEST_SIGNATURE_NAME"]
 HealthReport = _runner["HealthReport"]
+MaintenanceSnapshot = _runner["MaintenanceSnapshot"]
 ReleaseVerifier = _runner["ReleaseVerifier"]
 ReplayLedger = _runner["ReplayLedger"]
 RunnerPaths = _runner["RunnerPaths"]
@@ -329,6 +330,15 @@ class FixtureTarget:
         self.fail_release_fence = False
         self.fail_fence = False
         self.fence_lost_after_health = False
+        self.fence_generation = 0
+        self.fence_mode = "normal"
+        self.active_tasks_known = True
+        self.snapshot_reads = 0
+        self.snapshot_fault_at: int | None = None
+        self.snapshot_fault: str | None = None
+        self.fence_state_response: bool | None = None
+        self.override_fence_state_response = False
+        self.lose_fence_after_release_restore = False
         self.backups: list[str] = []
         self.restored: list[str] = []
         self._write_release_pointer("b" * 40)
@@ -352,14 +362,20 @@ class FixtureTarget:
         self.events.append("fence")
         if self.fail_fence:
             self.fenced = None
+            self.fence_mode = "error"
             return False
         self.fenced = True
+        self.fence_generation += 1
+        self.fence_mode = "draining"
         return True
 
     def wait_quiescent(self, timeout_seconds):
         self.events.append("drain")
         assert timeout_seconds > 0
-        return self.active_jobs == 0
+        if self.active_jobs != 0:
+            return False
+        self.fence_mode = "health_only"
+        return True
 
     def stop_writers(self):
         self.events.append("stop_writers")
@@ -391,13 +407,40 @@ class FixtureTarget:
         self.events.append("health_fenced")
         if self.fence_lost_at_health:
             self.fenced = False
+            self.fence_generation += 1
+            self.fence_mode = "normal"
         fence_held = self.fenced is True
         if self.fence_lost_after_health:
             self.fenced = False
+            self.fence_generation += 1
+            self.fence_mode = "normal"
         return HealthReport(True, not self.fail_health, True, True, True, True, fence_held)
 
     def fence_state(self):
+        if self.override_fence_state_response:
+            return self.fence_state_response
         return self.fenced
+
+    def maintenance_snapshot(self):
+        self.snapshot_reads += 1
+        if self.snapshot_fault_at == self.snapshot_reads:
+            if self.snapshot_fault == "unknown":
+                return None
+            if self.snapshot_fault == "normal":
+                self.fence_mode = "normal"
+                self.fenced = False
+                self.fence_generation += 1
+            if self.snapshot_fault == "active_unknown":
+                self.active_tasks_known = False
+            if self.snapshot_fault == "active_nonzero":
+                self.active_jobs = 1
+        return MaintenanceSnapshot(
+            self.fence_mode,
+            self.fence_generation,
+            self.active_jobs,
+            self.active_tasks_known,
+            self.fence_mode != "health_only",
+        )
 
     def restore_backup(self, backup_id):
         self.events.append("restore_backup")
@@ -407,6 +450,10 @@ class FixtureTarget:
     def restore_release(self, previous_commit):
         self.events.append("restore_release")
         self._write_release_pointer(previous_commit)
+        if self.lose_fence_after_release_restore:
+            self.fence_mode = "normal"
+            self.fenced = False
+            self.fence_generation += 1
         return True
 
     def enqueue_update_event(self, release, status):
@@ -418,6 +465,8 @@ class FixtureTarget:
         if self.fail_release_fence:
             return False
         self.fenced = False
+        self.fence_mode = "normal"
+        self.fence_generation += 1
         return True
 
 
@@ -797,8 +846,12 @@ class ProcessHealthSQLiteTarget(SQLiteTransactionTarget):
         self.authenticated_probe_count += 1
         if self.fence_lost_after_health:
             self.fenced = False
+            self.fence_mode = "normal"
+            self.fence_generation += 1
         if self.fence_lost_at_health:
             self.fenced = False
+            self.fence_mode = "normal"
+            self.fence_generation += 1
         with sqlite3.connect(self.db_path) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
@@ -1020,6 +1073,60 @@ def test_health_with_unconfirmed_write_fence_forces_manual_recovery_without_rest
     assert "restore_backup" not in target.events
 
 
+@pytest.mark.parametrize("fault", ["unknown", "normal", "active_unknown", "active_nonzero"])
+def test_rollback_requires_fresh_held_generation_and_known_zero_active(signed_stage, fault):
+    verifier, _, paths, _ = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / f"fence-evidence-{fault}"
+    target_root.mkdir(mode=0o700)
+    target = FixtureTarget(target_root, fail_health=True)
+    target.snapshot_fault_at = 3
+    target.snapshot_fault = fault
+    result = UpdateCoordinator(ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())).apply_to_fake_target(
+        release, target
+    )
+    assert result.status == "manual_recovery"
+    assert "restore_release" not in target.events
+    assert "restore_backup" not in target.events
+    assert fake_current_commit(target_root) == COMMIT
+
+
+@pytest.mark.parametrize("fence_response", [False, None])
+def test_rollback_requires_positive_fence_response(signed_stage, fence_response):
+    verifier, _, paths, _ = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / f"fence-response-{fence_response}"
+    target_root.mkdir(mode=0o700)
+    target = SQLiteTransactionTarget(target_root, fail_health=True)
+    target.override_fence_state_response = True
+    target.fence_state_response = fence_response
+    ledger_root = target_root / "replay"
+    ledger_root.mkdir(mode=0o700)
+    result = UpdateCoordinator(ReplayLedger(ledger_root, owner_uid=os.getuid())).apply_to_fake_target(release, target)
+    assert result.status == "manual_recovery"
+    assert "restore_release" not in target.events
+    assert "restore_backup" not in target.events
+    with sqlite3.connect(target.db_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+
+
+def test_rollback_rechecks_generation_before_restoring_database(signed_stage):
+    verifier, _, paths, _ = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / "fence-lost-during-rollback"
+    target_root.mkdir(mode=0o700)
+    target = SQLiteTransactionTarget(target_root, fail_health=True)
+    target.lose_fence_after_release_restore = True
+    ledger_root = target_root / "replay"
+    ledger_root.mkdir(mode=0o700)
+    result = UpdateCoordinator(ReplayLedger(ledger_root, owner_uid=os.getuid())).apply_to_fake_target(release, target)
+    assert result.status == "manual_recovery"
+    assert target.events.count("restore_release") == 1
+    assert "restore_backup" not in target.events
+    with sqlite3.connect(target.db_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+
+
 def test_fence_lost_after_health_does_not_claim_success_or_rollback(signed_stage):
     verifier, _, paths, _ = signed_stage
     release = verifier.verify("fixture-001")
@@ -1058,7 +1165,7 @@ class FixtureMaintenanceAdmission:
         self.active_event_imports = 0
 
     @contextmanager
-    def event_admission(self):
+    def admission(self):
         if self.mode != "normal":
             raise RuntimeError("maintenance fence blocks event import")
         self.active_event_imports += 1
@@ -1113,7 +1220,7 @@ class FixtureUpdateEventService:
 
     def dispatch_once(self, maintenance):
         # Dispatch is a separate effect and cannot run while health-only/draining.
-        with maintenance.event_admission():
+        with maintenance.admission():
             self.dispatches += 1
 
 

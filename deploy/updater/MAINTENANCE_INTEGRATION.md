@@ -37,7 +37,12 @@ unused signed approval, and a matching maintenance generation. It must:
    writes after the snapshot, restore the release and database before
    reopening. If the fence is late, unknown, changed, or any write may have
    occurred, do not restore the database automatically: retain the fence and
-   require manual recovery.
+   require manual recovery. Before rollback and again before restoring the
+   database, independently reread the sidecar and require the exact captured
+   generation, `health_only`, `active_tasks_known=true`, `active=0`, and
+   `accepting_work=false`. A lost response, false/unknown state, changed
+   generation, `normal`/post-resume state, or nonzero/unknown active count is
+   manual recovery; never restore the database in those cases.
 7. Resume only with the same generation after all checks pass. Record
    `ready_to_unfence` durably before resume and `succeeded` only after a
    matching successful resume. Keep update events in the independent outbox;
@@ -76,8 +81,9 @@ outbox, so a crash after event persistence but before importer completion is
 recovered by re-importing the same ID after MCP restart, including after a
 release/database rollback.
 
-The importer must hold the maintenance gate's cross-process event-admission
-lease across event insertion and delivery-queue creation. It must refuse
+The importer must hold the maintenance gate's cross-process `admission()`
+transaction across event insertion and delivery-queue creation. That serializes
+the write with a transition to `draining`/`health_only`; it must refuse
 missing, malformed, draining, or `health_only` state. The event delivery worker
 must separately acquire the maintenance gate before dispatching. This prevents
 health-only checks from writing the application DB or starting outbound

@@ -263,8 +263,8 @@ class UpdateEventSink(Protocol):
 
 
 class MaintenanceAdmission(Protocol):
-    def event_admission(self) -> AbstractContextManager[None]:
-        """Hold a cross-process effect lease; reject when fenced or unavailable."""
+    def admission(self) -> AbstractContextManager[None]:
+        """Use the runtime owner's cross-process gate transaction for event writes."""
 
 
 class UpdateEventBridge:
@@ -277,7 +277,7 @@ class UpdateEventBridge:
         imported: list[str] = []
         for outcome in self.outbox.read_all():
             event_id = stable_update_event_id(outcome.update_id)
-            with maintenance.event_admission():
+            with maintenance.admission():
                 sink.import_update_event(
                     event_id=event_id,
                     name=OUTCOME_EVENT_NAME,

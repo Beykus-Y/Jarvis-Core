@@ -715,6 +715,17 @@ class HealthReport:
         )
 
 
+@dataclass(frozen=True)
+class MaintenanceSnapshot:
+    """Small read-only maintenance observation used by the test transaction model."""
+
+    mode: str
+    generation: int | None
+    active: int | None
+    active_tasks_known: bool
+    accepting_work: bool | None
+
+
 class FakeTarget(Protocol):
     """Test-only transaction target. No production adapter ships in this P0."""
 
@@ -740,6 +751,8 @@ class FakeTarget(Protocol):
 
     def fence_state(self) -> bool | None: ...
 
+    def maintenance_snapshot(self) -> MaintenanceSnapshot | None: ...
+
     def restore_backup(self, backup_id: str) -> bool: ...
 
     def restore_release(self, previous_commit: str | None) -> bool: ...
@@ -763,6 +776,38 @@ class UpdateCoordinator:
     def __init__(self, ledger: ReplayLedger, *, drain_timeout_seconds: float = 25) -> None:
         self.ledger = ledger
         self.drain_timeout_seconds = drain_timeout_seconds
+
+    @staticmethod
+    def _held_generation(snapshot: MaintenanceSnapshot | None, *, expected: int | None = None) -> int | None:
+        if not isinstance(snapshot, MaintenanceSnapshot):
+            return None
+        if (
+            snapshot.mode != "health_only"
+            or type(snapshot.generation) is not int
+            or snapshot.generation <= 0
+            or (expected is not None and snapshot.generation != expected)
+            or type(snapshot.active) is not int
+            or snapshot.active != 0
+            or snapshot.active_tasks_known is not True
+            or snapshot.accepting_work is not False
+        ):
+            return None
+        return snapshot.generation
+
+    @classmethod
+    def _read_held_generation(cls, target: FakeTarget, *, expected: int | None = None) -> int | None:
+        try:
+            snapshot = target.maintenance_snapshot()
+        except Exception:
+            return None
+        return cls._held_generation(snapshot, expected=expected)
+
+    @staticmethod
+    def _fence_is_confirmed(target: FakeTarget) -> bool:
+        try:
+            return target.fence_state() is True
+        except Exception:
+            return False
 
     @staticmethod
     def _abort_before_backup(target: FakeTarget, release: VerifiedRelease, reason: str) -> TransactionResult:
@@ -815,6 +860,11 @@ class UpdateCoordinator:
                 writers_stopped = False
             if not writers_stopped:
                 return self._abort_before_backup(target, release, "writer stop failed")
+            expected_generation = self._read_held_generation(target)
+            if expected_generation is None:
+                return TransactionResult(
+                    "manual_recovery", release.commit, "not_attempted", "maintenance fence evidence unavailable"
+                )
             try:
                 backup_id = target.backup()
             except Exception:
@@ -835,7 +885,14 @@ class UpdateCoordinator:
                     return TransactionResult(
                         "manual_recovery", release.commit, "not_attempted", "health could not confirm write fence"
                     )
-                if target.fence_state() is not True:
+                if self._read_held_generation(target, expected=expected_generation) is None:
+                    return TransactionResult(
+                        "manual_recovery",
+                        release.commit,
+                        "not_attempted",
+                        "maintenance generation changed after health",
+                    )
+                if not self._fence_is_confirmed(target):
                     return TransactionResult(
                         "manual_recovery", release.commit, "not_attempted", "write fence changed after health check"
                     )
@@ -843,7 +900,14 @@ class UpdateCoordinator:
                     raise RuntimeError("fenced health checks failed")
                 if not target.enqueue_update_event(release, "ready_to_unfence"):
                     raise RuntimeError("durable update status enqueue failed")
-                if target.fence_state() is not True:
+                if self._read_held_generation(target, expected=expected_generation) is None:
+                    return TransactionResult(
+                        "manual_recovery",
+                        release.commit,
+                        "not_attempted",
+                        "maintenance generation changed before resume",
+                    )
+                if not self._fence_is_confirmed(target):
                     return TransactionResult(
                         "manual_recovery", release.commit, "not_attempted", "write fence changed before release"
                     )
@@ -857,11 +921,14 @@ class UpdateCoordinator:
                     )
                 return TransactionResult("succeeded", release.commit, "not_needed")
             except Exception as exc:  # test target only; never hides an uncertain write boundary
-                try:
-                    fence_held = target.fence_state() is True
-                except Exception:
-                    fence_held = False
-                if not fence_held:
+                if self._read_held_generation(target, expected=expected_generation) is None:
+                    return TransactionResult(
+                        "manual_recovery",
+                        release.commit,
+                        "not_attempted",
+                        "maintenance fence generation or active evidence is unknown",
+                    )
+                if not self._fence_is_confirmed(target):
                     return TransactionResult("manual_recovery", release.commit, "not_attempted", type(exc).__name__)
                 try:
                     release_ok = target.restore_release(previous_commit)
@@ -869,6 +936,13 @@ class UpdateCoordinator:
                     release_ok = False
                 if not release_ok:
                     return TransactionResult("manual_recovery", release.commit, "failed", type(exc).__name__)
+                if self._read_held_generation(target, expected=expected_generation) is None:
+                    return TransactionResult(
+                        "manual_recovery",
+                        release.commit,
+                        "not_attempted",
+                        "maintenance fence changed before database rollback",
+                    )
                 try:
                     backup_ok = target.restore_backup(backup_id)
                 except Exception:

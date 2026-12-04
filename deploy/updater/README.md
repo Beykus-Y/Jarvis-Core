@@ -77,6 +77,12 @@ SQLite EventService — fixture; каталог и production `EventService` н�
 оставляет активные jobs нетронутыми.
 Автоматический возврат БД допустим только если fence всё ещё подтверждён; при
 неизвестном или открытом write boundary результат — manual recovery.
+Тестовая модель coordinator и будущая operator интеграция требуют перед
+rollback и отдельно перед восстановлением БД повторно читать sidecar:
+generation должна совпадать с удерживаемой,
+`mode=health_only`, `active_tasks_known=true`, `active=0`,
+`accepting_work=false`. Потерянный ответ, `normal`/post-resume, другая generation
+или неизвестная/ненулевая активность означают manual recovery без возврата БД.
 
 До включения operational apply отдельно нужны интеграция fence со всеми
 писателями, drain API, backup SQLite/keys/config без раскрытия, ограниченный
