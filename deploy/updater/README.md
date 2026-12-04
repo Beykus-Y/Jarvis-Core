@@ -1,8 +1,9 @@
 # Локальная проверка release bundle
 
-`update_runner.py` сейчас предоставляет только проверку и dry-run. Команда
-принимает идентификатор каталога в заранее заданном локальном staging-каталоге;
-она не принимает URL, путь, команду или shell-аргументы для установки:
+`update_runner.py` предоставляет только проверку и dry-run. Проверка читает
+пакет из заранее заданного локального staging-каталога и делает read-only
+запрос к фиксированному GitHub API endpoint. Она не принимает URL, путь,
+команду или shell-аргументы для установки:
 
 ```text
 python deploy/updater/update_runner.py <stage-id>
@@ -14,9 +15,16 @@ python deploy/updater/update_runner.py <stage-id>
 точный репозиторий, SHA-40 коммита, имя и SHA-256 артефакта, CI run с
 `conclusion=success`, успешная fixture миграции и план backup/rollback. Ticket
 отдельно подписан тем же закреплённым ключом и привязан к хешам manifest и
-артефакта, коммиту, сроку действия и уникальному approval id. Ключ должен быть
-установлен администратором заранее по фиксированному пути; этот код не создаёт
-ключи и не меняет доверенный ключ.
+артефакта, коммиту, сроку действия и уникальному approval id. Для закрытого
+репозитория CI run проверяется независимо от заявления в manifest: run должен
+быть из `Beykus-Y/Jarvis-Core`, workflow `CI`, иметь точный SHA релиза и оба
+успешных job: `test (3.10)` и `test (3.12)`. Pending, failed, skipped,
+отсутствующий job или несовпадающий SHA закрывают проверку. URL и репозиторий
+не принимаются от caller; HTTP redirect не следует. Ключ должен быть установлен
+администратором заранее по фиксированному пути. API read token с минимальным
+доступом Actions read хранится отдельно в root-owned файле
+`/etc/jarvis-core-updater/github-actions-read-token` с режимом `0400`. Внешний
+секрет не возвращается в вывод.
 
 Передача без SSH: CI публикует bundle как artifact, а владелец подписывает
 точный manifest и отдельный ticket на доверенной машине. Пакет можно передать
@@ -25,6 +33,18 @@ python deploy/updater/update_runner.py <stage-id>
 запечатываются с ожидаемыми владельцем и правами. Не следует давать MCP/OpenCode
 доступ к inbox или install executor. Входящий root HTTP endpoint и загрузчик по
 произвольному URL не нужны.
+
+## Fence и durable status: ожидаемый контракт
+
+Будущий coordinator должен использовать shared maintenance fence из основного
+приложения, а не реализовывать второй fence в updater. Ожидаемая
+ность: durable drain event и атомарный запрет новых write effects; подтверждённое
+`active=0` без отмены задач; остановка всех writers; согласованный backup SQLite,
+keys и config; миграция и атомарный switch; restart и health под fence; внешний
+durable update status/outbox; снятие fence только после всех PASS. Outbox и
+текущий итог должны жить вне SQLite snapshot, который может быть восстановлен.
+Доставка event выполняется после возврата MCP. Нынешний webhook route такого
+контракта не подтверждает.
 
 ## Почему apply выключен
 
@@ -38,8 +58,16 @@ durable maintenance fence, которая атомарно запрещает в
 В тестах есть fake target для проверки предполагаемого порядка: fence, drain,
 остановка writers, backup, migration, switch, restart/health под fence,
 durable update event и только затем снятие fence. Это не производственный
-адаптер. Реальный event outbox и его последующая доставка после запуска MCP не
-интегрированы. При timeout drain модель оставляет активные jobs нетронутыми.
+адаптер. Локальные SQLite fixture-тесты проверяют файловый backup, migration и
+rollback на отдельной копии SQLite и fixture-копиях ключа и конфигурации;
+update status записывается во внешний outbox-каталог. CI gate покрыт injected
+API fixture, включая неправильный SHA, pending, failed и skipped job; API client
+проверяется на фиксированные host,
+repo и run endpoints. Это не означает, что в этой среде были запущены отдельные
+test services или применена реальная systemd fence. Fixture проверяет формат и
+границу outbox, но его доставка в MCP не подключена. Реальный event outbox и его
+последующая доставка после запуска MCP не интегрированы. При timeout drain
+модель оставляет активные jobs нетронутыми.
 Автоматический возврат БД допустим только если fence всё ещё подтверждён; при
 неизвестном или открытом write boundary результат — manual recovery.
 

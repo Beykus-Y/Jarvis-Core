@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import runpy
+import shutil
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -22,6 +24,9 @@ ReplayLedger = _runner["ReplayLedger"]
 RunnerPaths = _runner["RunnerPaths"]
 UpdateCoordinator = _runner["UpdateCoordinator"]
 UpdateVerificationError = _runner["UpdateVerificationError"]
+CIRun = _runner["CIRun"]
+CIJob = _runner["CIJob"]
+GitHubActionsClient = _runner["GitHubActionsClient"]
 
 NOW = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
 COMMIT = "a" * 40
@@ -82,22 +87,150 @@ def signed_stage(tmp_path: Path):
         file.write_bytes(data)
         file.chmod(0o400)
     release_dir.chmod(0o500)
-    paths = RunnerPaths(stage_root, pinned, os.getuid(), os.getuid(), state_root, outbox)
-    verifier = ReleaseVerifier(paths, clock=lambda: NOW)
-    return verifier, release_dir, paths
+    paths = RunnerPaths(
+        stage_root,
+        pinned,
+        os.getuid(),
+        os.getuid(),
+        state_root,
+        outbox,
+        tmp_path / "github-token",
+    )
+
+    class FakeCIClient:
+        def __init__(self):
+            self.run = CIRun(
+                47372732357,
+                "Beykus-Y/Jarvis-Core",
+                "CI",
+                COMMIT,
+                "completed",
+                "success",
+                1,
+                (CIJob("test (3.10)", "completed", "success"), CIJob("test (3.12)", "completed", "success")),
+            )
+
+        def get_run(self, run_id):
+            assert run_id == 47372732357
+            return self.run
+
+    client = FakeCIClient()
+    verifier = ReleaseVerifier(paths, clock=lambda: NOW, ci_client=client)
+    return verifier, release_dir, paths, client
 
 
 def test_verifies_exact_signed_local_release(signed_stage):
-    verifier, _, _ = signed_stage
+    verifier, _, _, _ = signed_stage
     release = verifier.verify("fixture-001")
     assert release.commit == COMMIT
     assert release.artifact_id == "jarvis_core.whl"
     assert release.artifact_sha256 == hashlib.sha256(b"fixture wheel bytes").hexdigest()
     assert release.approval_id == "approval-fixture-0001"
+    assert release.ci_run.head_sha == COMMIT
+    assert {job.name for job in release.ci_run.jobs} == {"test (3.10)", "test (3.12)"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("head_sha", "b" * 40, "commit does not match"),
+        ("status", "in_progress", "pending"),
+        ("conclusion", "failure", "did not succeed"),
+        ("job_312", CIJob("test (3.12)", "completed", "skipped"), "pending, failed, or skipped"),
+    ],
+)
+def test_ci_gate_rejects_wrong_sha_pending_failed_and_skipped(signed_stage, field, value, message):
+    verifier, _, _, client = signed_stage
+    run = client.run
+    if field == "job_312":
+        client.run = CIRun(
+            run.run_id,
+            run.repository,
+            run.workflow_name,
+            run.head_sha,
+            run.status,
+            run.conclusion,
+            run.attempt,
+            (run.jobs[0], value),
+        )
+    else:
+        fields = {
+            "head_sha": run.head_sha,
+            "status": run.status,
+            "conclusion": run.conclusion,
+        }
+        fields[field] = value
+        client.run = CIRun(
+            run.run_id,
+            run.repository,
+            run.workflow_name,
+            fields["head_sha"],
+            fields["status"],
+            fields["conclusion"],
+            run.attempt,
+            run.jobs,
+        )
+    with pytest.raises(UpdateVerificationError, match=message):
+        verifier.verify("fixture-001")
+
+
+def test_github_client_queries_only_fixed_repository_run_and_jobs(monkeypatch):
+    requests = []
+    run_json = {
+        "id": 12345,
+        "repository": {"full_name": "Beykus-Y/Jarvis-Core"},
+        "name": "CI",
+        "head_sha": COMMIT,
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 1,
+    }
+    jobs_json = {
+        "total_count": 2,
+        "jobs": [
+            {"name": name, "status": "completed", "conclusion": "success"} for name in ("test (3.10)", "test (3.12)")
+        ],
+    }
+
+    class Response:
+        status = 200
+
+        def __init__(self, payload):
+            self.payload = json.dumps(payload).encode()
+
+        def read(self, limit):
+            return self.payload[:limit]
+
+    class Connection:
+        def __init__(self, host, timeout):
+            assert host == "api.github.com"
+            assert timeout == 10
+            self.index = 0
+
+        def request(self, method, path, headers):
+            requests.append((method, path, headers))
+
+        def getresponse(self):
+            payload = (run_json, jobs_json, run_json)[len(requests) - 1]
+            return Response(payload)
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(_runner["http"].client, "HTTPSConnection", Connection)
+    run = GitHubActionsClient("test-read-token").get_run(12345)
+    assert run.head_sha == COMMIT
+    assert [request[1] for request in requests] == [
+        "/repos/Beykus-Y/Jarvis-Core/actions/runs/12345",
+        "/repos/Beykus-Y/Jarvis-Core/actions/runs/12345/jobs?filter=latest&per_page=100",
+        "/repos/Beykus-Y/Jarvis-Core/actions/runs/12345",
+    ]
+    assert all(request[0] == "GET" for request in requests)
+    assert all(request[2]["Authorization"] == "Bearer test-read-token" for request in requests)
 
 
 def test_rejects_digest_tampering_and_unknown_files(signed_stage):
-    verifier, release_dir, _ = signed_stage
+    verifier, release_dir, _, _ = signed_stage
     artifact = release_dir / "jarvis_core.whl"
     release_dir.chmod(0o700)
     artifact.chmod(0o600)
@@ -109,7 +242,7 @@ def test_rejects_digest_tampering_and_unknown_files(signed_stage):
 
 
 def test_rejects_symlink_and_bad_stage_id(signed_stage, tmp_path: Path):
-    verifier, release_dir, paths = signed_stage
+    verifier, release_dir, paths, _ = signed_stage
     release_dir.chmod(0o700)
     (release_dir / "manifest-link").symlink_to(release_dir / MANIFEST_NAME)
     release_dir.chmod(0o500)
@@ -201,8 +334,80 @@ class FixtureTarget:
         return True
 
 
+class SQLiteTransactionTarget(FixtureTarget):
+    """Disposable file-level integration fixture, not a Jarvis/systemd service."""
+
+    def __init__(self, root: Path, *, fail_health: bool = False):
+        super().__init__(root, fail_health=fail_health)
+        self.db_path = root / "control.sqlite"
+        self.key_path = root / "owner-key.fixture"
+        self.config_path = root / "service.env.fixture"
+        self.backup_root = root / "backups"
+        self.outbox_root = root / "update-outbox"
+        self.backup_root.mkdir(mode=0o700)
+        self.outbox_root.mkdir(mode=0o700)
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("CREATE TABLE fixture_state (value TEXT NOT NULL)")
+            db.execute("INSERT INTO fixture_state VALUES ('before')")
+            db.execute("PRAGMA user_version = 4")
+        self.key_path.write_bytes(b"test-only-private-key-copy")
+        self.config_path.write_bytes(b"MODE=test-only\n")
+        self.db_path.chmod(0o600)
+        self.key_path.chmod(0o600)
+        self.config_path.chmod(0o600)
+
+    def backup(self):
+        self.events.append("backup")
+        backup_dir = self.backup_root / "backup-1"
+        backup_dir.mkdir(mode=0o700)
+        with sqlite3.connect(self.db_path) as source, sqlite3.connect(backup_dir / "control.sqlite") as dest:
+            source.backup(dest)
+        shutil.copyfile(self.key_path, backup_dir / "owner-key.fixture")
+        shutil.copyfile(self.config_path, backup_dir / "service.env.fixture")
+        for item in backup_dir.iterdir():
+            item.chmod(0o600)
+        self.backups.append("backup-1")
+        return "backup-1"
+
+    def migrate(self, release):
+        self.events.append("migrate")
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("PRAGMA user_version = 5")
+        return True
+
+    def health_check_under_fence(self):
+        self.events.append("health_fenced")
+        if self.fail_health:
+            self.key_path.write_bytes(b"test-only-changed-key")
+            self.config_path.write_bytes(b"MODE=changed\n")
+        with sqlite3.connect(self.db_path) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+        valid = version == 5 and integrity == "ok" and self.key_path.exists() and self.config_path.exists()
+        return HealthReport(valid, valid, valid, valid, valid, True, not self.fail_health)
+
+    def restore_backup(self, backup_id):
+        self.events.append("restore_backup")
+        backup_dir = self.backup_root / backup_id
+        with sqlite3.connect(backup_dir / "control.sqlite") as source, sqlite3.connect(self.db_path) as dest:
+            source.backup(dest)
+        shutil.copyfile(backup_dir / "owner-key.fixture", self.key_path)
+        shutil.copyfile(backup_dir / "service.env.fixture", self.config_path)
+        self.restored.append(backup_id)
+        return True
+
+    def enqueue_update_event(self, release, status):
+        self.events.append(f"outbox:{status}")
+        path = self.outbox_root / f"{release.commit}-{status}.json"
+        with path.open("xb") as handle:
+            handle.write(canonical({"commit": release.commit, "status": status}))
+            handle.flush()
+            os.fsync(handle.fileno())
+        return True
+
+
 def test_fake_transaction_orders_fence_backup_switch_health_outbox(signed_stage):
-    verifier, _, paths = signed_stage
+    verifier, _, paths, _ = signed_stage
     release = verifier.verify("fixture-001")
     target_root = paths.approval_state_root.parent / "fake-target"
     target_root.mkdir(mode=0o700)
@@ -226,8 +431,46 @@ def test_fake_transaction_orders_fence_backup_switch_health_outbox(signed_stage)
     ]
 
 
+def test_sqlite_file_transaction_success_keeps_key_config_and_external_event(signed_stage):
+    verifier, _, paths, _ = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / "sqlite-success"
+    target_root.mkdir(mode=0o700)
+    target = SQLiteTransactionTarget(target_root)
+    result = UpdateCoordinator(ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())).apply_to_fake_target(
+        release, target
+    )
+    with sqlite3.connect(target.db_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert target.key_path.read_bytes() == b"test-only-private-key-copy"
+    assert target.config_path.read_bytes() == b"MODE=test-only\n"
+    event = target.outbox_root / f"{COMMIT}-succeeded.json"
+    assert json.loads(event.read_text()) == {"commit": COMMIT, "status": "succeeded"}
+    assert result.status == "succeeded" and target.fenced is False
+
+
+def test_sqlite_file_transaction_rolls_back_db_key_and_config_under_fence(signed_stage):
+    verifier, _, paths, _ = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / "sqlite-rollback"
+    target_root.mkdir(mode=0o700)
+    target = SQLiteTransactionTarget(target_root, fail_health=True)
+    result = UpdateCoordinator(ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())).apply_to_fake_target(
+        release, target
+    )
+    with sqlite3.connect(target.db_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert target.key_path.read_bytes() == b"test-only-private-key-copy"
+    assert target.config_path.read_bytes() == b"MODE=test-only\n"
+    event = target.outbox_root / f"{COMMIT}-rolled_back.json"
+    assert json.loads(event.read_text()) == {"commit": COMMIT, "status": "rolled_back"}
+    assert result.status == "rolled_back" and target.fenced is False
+
+
 def test_drain_timeout_does_not_stop_jobs_or_restore_backup(signed_stage):
-    verifier, _, paths = signed_stage
+    verifier, _, paths, _ = signed_stage
     release = verifier.verify("fixture-001")
     target_root = paths.approval_state_root.parent / "fake-timeout"
     target_root.mkdir(mode=0o700)
@@ -242,7 +485,7 @@ def test_drain_timeout_does_not_stop_jobs_or_restore_backup(signed_stage):
 
 
 def test_replay_ticket_is_consumed_once(signed_stage):
-    _, _, paths = signed_stage
+    _, _, paths, _ = signed_stage
     ledger = ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())
     consumed_at = NOW.isoformat().replace("+00:00", "Z")
     ledger.consume("approval-fixture-0001", consumed_at=consumed_at)
@@ -251,7 +494,7 @@ def test_replay_ticket_is_consumed_once(signed_stage):
 
 
 def test_unknown_fence_state_stops_for_manual_recovery(signed_stage):
-    verifier, _, paths = signed_stage
+    verifier, _, paths, _ = signed_stage
     release = verifier.verify("fixture-001")
     target_root = paths.approval_state_root.parent / "fake-unknown-fence"
     target_root.mkdir(mode=0o700)
@@ -266,7 +509,7 @@ def test_unknown_fence_state_stops_for_manual_recovery(signed_stage):
 
 
 def test_failure_while_fenced_rolls_back_before_reopening(signed_stage):
-    verifier, _, paths = signed_stage
+    verifier, _, paths, _ = signed_stage
     release = verifier.verify("fixture-001")
     target_root = paths.approval_state_root.parent / "fake-health-fail"
     target_root.mkdir(mode=0o700)

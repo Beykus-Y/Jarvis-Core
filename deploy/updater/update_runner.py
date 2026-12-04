@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -29,6 +30,10 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 REPOSITORY = "Beykus-Y/Jarvis-Core"
+GITHUB_API_HOST = "api.github.com"
+CI_WORKFLOW_NAME = "CI"
+REQUIRED_CI_JOBS = frozenset({"test (3.10)", "test (3.12)"})
+MAX_GITHUB_RESPONSE_BYTES = 1024 * 1024
 MANIFEST_NAME = "release-manifest.json"
 MANIFEST_SIGNATURE_NAME = "release-manifest.sig"
 APPROVAL_NAME = "approval-ticket.json"
@@ -60,6 +65,151 @@ class RunnerPaths:
     expected_stage_uid: int
     approval_state_root: Path
     update_outbox_root: Path
+    github_actions_token: Path
+
+
+@dataclass(frozen=True)
+class CIJob:
+    name: str
+    status: str
+    conclusion: str | None
+
+
+@dataclass(frozen=True)
+class CIRun:
+    run_id: int
+    repository: str
+    workflow_name: str
+    head_sha: str
+    status: str
+    conclusion: str | None
+    attempt: int
+    jobs: tuple[CIJob, ...]
+
+
+class CIClient(Protocol):
+    def get_run(self, run_id: int) -> CIRun: ...
+
+
+class GitHubActionsClient:
+    """Read one fixed-repository Actions run over HTTPS; never follows redirects."""
+
+    def __init__(self, token: str, *, timeout_seconds: float = 10) -> None:
+        if not token or len(token) > 512 or "\n" in token or "\r" in token:
+            raise UpdateVerificationError("GitHub read token is invalid")
+        self.token = token
+        self.timeout_seconds = timeout_seconds
+
+    def _get_json(self, path: str) -> dict[str, Any]:
+        if not path.startswith(f"/repos/{REPOSITORY}/actions/runs/") or ".." in path:
+            raise UpdateVerificationError("GitHub API path is outside the fixed Actions endpoint")
+        connection = http.client.HTTPSConnection(GITHUB_API_HOST, timeout=self.timeout_seconds)
+        try:
+            connection.request(
+                "GET",
+                path,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {self.token}",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "jarvis-core-local-update-verifier",
+                },
+            )
+            response = connection.getresponse()
+            if response.status != 200:
+                raise UpdateVerificationError(f"GitHub Actions API returned HTTP {response.status}")
+            raw = response.read(MAX_GITHUB_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_GITHUB_RESPONSE_BYTES:
+                raise UpdateVerificationError("GitHub Actions API response exceeds its size limit")
+            return _decode_object(raw, label="GitHub Actions response")
+        except (OSError, http.client.HTTPException) as exc:
+            raise UpdateVerificationError("GitHub Actions run could not be verified") from exc
+        finally:
+            connection.close()
+
+    def get_run(self, run_id: int) -> CIRun:
+        if type(run_id) is not int or run_id <= 0:
+            raise UpdateVerificationError("CI run id is invalid")
+        base = f"/repos/{REPOSITORY}/actions/runs/{run_id}"
+        run = self._get_json(base)
+        if type(run.get("id")) is not int or run["id"] != run_id:
+            raise UpdateVerificationError("GitHub Actions returned a different run id")
+        repo = run.get("repository")
+        if not isinstance(repo, dict) or repo.get("full_name") != REPOSITORY:
+            raise UpdateVerificationError("CI run repository does not match the fixed repository")
+        workflow = run.get("name")
+        sha = run.get("head_sha")
+        status = run.get("status")
+        conclusion = run.get("conclusion")
+        if not all(isinstance(item, str) for item in (workflow, sha, status)):
+            raise UpdateVerificationError("CI run response is incomplete")
+        if conclusion is not None and not isinstance(conclusion, str):
+            raise UpdateVerificationError("CI run conclusion is malformed")
+        attempt = run.get("run_attempt")
+        if type(attempt) is not int or attempt <= 0:
+            raise UpdateVerificationError("CI run attempt is missing or invalid")
+        jobs_response = self._get_json(f"{base}/jobs?filter=latest&per_page=100")
+        jobs_raw = jobs_response.get("jobs")
+        total_count = jobs_response.get("total_count")
+        if (
+            not isinstance(jobs_raw, list)
+            or type(total_count) is not int
+            or total_count > 100
+            or total_count != len(jobs_raw)
+        ):
+            raise UpdateVerificationError("CI job response is incomplete or oversized")
+        jobs: list[CIJob] = []
+        for item in jobs_raw:
+            if not isinstance(item, dict):
+                raise UpdateVerificationError("CI job response contains an invalid item")
+            name, job_status, job_conclusion = item.get("name"), item.get("status"), item.get("conclusion")
+            if not isinstance(name, str) or not isinstance(job_status, str):
+                raise UpdateVerificationError("CI job response is incomplete")
+            if job_conclusion is not None and not isinstance(job_conclusion, str):
+                raise UpdateVerificationError("CI job conclusion is malformed")
+            jobs.append(CIJob(name, job_status, job_conclusion))
+        after_jobs = self._get_json(base)
+        after_repository = after_jobs.get("repository")
+        if (
+            type(after_jobs.get("id")) is not int
+            or after_jobs["id"] != run_id
+            or not isinstance(after_repository, dict)
+            or after_repository.get("full_name") != REPOSITORY
+            or after_jobs.get("name") != workflow
+            or after_jobs.get("run_attempt") != attempt
+            or after_jobs.get("head_sha") != sha
+            or after_jobs.get("status") != status
+            or after_jobs.get("conclusion") != conclusion
+        ):
+            raise UpdateVerificationError("CI run changed while its jobs were being verified")
+        return CIRun(run_id, repo["full_name"], workflow, sha, status, conclusion, attempt, tuple(jobs))
+
+
+def validate_ci_run(run: CIRun, *, expected_run_id: int, expected_sha: str) -> None:
+    if run.run_id != expected_run_id:
+        raise UpdateVerificationError("CI run id does not match the signed manifest")
+    if run.repository != REPOSITORY or run.workflow_name != CI_WORKFLOW_NAME:
+        raise UpdateVerificationError("CI run is not from the fixed repository CI workflow")
+    if run.head_sha != expected_sha:
+        raise UpdateVerificationError("CI run commit does not match the signed release commit")
+    if type(run.attempt) is not int or run.attempt <= 0:
+        raise UpdateVerificationError("CI run attempt is invalid")
+    if run.status != "completed":
+        raise UpdateVerificationError("CI run is pending and cannot authorize verification")
+    if run.conclusion != "success":
+        raise UpdateVerificationError("CI run did not succeed")
+    jobs_by_name: dict[str, CIJob] = {}
+    for job in run.jobs:
+        if job.name in jobs_by_name:
+            raise UpdateVerificationError("CI run contains duplicate job names")
+        jobs_by_name[job.name] = job
+    missing = REQUIRED_CI_JOBS - jobs_by_name.keys()
+    if missing:
+        raise UpdateVerificationError("CI run is missing a required Python test job")
+    for name in REQUIRED_CI_JOBS:
+        job = jobs_by_name[name]
+        if job.status != "completed" or job.conclusion != "success":
+            raise UpdateVerificationError("a required Python CI job is pending, failed, or skipped")
 
 
 @dataclass(frozen=True)
@@ -74,6 +224,7 @@ class VerifiedRelease:
     manifest: dict[str, Any]
     approval: dict[str, Any]
     artifact_path: Path
+    ci_run: CIRun
 
 
 def _reject_json_constant(value: str) -> None:
@@ -354,9 +505,35 @@ def _validate_approval(
 
 
 class ReleaseVerifier:
-    def __init__(self, paths: RunnerPaths, *, clock: Callable[[], datetime] | None = None) -> None:
+    def __init__(
+        self,
+        paths: RunnerPaths,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        ci_client: CIClient | None = None,
+    ) -> None:
         self.paths = paths
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.ci_client = ci_client
+
+    def _ci_client(self) -> CIClient:
+        if self.ci_client is not None:
+            return self.ci_client
+        _check_directory_chain(self.paths.github_actions_token.parent, owner_uid=self.paths.expected_root_uid)
+        token_bytes = _read_regular(
+            self.paths.github_actions_token,
+            owner_uid=self.paths.expected_root_uid,
+            max_bytes=513,
+        )
+        try:
+            token = token_bytes.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise UpdateVerificationError("GitHub read token is not valid ASCII") from exc
+        if token.endswith("\n"):
+            token = token[:-1]
+        if "\n" in token or "\r" in token:
+            raise UpdateVerificationError("GitHub read token file must contain one token")
+        return GitHubActionsClient(token)
 
     def verify(self, stage_id: str) -> VerifiedRelease:
         if not isinstance(stage_id, str) or not STAGE_ID_RE.fullmatch(stage_id):
@@ -409,6 +586,9 @@ class ReleaseVerifier:
             artifact_hash=artifact_hash,
             now=self.clock(),
         )
+        ci_run_id = manifest["attestations"]["ci"]["run_id"]
+        ci_run = self._ci_client().get_run(ci_run_id)
+        validate_ci_run(ci_run, expected_run_id=ci_run_id, expected_sha=commit)
         return VerifiedRelease(
             stage_id,
             commit,
@@ -420,6 +600,7 @@ class ReleaseVerifier:
             manifest,
             approval,
             artifact_path,
+            ci_run,
         )
 
 
@@ -680,6 +861,7 @@ def _cli_paths() -> RunnerPaths:
         stage_uid,
         Path("/var/lib/jarvis-core-updater/state"),
         Path("/var/lib/jarvis-core-updater/update-outbox"),
+        Path("/etc/jarvis-core-updater/github-actions-read-token"),
     )
 
 
@@ -702,6 +884,22 @@ def main(argv: list[str] | None = None) -> int:
                 "artifact_sha256": verified.artifact_sha256,
                 "approval_id": verified.approval_id,
                 "approval_expires_at": verified.approval_expires_at,
+                "ci": {
+                    "repository": verified.ci_run.repository,
+                    "workflow": verified.ci_run.workflow_name,
+                    "run_id": verified.ci_run.run_id,
+                    "attempt": verified.ci_run.attempt,
+                    "head_sha": verified.ci_run.head_sha,
+                    "conclusion": verified.ci_run.conclusion,
+                    "required_jobs": [
+                        {
+                            "name": name,
+                            "status": next(job.status for job in verified.ci_run.jobs if job.name == name),
+                            "conclusion": next(job.conclusion for job in verified.ci_run.jobs if job.name == name),
+                        }
+                        for name in sorted(REQUIRED_CI_JOBS)
+                    ],
+                },
             },
             sort_keys=True,
         )
