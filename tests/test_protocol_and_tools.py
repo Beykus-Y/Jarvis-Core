@@ -96,14 +96,15 @@ async def test_modern_client_tools_lifecycle(server):
         update_plan = (
             await client.call_tool(
                 "prepare_update",
-                {"commit": "c00413a50c01d18a495e82ae227bae3f81212faa"},
+                {"commit": "a" * 40},
             )
         ).structured_content
         assert update_plan["status"] == "blocked"
         assert update_plan["ready_to_apply"] is False
         assert update_plan["apply"]["implemented"] is False
-        assert update_plan["evidence"]["unknown"]
-        rejected_plan = (await client.call_tool("prepare_update", {"commit": "a" * 40})).structured_content
+        assert update_plan["manifest"]["state"] == "missing"
+        assert update_plan["verified"]["ci"] == "not_performed"
+        rejected_plan = (await client.call_tool("prepare_update", {"commit": "DEV"})).structured_content
         assert rejected_plan["status"] == "rejected"
         preflight = (
             await client.call_tool(
