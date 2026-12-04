@@ -38,10 +38,12 @@ down-migration; rollback restores the backup.
 
 ```bash
 sudo -u jarvis-core env HOME=/var/lib/jarvis-core/home \
-  /opt/jarvis-core/.venv/bin/jarvis-core info
-sudo -u jarvis-core env HOME=/var/lib/jarvis-core/home \
   /opt/jarvis-core/.venv/bin/jarvis-core init-db --data-dir /var/lib/jarvis-core
 ```
+
+The service environment (including OAuth/public URL) is loaded by systemd from
+`/etc/jarvis-core/jarvis.env`; do not print that file because it contains the
+owner password hash.
 
 Confirm:
 - `auth_mode=oauth`;
