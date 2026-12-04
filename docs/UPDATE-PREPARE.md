@@ -81,6 +81,13 @@ offline воспроизведения установки. External `candidate-e
 Текущий wheel-only inbox не подключён к этому новому Actions artifact, и
 owner-signing/staging этого tar.zst остаётся отдельным шагом. Никакие ключи,
 credentials, panel host или deploy в package workflow не задействуются.
+Новая job `bundle-install-acceptance` после `package-candidate` скачивает
+именно опубликованный tar.zst этого же CI run, сверяет commit/run/attempt и
+SHA-256 из candidate evidence, затем во временном root проходит через
+`ReleaseVerifier` и `ZstdReleaseInstaller` и запускает установленный CLI.
+Ed25519-ключ и CI-ответ для этого теста создаются как ephemeral fixtures;
+проверка доказывает формат/хеш/подпись/установку/запуск распакованного bundle,
+но не является owner approval или независимой CI-аттестацией релиза.
 | Итоговое событие | Runtime знает нативный `update.terminal` и стабильный `eventId`; доставка умеет дедупликацию с оговорённым at-least-once crash window. #15 пишет immutable записи как `root:jarvis-control 0440` в `root:jarvis-control 0750`; reader #17 требует ту же выделенную группу и только чтение. | UID/GID/mode контракт согласован кодом и fixture-тестами; предыдущие GitHub-hosted systemd attempts на #17 завершались ошибкой, новый exact-head run должен подтвердить combined результат. На host права не менялись. |
 
 Для будущих обновлений узкий SSH-free транспорт может быть private release
