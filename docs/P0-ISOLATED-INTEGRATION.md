@@ -53,7 +53,11 @@ in-process. For the configured root-owned updater outbox, the `jarvis-core`
 service needs read/traverse access through a dedicated shared group (for
 example, directory `root:jarvis-core` mode `0750` and records mode `0440`),
 with no group/other write access. The service remains read-only to that outbox.
-This candidate did not create host groups, directories, or permissions.
+The current #15 writer creates files as mode `0400`; if it runs as root, that
+is not readable by the service group. The updater owner must align file mode
+or ACL before runtime import can work on a host. This candidate did not create
+host groups, directories, ACLs, or permissions and fails closed when the
+service cannot read a record.
 
 Event IDs are stable hashes of the update ID. The app database uses that ID as
 its event-occurrence key. A separate service-owned

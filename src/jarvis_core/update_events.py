@@ -1,8 +1,8 @@
 """Strict reader and dedupe state for local updater terminal outcomes.
 
-The only source is ``<data_dir>/update-outbox``. That fixed directory is
-outside the application SQLite database snapshot. The runtime never creates
-it and never accepts an MCP supplied path.
+The only source is ``/var/lib/jarvis-core-updater/update-outbox``. That fixed
+directory is outside the application SQLite database snapshot. The runtime
+never creates it and never accepts an MCP supplied path.
 """
 
 from __future__ import annotations
@@ -153,9 +153,9 @@ def _decode_object(raw: bytes) -> dict[str, Any]:
     return decoded
 
 
-def read_update_outbox(outbox_root: Path | None = None) -> list[dict[str, Any]]:
+def read_update_outbox() -> list[dict[str, Any]]:
     """Read a bounded set of immutable records from the one fixed local path."""
-    root = Path(outbox_root) if outbox_root is not None else UPDATE_OUTBOX_ROOT
+    root = UPDATE_OUTBOX_ROOT
     parent = root.parent
     try:
         parent_info = os.lstat(parent)

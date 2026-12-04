@@ -18,7 +18,6 @@ from .secrets import SecretBox
 from .tasks import TaskService
 from .update_events import (
     UPDATE_DELIVERY_LEDGER_NAME,
-    UPDATE_OUTBOX_ROOT,
     UpdateDeliveryLedger,
     UpdateOutcomeError,
     read_update_outbox,
@@ -122,7 +121,7 @@ class JarvisRuntime:
         if state["mode"] != "normal" or not self._db_open or self.db._read_only:
             return 0
         try:
-            outcomes = await asyncio.to_thread(read_update_outbox, UPDATE_OUTBOX_ROOT)
+            outcomes = await asyncio.to_thread(read_update_outbox)
         except (OSError, UpdateOutcomeError):
             logger.warning("Local update outcome outbox is unavailable or invalid")
             return 0
