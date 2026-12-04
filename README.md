@@ -5,8 +5,9 @@
 распределении задач, повторных попытках и качестве принимает оркестратор; Jarvis
 Core отвечает за изоляцию, запуск процессов, ресурсы, результаты, метрики и
 нативные MCP Events. Текущая версия — **0.2**: OpenCode CLI, независимый
-supervisor, OAuth 2.1, публичный HTTPS endpoint за reverse proxy и готовые
-конфигурации для ручного развёртывания.
+control supervisor + отдельный executor worker под `jarvis-exec`, OAuth 2.1,
+публичный HTTPS endpoint за reverse proxy и готовые конфигурации для ручного
+развёртывания.
 
 ## Что уже работает
 
@@ -43,10 +44,14 @@ MCP Events:
 - восстановление незавершённых задач, outbox-событий и доставок после рестарта;
 - `ExecutorAdapter`/`ExecutorRegistry` для безопасной симуляции и отдельный
   `OpenCodeAdapter` с несколькими разрешёнными provider/model;
-- независимый процессный supervisor: MCP только ставит задачу в SQLite,
-  агент продолжает работу при разрыве HTTP/Dots;
+- независимый control supervisor: MCP только ставит задачу в SQLite, а
+  исполнитель работает отдельным процессом под UID `jarvis-exec`;
+- агент не имеет доступа к SQLite, `secrets.key`, control env и OAuth-данным
+  control-слоя; worker получает только task spec/worktree/свои credentials;
 - изолированные git worktree, heartbeat, timeout, отмена дерева процессов,
-  сохранение stdout/stderr и восстановление после падения supervisor;
+  сохранение stdout/stderr и восстановление после падения control supervisor;
+- общий бюджет `jarvisworkers.slice`: 2 CPU / 2 GiB для старых и новых
+  исполнителей, без отдельного лимита на агента;
 - структурированные технические метрики запуска через MCP (токены, стоимость,
   CPU/RAM peak, диск, exit code, stop reason, стабильные task/run/session ID).
 
@@ -116,9 +121,10 @@ SQLite и ключ шифрования webhook-секретов создают�
 Публичный домен: `https://jarvis.beykus.fun`.
 Публичный MCP endpoint: `https://jarvis.beykus.fun/mcp`.
 Локальный bind: `127.0.0.1:8765`; TLS и публикация — только через Nginx.
-MCP-сервис и supervisor — отдельные systemd-процессы. Supervisor запускается
-только после ручной установки и настройки OpenCode CLI под пользователем
-`jarvis-core`.
+MCP-сервис и control supervisor работают под `jarvis-core`; OpenCode
+исполняется отдельным worker-сервисом под `jarvis-exec`, который не имеет
+доступа к `/var/lib/jarvis-core`, `secrets.key` и control env. OpenCode
+устанавливается и авторизуется только под `jarvis-exec` в его HOME.
 
 Production-конфигурация:
 
@@ -139,6 +145,8 @@ export JARVIS_AGENT_MEMORY_LIMIT_MB=2048
 .venv/bin/jarvis-core serve --host 127.0.0.1 --port 8765
 # отдельный процесс/сервис:
 .venv/bin/jarvis-core supervisor --data-dir /var/lib/jarvis-core
+# отдельный executor-процесс/сервис:
+.venv/bin/jarvis-core agent-worker --worker-root /var/lib/jarvis-worker
 ```
 
 `JARVIS_OAUTH_PASSWORD_HASH` генерируется командой `jarvis-core hash-password`.
@@ -184,7 +192,10 @@ authorization response совпадает с этим значением.
 - [deploy/nginx/jarvis.beykus.fun.conf.example](deploy/nginx/jarvis.beykus.fun.conf.example)
 - [deploy/systemd/jarvis-core.service.example](deploy/systemd/jarvis-core.service.example)
 - [deploy/systemd/jarvis-core-supervisor.service.example](deploy/systemd/jarvis-core-supervisor.service.example)
+- [deploy/systemd/jarvis-core-worker.service.example](deploy/systemd/jarvis-core-worker.service.example)
+- [deploy/systemd/jarvisworkers.slice.example](deploy/systemd/jarvisworkers.slice.example)
 - [deploy/systemd/jarvis-core.env.example](deploy/systemd/jarvis-core.env.example)
+- [deploy/systemd/jarvis-worker.env.example](deploy/systemd/jarvis-worker.env.example)
 - [deploy/README.md](deploy/README.md) — пошаговое ручное развёртывание
 - [deploy/UPGRADE-0.2.md](deploy/UPGRADE-0.2.md) — backup/rollback и порядок обновления
 
@@ -311,7 +322,7 @@ HMAC-SHA256(
 Текущий результат (2026-12-04):
 
 ```text
-56 passed in 36s
+60 passed in 38s
 ruff: All checks passed!
 ```
 
@@ -351,15 +362,21 @@ OAuth-клиентом MCP SDK.
   профиле владелец один.
 - Worktree и артефакты задач сохраняются для разбора; автоматическая очистка
   старых worktree/логов — задача следующего этапа.
-- MCP-сервис и supervisor используют одну SQLite-базу; несколько независимых
-  supervisor-реплик пока не поддерживаются.
+- MCP и control supervisor используют одну SQLite-базу и один UID; worker —
+  отдельный UID с файловым spool. Несколько независимых control-реплик пока не
+  поддерживаются.
+- Worker и control используют общий `jarvisworkers.slice`; нельзя добавлять
+  второй независимый бюджет 2 CPU / 2 GiB.
 - Webhook-доставка at-least-once: при аварии между отправкой и подтверждением
   возможна повторная отправка с тем же `eventId`; получатель дедуплицирует по
   `webhook-id`/`eventId`.
 - Supervisor не повторяет задачу автоматически, если исход неизвестен; такая
   задача помечается `interrupted`.
-- Лимиты провайдеров не объединяются; если OpenCode CLI не отдаёт квоты,
-  значение помечается `unknown`, а не нулём.
+- Лимиты провайдеров не объединяются. OpenCode 2.4.4 отдаёт
+  `api --standalone GET /api/experimental/usage/limits`; worker сохраняет
+  raw-ответы до/после задачи, отсутствующие поля остаются unknown.
+- Cache read/write токены сохраняются раздельно; JSONL парсится потоково по
+  всему файлу, ограничивается только текст summary.
 - Нет replay/cursor-истории для подписок: `cursor` всегда `null`.
 - Нет polling/streaming режимов MCP Events — только webhook.
 - В 0.2 включён только OpenCode; Codex/Antigravity/Alibaba остаются будущими
@@ -377,8 +394,9 @@ OAuth-клиентом MCP SDK.
 
 Кратко; подробно — [docs/roadmap.md](docs/roadmap.md).
 
-1. **0.2 — выполнено.** OpenCode CLI, независимый supervisor, реальные MCP
-   инструменты, lifecycle-события, worktree-изоляция, общий ресурсный бюджет.
+1. **0.2 — выполнено.** OpenCode CLI, control supervisor + отдельный
+   executor worker под `jarvis-exec`, реальные MCP инструменты,
+   lifecycle-события, worktree-изоляция, общий ресурсный бюджет.
 2. **0.3 — дополнительные исполнители и операции.** Codex CLI, официальный
    Antigravity interface, Alibaba Model Studio API; аудит, multi-tenant,
    очистка старых worktree/артефактов.

@@ -503,11 +503,20 @@ def test_public_url_requires_oauth(settings):
         replace(settings, public_base_url="https://jarvis.beykus.fun", auth_mode="none")
     with pytest.raises(Exception, match="HTTPS"):
         replace(settings, public_base_url="http://jarvis.beykus.fun", auth_mode="none")
+    with pytest.raises(Exception, match="UID isolation"):
+        replace(
+            settings,
+            public_base_url="https://jarvis.beykus.fun",
+            auth_mode="oauth",
+            oauth_password_hash=hash_password(OWNER_PASSWORD),
+        )
     production = replace(
         settings,
         public_base_url="https://jarvis.beykus.fun",
         auth_mode="oauth",
         oauth_password_hash=hash_password(OWNER_PASSWORD),
+        worker_root=settings.data_dir / "worker",
+        executor_user="jarvis-exec",
     )
     assert production.public_mcp_url == "https://jarvis.beykus.fun/mcp"
     assert production.public_origin == "https://jarvis.beykus.fun"
@@ -516,7 +525,12 @@ def test_public_url_requires_oauth(settings):
 
 @pytest.mark.asyncio
 async def test_production_host_header_and_public_metadata(oauth_settings, server_factory):
-    production = replace(oauth_settings, public_base_url="https://jarvis.beykus.fun")
+    production = replace(
+        oauth_settings,
+        public_base_url="https://jarvis.beykus.fun",
+        worker_root=oauth_settings.data_dir / "worker",
+        executor_user="jarvis-exec",
+    )
     server = server_factory(production)
     public_host_headers = {"Host": "jarvis.beykus.fun"}
     async with httpx2.AsyncClient() as http:

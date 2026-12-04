@@ -2,9 +2,10 @@
 # NOT installed by the project. Install manually after review.
 #
 # It runs separately from jarvis-core.service so an MCP restart cannot kill
-# running agents. The 2 CPU / 2 GiB limits below are total for the whole
-# supervisor cgroup, not per task; task concurrency is controlled separately
-# by JARVIS_AGENT_MAX_CONCURRENCY (initial value: 1).
+# running agents. This unit only owns the control plane (SQLite, events,
+# worktree/spec preparation). Isolated OpenCode execution runs in
+# jarvis-core-worker.service as jarvis-exec. The shared 2 CPU / 2 GiB budget
+# lives in jarvisworkers.slice, not here and not per task.
 #
 # Target: /etc/systemd/system/jarvis-core-supervisor.service
 
@@ -17,20 +18,21 @@ Wants=network-online.target
 Type=simple
 User=jarvis-core
 Group=jarvis-core
-WorkingDirectory=/opt/jarvis-core
+SupplementaryGroups=jarvis-worker
+WorkingDirectory=/opt/jarvis-core-current
 EnvironmentFile=/etc/jarvis-core/jarvis.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=HOME=/var/lib/jarvis-core/home
-ExecStart=/opt/jarvis-core/.venv/bin/jarvis-core supervisor --data-dir /var/lib/jarvis-core
+ExecStart=/opt/jarvis-core-current/.venv/bin/jarvis-core supervisor --data-dir /var/lib/jarvis-core
 Restart=always
 RestartSec=5
 TimeoutStopSec=40
 KillSignal=SIGTERM
 KillMode=control-group
 
-# Total resource budget for all agents. Do not add per-task copies of these.
-MemoryMax=2G
-CPUQuota=200%
+# Control-plane budget only. Agent execution budget is in jarvisworkers.slice.
+MemoryMax=512M
+CPUQuota=50%
 TasksMax=256
 LimitNOFILE=8192
 LimitCORE=0
@@ -53,13 +55,13 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 RemoveIPC=true
-UMask=0077
+UMask=0007
 CapabilityBoundingSet=
 AmbientCapabilities=
 
 StateDirectory=jarvis-core
 StateDirectoryMode=0700
-ReadWritePaths=/var/lib/jarvis-core
+ReadWritePaths=/var/lib/jarvis-core /var/lib/jarvis-worker
 
 StandardOutput=journal
 StandardError=journal

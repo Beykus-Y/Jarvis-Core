@@ -20,14 +20,21 @@ Google Sheets/Google API в Jarvis Core не входят.
 - Не добавлять MCP-инструменты для Bash, shell, чтения/записи файлов, запуска
   произвольного кода или управления системой.
 - Не запускать реальные платные задачи без отдельного разрешения владельца.
-- MCP не должен владеть процессом агента: только supervisor запускает OpenCode.
+- MCP не должен владеть процессом агента. Control supervisor только пишет
+  task spec; OpenCode запускает отдельный worker под UID `jarvis-exec`.
 - TaskService симуляции принимает только executor с `real_ai_models=False`,
   `arbitrary_shell=False`, `arbitrary_file_access=False`,
   `outbound_network=False`.
 - Реальный executor не принимает путь/команду/SSH/произвольный CLI-флаг:
   только allowlisted project name и точный provider/model.
-- Ресурсный лимит 2 CPU/2 GiB — общий cgroup supervisor, не на задачу.
-- Провайдерские квоты разных провайдеров/подписок не объединять.
+- Control data `/var/lib/jarvis-core` (SQLite/secrets/OAuth env) должна быть
+  недоступна worker UID; worker env — отдельный файл без control secrets.
+- Ресурсный лимит 2 CPU/2 GiB — общий `jarvisworkers.slice`, не на задачу и не
+  на каждый worker-сервис.
+- Провайдерские квоты разных провайдеров/подписок не объединять; сохранять
+  raw-ответ OpenCode usage limits до/после.
+- Cache read/write токены хранить раздельно; JSONL разбирать потоково, не
+  обрезать метрики вместе с summary.
 - При неизвестном исходе процесса не делать автоматический retry; статус
   `interrupted`.
 - Не читать и не экспортировать существующие учётные данные.
@@ -86,13 +93,14 @@ src/jarvis_core/
   webhooks.py      SSRF, Standard Webhooks, доставка
   auth.py          scrypt, OAuth provider, login page, tokens
   executors/       ExecutorAdapter + explicit registry + safe simulation
-  agents/          real task queue, OpenCode adapter, supervisor, resources,
-                   worktrees, metrics, MCP tools
+  agents/          real task queue, OpenCode adapter, control supervisor,
+                   isolated UID worker, spool protocol, resources, worktrees,
+                   metrics, MCP tools
   secrets.py       AES-256-GCM
   capabilities.py  events capability + OAuth discovery metadata
   protocol.py      Pydantic-модели events/*
   config.py        localhost, public URL, auth scopes/lifetimes
-  cli.py           serve / supervisor / init-db / info / hash-password
+  cli.py           serve / supervisor / agent-worker / init-db / info / hash-password
 tests/             pytest + HTTP/OAuth/webhook сценарии
 docs/              архитектура, MCP Events, безопасность, roadmap
 deploy/            Nginx/systemd/env примеры, не устанавливаются автоматически

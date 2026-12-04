@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import subprocess
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,8 @@ class LaunchSpec:
 class OpenCodeUsage:
     input_tokens: int | None = None
     output_tokens: int | None = None
-    cache_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
     reasoning_tokens: int | None = None
     steps: int | None = None
     cost_usd: float | None = None
@@ -57,70 +59,84 @@ def _sum_optional(left: int | None, right: Any) -> int | None:
     return (left or 0) + value
 
 
-def parse_jsonl_stdout(path: Path, *, tail_bytes: int = 256 * 1024) -> OpenCodeUsage:
-    usage = OpenCodeUsage(errors=[])
-    if not path.exists():
-        return usage
-    text_parts: list[str] = []
+def read_session_id(path: Path, *, head_bytes: int = 64 * 1024) -> str | None:
     try:
         with path.open("rb") as handle:
-            head = handle.read(64 * 1024).decode("utf-8", errors="replace")
-        for line in head.splitlines():
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(event, dict) and isinstance(event.get("sessionID"), str):
-                usage.session_id = event["sessionID"]
-                break
+            head = handle.read(head_bytes).decode("utf-8", errors="replace")
     except OSError:
-        pass
-    try:
-        with path.open("rb") as handle:
-            size = path.stat().st_size
-            handle.seek(max(0, size - tail_bytes))
-            raw = handle.read().decode("utf-8", errors="replace")
-    except OSError:
-        return usage
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+        return None
+    for line in head.splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(event, dict):
-            continue
-        session_id = event.get("sessionID")
-        if isinstance(session_id, str) and not usage.session_id:
-            usage.session_id = session_id
-        event_type = event.get("type")
-        part = event.get("part") if isinstance(event.get("part"), dict) else {}
-        if event_type == "text" and isinstance(part.get("text"), str):
-            text_parts.append(part["text"])
-        elif event_type == "step_finish":
-            usage.steps = (usage.steps or 0) + 1
-            tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
-            usage.input_tokens = _sum_optional(usage.input_tokens, tokens.get("input"))
-            usage.output_tokens = _sum_optional(usage.output_tokens, tokens.get("output"))
-            cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-            usage.cache_tokens = _sum_optional(usage.cache_tokens, cache.get("read"))
-            usage.cache_tokens = _sum_optional(usage.cache_tokens, cache.get("write"))
-            usage.reasoning_tokens = _sum_optional(usage.reasoning_tokens, tokens.get("reasoning"))
-            if isinstance(part.get("cost"), (int, float)):
-                usage.cost_usd = float(usage.cost_usd or 0.0) + float(part["cost"])
-            if isinstance(part.get("reason"), str):
-                usage.provider_stop_reason = part["reason"]
-        elif event_type == "error":
-            error = event.get("error")
-            if isinstance(error, dict):
-                message = error.get("message") or error.get("name")
-            else:
-                message = str(error) if error else None
-            if message:
-                usage.errors.append(str(message)[:1000])
-    summary = "\n".join(part.strip() for part in text_parts if part.strip()).strip()
+        if isinstance(event, dict) and isinstance(event.get("sessionID"), str):
+            return event["sessionID"]
+    return None
+
+
+def parse_jsonl_stdout(
+    path: Path,
+    *,
+    summary_limit: int = 64 * 1024,
+) -> OpenCodeUsage:
+    """Stream the complete JSONL file; only the summary text is bounded."""
+
+    usage = OpenCodeUsage(errors=[])
+    if not path.exists():
+        return usage
+    summary_parts: deque[str] = deque()
+    summary_chars = 0
+    try:
+        with path.open("rb") as handle:
+            for raw_line in handle:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                session_id = event.get("sessionID")
+                if isinstance(session_id, str) and not usage.session_id:
+                    usage.session_id = session_id
+                event_type = event.get("type")
+                part = event.get("part") if isinstance(event.get("part"), dict) else {}
+                if event_type == "text" and isinstance(part.get("text"), str):
+                    text = part["text"]
+                    if len(text) > summary_limit:
+                        text = text[-summary_limit:]
+                    summary_parts.append(text)
+                    summary_chars += len(text)
+                    while summary_chars > summary_limit and summary_parts:
+                        removed = summary_parts.popleft()
+                        summary_chars -= len(removed)
+                elif event_type == "step_finish":
+                    usage.steps = (usage.steps or 0) + 1
+                    tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+                    usage.input_tokens = _sum_optional(usage.input_tokens, tokens.get("input"))
+                    usage.output_tokens = _sum_optional(usage.output_tokens, tokens.get("output"))
+                    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+                    usage.cache_read_tokens = _sum_optional(usage.cache_read_tokens, cache.get("read"))
+                    usage.cache_write_tokens = _sum_optional(usage.cache_write_tokens, cache.get("write"))
+                    usage.reasoning_tokens = _sum_optional(usage.reasoning_tokens, tokens.get("reasoning"))
+                    if isinstance(part.get("cost"), (int, float)):
+                        usage.cost_usd = float(usage.cost_usd or 0.0) + float(part["cost"])
+                    if isinstance(part.get("reason"), str):
+                        usage.provider_stop_reason = part["reason"]
+                elif event_type == "error":
+                    error = event.get("error")
+                    if isinstance(error, dict):
+                        message = error.get("message") or error.get("name")
+                    else:
+                        message = str(error) if error else None
+                    if message:
+                        usage.errors.append(str(message)[:1000])
+    except OSError:
+        return usage
+    summary = "".join(summary_parts).strip()
     usage.summary = summary or None
     return usage
 
@@ -209,7 +225,8 @@ class OpenCodeAdapter:
         output.write_bytes(result.stdout)
         return True
 
-    def session_export_info(self, path: Path) -> dict[str, Any] | None:
+    @staticmethod
+    def session_export_info(path: Path) -> dict[str, Any] | None:
         if not path.exists():
             return None
         try:
@@ -232,7 +249,8 @@ class OpenCodeAdapter:
             "input_tokens": tokens.get("input"),
             "output_tokens": tokens.get("output"),
             "reasoning_tokens": tokens.get("reasoning"),
-            "cache_tokens": (cache.get("read") or 0) + (cache.get("write") or 0) if cache else None,
+            "cache_read_tokens": cache.get("read"),
+            "cache_write_tokens": cache.get("write"),
             "cost_usd": info.get("cost"),
             "outcome": info.get("outcome"),
             "message_count": len(payload.get("messages", [])) if isinstance(payload.get("messages"), list) else None,

@@ -94,6 +94,12 @@ class Settings:
     agent_session_export_timeout_seconds: int = 20
     agent_log_tail_bytes: int = 32 * 1024
     supervisor_poll_seconds: float = 0.5
+    worker_root: Path | None = None
+    executor_user: str | None = None
+    executor_group: str = "jarvis-worker"
+    worker_start_timeout_seconds: int = 30
+    worker_heartbeat_stale_seconds: int = 30
+    worker_poll_seconds: float = 0.5
     callback_verification_ttl_seconds: int = 600
     callback_challenge_ttl_seconds: int = 300
     subscription_default_ttl_seconds: int = 3600
@@ -144,6 +150,16 @@ class Settings:
             raise ConfigurationError("Agent default timeout exceeds the maximum")
         if self.agent_heartbeat_seconds < 1 or self.agent_stale_after_seconds <= self.agent_heartbeat_seconds:
             raise ConfigurationError("Agent heartbeat/stale settings are invalid")
+        if not self.is_loopback_public and (self.worker_root is None or not self.executor_user):
+            raise ConfigurationError(
+                "Public deployment requires JARVIS_WORKER_ROOT and JARVIS_EXECUTOR_USER for UID isolation"
+            )
+        if not self.executor_group:
+            raise ConfigurationError("JARVIS_EXECUTOR_GROUP must not be empty")
+        if self.worker_root is not None:
+            object.__setattr__(self, "worker_root", Path(self.worker_root).expanduser().resolve())
+        if self.worker_start_timeout_seconds < 5 or self.worker_heartbeat_stale_seconds <= 5:
+            raise ConfigurationError("Agent worker timeout/staleness settings are invalid")
         if self.oauth_access_token_ttl_seconds <= 0 or self.oauth_refresh_token_ttl_seconds <= 0:
             raise ConfigurationError("OAuth token lifetimes must be positive")
         if self.max_subscriptions <= 0:
@@ -177,12 +193,24 @@ class Settings:
         return self.projects_root
 
     @property
+    def worker_isolated(self) -> bool:
+        return self.worker_root is not None and bool(self.executor_user)
+
+    @property
     def resolved_worktrees_root(self) -> Path:
-        return self.worktrees_root or (self.data_dir / "agent-worktrees")
+        if self.worktrees_root is not None:
+            return self.worktrees_root
+        if self.worker_root is not None:
+            return self.worker_root / "worktrees"
+        return self.data_dir / "agent-worktrees"
 
     @property
     def resolved_artifacts_root(self) -> Path:
-        return self.artifacts_root or (self.data_dir / "agent-tasks")
+        if self.artifacts_root is not None:
+            return self.artifacts_root
+        if self.worker_root is not None:
+            return self.worker_root / "tasks"
+        return self.data_dir / "agent-tasks"
 
     @property
     def secret_key_path(self) -> Path:
@@ -250,5 +278,11 @@ class Settings:
             agent_cancel_grace_seconds=int(os.environ.get("JARVIS_AGENT_CANCEL_GRACE_SECONDS", 10)),
             agent_export_session=_env_bool("JARVIS_AGENT_EXPORT_SESSION", True),
             supervisor_poll_seconds=float(os.environ.get("JARVIS_SUPERVISOR_POLL_SECONDS", 0.5)),
+            worker_root=Path(os.environ["JARVIS_WORKER_ROOT"]) if os.environ.get("JARVIS_WORKER_ROOT") else None,
+            executor_user=os.environ.get("JARVIS_EXECUTOR_USER"),
+            executor_group=os.environ.get("JARVIS_EXECUTOR_GROUP", "jarvis-worker"),
+            worker_start_timeout_seconds=int(os.environ.get("JARVIS_WORKER_START_TIMEOUT_SECONDS", 30)),
+            worker_heartbeat_stale_seconds=int(os.environ.get("JARVIS_WORKER_HEARTBEAT_STALE_SECONDS", 30)),
+            worker_poll_seconds=float(os.environ.get("JARVIS_WORKER_POLL_SECONDS", 0.5)),
             log_level=os.environ.get("JARVIS_LOG_LEVEL", "INFO").upper(),
         )

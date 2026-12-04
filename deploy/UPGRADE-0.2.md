@@ -1,117 +1,183 @@
-# Safe production upgrade to 0.2 (manual)
+# Safe production upgrade to 0.2.0-rc2 (manual)
 
-This procedure is for a human administrator. Jarvis Core does not update the
-production host, Nginx, firewall, systemd, or credentials automatically. Do not
-run real paid agent tasks during the upgrade without explicit owner approval.
+Human administrator procedure. Jarvis Core does not update the host, Nginx,
+firewall, systemd, or credentials automatically. Do not run real paid agent
+tasks during the upgrade without explicit owner approval.
 
-Deploy only the reviewed 0.2 release candidate commit/tag from `DEV` or from
-`main` after the PR is merged. Do not deploy the old `main` commit, which
-predates the Edge OAuth hotfix and would overwrite it.
+Deploy only the reviewed `v0.2.0-rc2` tag from `DEV`, or from `main` after the PR
+is merged. Do not deploy the old `main` commit: it predates the Edge OAuth
+hotfix and the executor UID isolation.
 
-## 1. Freeze and back up
+The upgrade preserves the existing SQLite database, `oauth_clients`, access and
+refresh tokens, OAuth password, and `secrets.key`. No plugin reconnect is needed
+unless a separate scope change is made.
+
+## 1. Freeze services and back up
 
 ```bash
-sudo systemctl stop jarvis-core-supervisor || true
-sudo systemctl stop jarvis-core
+sudo systemctl stop jarvis-core jarvis-core-supervisor jarvis-core-worker || true
 
 BACKUP=/var/backups/jarvis-core/$(date -u +%Y%m%dT%H%M%SZ)
-sudo install -d -m 0700 "$BACKUP"
+sudo install -d -o root -g root -m 0700 "$BACKUP"
 sudo sqlite3 /var/lib/jarvis-core/jarvis.db ".backup '$BACKUP/jarvis.db'"
 sudo cp -a /var/lib/jarvis-core/secrets.key "$BACKUP/secrets.key"
-sudo cp -a /etc/jarvis-core/jarvis.env "$BACKUP/jarvis.env"
-sudo chmod 0600 "$BACKUP"/*
+sudo cp -a /etc/jarvis-core/jarvis.env "$BACKUP/jarvis-control.env"
+if [ -f /etc/jarvis-worker/worker.env ]; then
+  sudo cp -a /etc/jarvis-worker/worker.env "$BACKUP/jarvis-worker.env"
+fi
+sudo sha256sum "$BACKUP"/* | sudo tee "$BACKUP/SHA256SUMS"
 ```
 
-The DB and `secrets.key` must be backed up together. A DB backup without the key
+DB and `secrets.key` must be backed up together. A DB backup without the key
 cannot decrypt OAuth client secrets or webhook secrets.
 
-## 2. Install the release candidate
+## 2. Install a new release directory
 
-Keep the previous `/opt/jarvis-core` release directory (or a copy) for rollback.
-Install the new source into the existing venv as `jarvis-core`:
+Do not `pip install` as `jarvis-core` into the root-owned `/opt` tree. Build a
+root-owned, read-only release and switch a symlink atomically.
 
 ```bash
-sudo systemctl status jarvis-core --no-pager
-sudo -u jarvis-core /opt/jarvis-core/.venv/bin/pip install /opt/jarvis-core
+RELEASE=/opt/jarvis-core-0.2.0-rc2
+sudo install -d -o root -g root -m 0755 "$RELEASE"
+sudo rsync -a --exclude .git --exclude .venv ./ "$RELEASE"/
+sudo python3 -m venv "$RELEASE/.venv"
+sudo "$RELEASE/.venv/bin/pip" install --no-cache-dir "$RELEASE"
+sudo "$RELEASE/.venv/bin/pip" check
+sudo "$RELEASE/.venv/bin/jarvis-core" --version
 ```
 
-The SQLite schema migrates v3 → v4 on the first open. There is no automatic
-down-migration; rollback restores the backup.
+Expected version: `0.2.0`.
 
-## 3. Validate configuration before starting
+## 3. Prepare isolated worker identity and directories
+
+This is a one-time step if the accounts/directories do not exist yet:
 
 ```bash
-sudo -u jarvis-core env HOME=/var/lib/jarvis-core/home \
-  /opt/jarvis-core/.venv/bin/jarvis-core init-db --data-dir /var/lib/jarvis-core
+sudo groupadd --system jarvis-worker 2>/dev/null || true
+sudo useradd --system --gid jarvis-worker --home /var/lib/jarvis-worker/home \
+  --shell /usr/sbin/nologin jarvis-exec 2>/dev/null || true
+sudo usermod -aG jarvis-worker jarvis-core
+
+sudo install -d -o jarvis-core -g jarvis-core -m 0700 /var/lib/jarvis-core
+sudo install -d -o jarvis-exec -g jarvis-worker -m 2770 \
+  /var/lib/jarvis-worker /var/lib/jarvis-worker/tasks \
+  /var/lib/jarvis-worker/worktrees /var/lib/jarvis-worker/projects
+sudo install -d -o jarvis-exec -g jarvis-exec -m 0700 /var/lib/jarvis-worker/home
 ```
 
-The service environment (including OAuth/public URL) is loaded by systemd from
-`/etc/jarvis-core/jarvis.env`; do not print that file because it contains the
-owner password hash.
+Keep `/etc/jarvis-core/jarvis.env` (control) and
+`/etc/jarvis-worker/worker.env` (worker) separate. The worker env must not contain
+`JARVIS_DATA_DIR`, `JARVIS_DB_PATH`, `JARVIS_OAUTH_PASSWORD_HASH`, or webhook
+secrets.
 
-Confirm:
-- `auth_mode=oauth`;
-- `public_mcp_url=https://jarvis.beykus.fun/mcp`;
-- projects root exists and is a git repository allowlist;
-- `JARVIS_OPENCODE_BIN` is executable by `jarvis-core`;
-- allowed models are exact and permitted by the provider/tariff.
-
-## 4. Start supervisor, then MCP
+Negative checks that must fail:
 
 ```bash
+sudo -u jarvis-exec test ! -r /var/lib/jarvis-core/jarvis.db
+sudo -u jarvis-exec test ! -r /var/lib/jarvis-core/secrets.key
+sudo -u jarvis-exec test ! -r /etc/jarvis-core/jarvis.env
+sudo -u jarvis-core test ! -r /var/lib/jarvis-worker/home/.config/opencode/auth.json
+```
+
+## 4. Verify the shared resource budget
+
+The existing `jarvisworkers.slice` is the only owner of the worker budget:
+
+```bash
+systemctl show jarvisworkers.slice -p MemoryMax -p CPUQuota
+```
+
+Expected `MemoryMax=2G`, `CPUQuota=200%`. If the old executor is already in the
+slice, the new worker joins the same slice; do not add a second 2G/200% limit to
+the new service. If limits are absent, merge
+`deploy/systemd/jarvisworkers.slice.example` manually.
+
+## 5. Migrate the DB (additive v3 → v4)
+
+The new binary migrates the existing DB in place on first open. Run the schema
+check/initialization as `jarvis-core` before switching services:
+
+```bash
+sudo -u jarvis-core "$RELEASE/.venv/bin/jarvis-core" \
+  init-db --data-dir /var/lib/jarvis-core
+sqlite3 /var/lib/jarvis-core/jarvis.db 'PRAGMA user_version;'
+```
+
+Expected schema version: `4`. Existing `oauth_*`, `subscriptions`, and token
+rows are preserved; the migration only adds agent tables.
+
+## 6. Switch and start
+
+```bash
+sudo ln -sfn "$RELEASE" /opt/jarvis-core-current
 sudo systemctl daemon-reload
+sudo systemctl start jarvis-core-worker
 sudo systemctl start jarvis-core-supervisor
-sudo systemctl status jarvis-core-supervisor --no-pager
 sudo systemctl start jarvis-core
-sudo systemctl status jarvis-core --no-pager
+sudo systemctl status jarvis-core-worker jarvis-core-supervisor jarvis-core --no-pager
 ```
+
+Start order matters only for readiness: worker first, then supervisor, then MCP.
+The control supervisor independently recovers queued tasks and events.
 
 Check logs:
 
 ```bash
+sudo journalctl -u jarvis-core-worker -n 100 --no-pager
 sudo journalctl -u jarvis-core-supervisor -n 100 --no-pager
 sudo journalctl -u jarvis-core -n 100 --no-pager
 ```
 
-## 5. Verify without paid tasks
+## 7. Verify without paid tasks
 
 ```bash
 curl -s https://jarvis.beykus.fun/.well-known/oauth-protected-resource/mcp | jq
 curl -s https://jarvis.beykus.fun/.well-known/oauth-authorization-server | jq
 ```
 
-Then through an authenticated MCP client:
+With an authenticated MCP client:
 
-1. `list_agent_executors` — OpenCode available and version reported.
-2. `get_agent_limits` — shared 2 CPU / 2 GiB, concurrency 1, providers separate.
-3. `start_agent_task` with the free allowlisted model only if the owner approved
-   a smoke task.
-4. `get_agent_task_status` / `get_agent_task_result` / `get_agent_task_log`.
-5. Confirm `task.started` and `task.completed` arrive as native webhooks.
-6. Confirm Edge OAuth login still redirects: login page CSP contains exactly
-   `https://chatgpt.com/connector_platform_oauth_redirect`, and successful
-   `/oauth/login` returns `303`.
+1. `list_agent_executors` — `isolation.mode=separate-worker`, executor available.
+2. `get_agent_limits` — 2 CPU / 2 GiB shared, concurrency 1, providers separate.
+3. Start a **free allowlisted model** smoke task only with owner approval.
+4. Verify status/result/log retrieval.
+5. Verify native `task.started`/terminal webhook delivery.
+6. Verify Edge OAuth: login CSP contains only the exact ChatGPT callback and
+   successful `/oauth/login` returns `303`.
 
-## 6. Rollback
+Negative verification on the host:
 
 ```bash
-sudo systemctl stop jarvis-core-supervisor || true
-sudo systemctl stop jarvis-core
-sudo cp -a /var/backups/jarvis-core/<BACKUP>/jarvis.db /var/lib/jarvis-core/jarvis.db
-sudo cp -a /var/backups/jarvis-core/<BACKUP>/secrets.key /var/lib/jarvis-core/secrets.key
+sudo -u jarvis-exec test ! -r /var/lib/jarvis-core/jarvis.db
+sudo -u jarvis-exec test ! -r /var/lib/jarvis-core/secrets.key
+```
+
+## 8. Rollback
+
+Stop services, restore the prior DB/key and symlink, then start the prior release:
+
+```bash
+sudo systemctl stop jarvis-core jarvis-core-supervisor jarvis-core-worker || true
+sudo cp -a "$BACKUP/jarvis.db" /var/lib/jarvis-core/jarvis.db
+sudo cp -a "$BACKUP/secrets.key" /var/lib/jarvis-core/secrets.key
 sudo chown jarvis-core:jarvis-core /var/lib/jarvis-core/jarvis.db /var/lib/jarvis-core/secrets.key
 sudo chmod 0600 /var/lib/jarvis-core/jarvis.db /var/lib/jarvis-core/secrets.key
-# Restore the previous /opt/jarvis-core release directory, then:
+sudo ln -sfn /opt/jarvis-core-<previous-release> /opt/jarvis-core-current
+sudo systemctl daemon-reload
+sudo systemctl start jarvis-core-worker
+sudo systemctl start jarvis-core-supervisor
 sudo systemctl start jarvis-core
 ```
 
-If the previous release did not have the supervisor unit, do not start it.
+There is no down-migration for schema v4; restoring the DB backup is the rollback
+path. If the previous release did not have a worker service, do not start it.
 
-## 7. Post-upgrade checks
+## 9. Post-upgrade checks
 
-- No active task remains `starting`/`running` without a live supervisor.
+- Existing OAuth clients/tokens remain valid; no plugin reconnection is expected.
+- Worker cannot read control SQLite, `secrets.key`, control env, or worker HOME
+  credentials are not readable by control.
+- `jarvisworkers.slice` shows one shared budget, not per-agent 2G/200% units.
 - `task.started`/terminal events are delivered once; retry remains webhook-based.
-- No credentials, prompts, or tokens appear in Nginx access logs.
-- Resource cgroup shows the supervisor total near the 2 GiB / 2 CPU budget.
-- The new OAuth CSP/303 hotfix is present in the deployed file (`auth.py`).
-- Database backup and key backup are stored together, offline from the repo.
+- Large logs/artifacts stay on disk and are fetched in bounded chunks.
+- The Edge CSP/303 hotfix is present in the deployed `auth.py`.

@@ -318,6 +318,13 @@ if len(sys.argv) > 1 and sys.argv[1] == "session":
     sid = sys.argv[3] if len(sys.argv) > 3 else control.get("session_id", "ses_fake_export")
     print(json.dumps({"id": sid}))
     raise SystemExit(0)
+if len(sys.argv) > 1 and sys.argv[1] == "api":
+    print(json.dumps({"data": control.get("limits_before", {
+        "workspace": {"id": "org_test", "name": "Test"},
+        "go": {"rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000}},
+        "budgets": [],
+    })}))
+    raise SystemExit(0)
 if len(sys.argv) > 1 and sys.argv[1] == "run":
     sid = control.get("session_id", "ses_fake_test")
     print(json.dumps({"type": "step_start", "sessionID": sid, "part": {"type": "step-start"}}), flush=True)
@@ -450,4 +457,47 @@ class RunningSupervisor:
             raise RuntimeError("supervisor not started")
         os.kill(self._handle.pid, signal.SIGKILL)
         self._handle.wait(timeout=10)
+        self._handle = None
+
+
+class RunningWorker:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.log_path = settings.data_dir / "worker-test.log"
+        self._handle = None
+
+    def start(self) -> None:
+        worker_root = str(self.settings.worker_root)
+        home = self.settings.worker_root / "home"
+        home.mkdir(parents=True, exist_ok=True)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(home),
+            "JARVIS_WORKER_ROOT": worker_root,
+            "JARVIS_WORKER_POLL_SECONDS": "0.05",
+            "JARVIS_WORKER_HEARTBEAT_SECONDS": "1",
+            "JARVIS_WORKER_CANCEL_GRACE_SECONDS": "2",
+            "JARVIS_WORKER_LOG_TAIL_BYTES": "32768",
+            "JARVIS_WORKER_CPU_LIMIT": "2",
+            "JARVIS_WORKER_MEMORY_LIMIT_MB": "2048",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self._handle = subprocess.Popen(
+            [sys.executable, "-m", "jarvis_core.cli", "agent-worker", "--worker-root", worker_root],
+            env=env,
+            stdout=self.log_path.open("ab"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    def stop(self) -> None:
+        if self._handle is None:
+            return
+        if self._handle.poll() is None:
+            os.killpg(self._handle.pid, signal.SIGTERM)
+            try:
+                self._handle.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self._handle.pid, signal.SIGKILL)
+                self._handle.wait(timeout=5)
         self._handle = None

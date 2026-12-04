@@ -138,8 +138,12 @@ Principal берётся из OAuth subject (`owner`) или `local`, если a
 Исполнительный слой отделён от MCP:
 
 - `repository.py` — очередь и постоянное состояние `agent_tasks`;
-- `supervisor.py` — отдельный процесс: claim, worktree, spawn, heartbeat,
-  timeout, cancel, process-tree kill, recovery, metrics, terminal events;
+- `supervisor.py` — control process: claim, worktree, task spec, heartbeat,
+  timeout/cancel files, recovery, metrics, terminal events; it never spawns
+  OpenCode in isolated mode;
+- `worker.py` — separate-UID executor service: spec pickup, OpenCode spawn,
+  timeout/cancel/process-tree kill, JSONL/session metrics, status spool;
+- `worker_protocol.py` — filesystem-only control/worker protocol (no DB/secrets);
 - `opencode.py` — OpenCode v2.4.4 adapter (JSONL, session ID, token/cost);
 - `worktrees.py` — контролируемый `git worktree add` по allowlisted project;
 - `resources.py` — affinity, RSS/CPU sampling, process-tree helpers;
@@ -152,19 +156,24 @@ systemd-процессом и не зависит от HTTP-запроса, Dots
 ```text
 Dots -> MCP start_agent_task -> SQLite queued
                                   |
-                    supervisor (separate process)
+                    control supervisor (jarvis-core)
+                    worktree + launch.json, no OpenCode
                                   |
-                    isolated git worktree + OpenCode
+                    worker spool (jarvis-worker, 2770)
                                   |
-                    stdout/stderr/session.json + metrics
+                    worker (jarvis-exec, no DB/secrets)
+                    OpenCode + own credentials/HOME
                                   |
-                    EventService outbox -> signed webhook
+                    stdout/stderr/session.json + status.json
+                                  |
+                    control supervisor -> EventService outbox -> webhook
 ```
 
-Resource budget: один общий cgroup supervisor `MemoryMax=2G`,
-`CPUQuota=200%`; начальная concurrency 1. Задачи не получают отдельный
-лимит 2 CPU/2 GiB. MCP-сервис работает под `jarvis-core`, не под `jarvis`,
-и не имеет доступа к `/home/jarvis` или GitHub credentials.
+Resource budget: `jarvisworkers.slice` — один общий `MemoryMax=2G`,
+`CPUQuota=200%` для старых и новых исполнителей; начальная concurrency 1.
+Задачи не получают отдельный лимит 2 CPU/2 GiB. MCP/supervisor работают под
+`jarvis-core`; worker — под `jarvis-exec` с группой `jarvis-worker`.
+Control data (`/var/lib/jarvis-core`, 0700) недоступен worker UID.
 
 ### `tasks.py`
 
@@ -372,8 +381,10 @@ events/subscribe
 
 ## 7. Ограничения архитектуры
 
-- MCP и supervisor — два процесса, но одна SQLite-база; горизонтальное
-  масштабирование потребует общего хранилища и lease;
+- MCP/supervisor и worker — разные UID и процессы; одна SQLite-база только у
+  control-слоя. Worker не имеет доступа к БД/секретам;
+- worker получает задания через файловый spool и пишет status/artifacts;
+- горизонтальное масштабирование потребует общего хранилища и lease;
 - один локальный owner и один allowlist проектов;
 - OpenCode — единственный реальный адаптер 0.2; Codex/Antigravity/Alibaba —
   будущие адаптеры;

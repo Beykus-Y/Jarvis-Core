@@ -79,6 +79,10 @@ def _build_parser() -> argparse.ArgumentParser:
     supervisor.add_argument("--db-path", help="SQLite path")
     supervisor.add_argument("--log-level", choices=LOG_LEVELS, default=None)
 
+    worker = subparsers.add_parser("agent-worker", help="Run the isolated executor worker")
+    worker.add_argument("--worker-root", help="Worker spool/worktree root")
+    worker.add_argument("--log-level", choices=LOG_LEVELS, default=None)
+
     subparsers.add_parser("hash-password", help="Generate a scrypt hash for JARVIS_OAUTH_PASSWORD_HASH")
 
     return parser
@@ -129,11 +133,28 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return 0
 
+    if args.command == "agent-worker":
+        from .agents.worker import WorkerConfig, run_worker
+
+        if args.worker_root:
+            os.environ["JARVIS_WORKER_ROOT"] = args.worker_root
+        os.umask(0o007)
+        logging.basicConfig(
+            level=getattr(logging, (args.log_level or "INFO").upper()),
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+        try:
+            return run_worker(WorkerConfig.from_env())
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+
     if args.command == "supervisor":
         import asyncio
 
         from .agents.supervisor import run_supervisor
 
+        os.umask(0o007)
         base = Settings.from_env()
         settings = replace(
             base,
@@ -177,6 +198,9 @@ def main(argv: list[str] | None = None) -> int:
             "public_base_url": settings.public_base_url,
             "public_mcp_url": settings.public_mcp_url,
             "auth_mode": settings.auth_mode,
+            "worker_root": str(settings.worker_root) if settings.worker_root else None,
+            "executor_user": settings.executor_user,
+            "worker_isolated": settings.worker_isolated,
             "callback_https_required": not settings.allow_loopback_http_webhooks,
             "protocol_versions": {
                 "modern": ["2026-07-28"],

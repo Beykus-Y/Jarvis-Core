@@ -68,7 +68,8 @@ _USAGE_SCHEMA = {
     "properties": {
         "input_tokens": {"type": ["integer", "null"]},
         "output_tokens": {"type": ["integer", "null"]},
-        "cache_tokens": {"type": ["integer", "null"]},
+        "cache_read_tokens": {"type": ["integer", "null"]},
+        "cache_write_tokens": {"type": ["integer", "null"]},
         "reasoning_tokens": {"type": ["integer", "null"]},
         "requests": {"type": ["integer", "null"]},
         "steps": {"type": ["integer", "null"]},

@@ -13,16 +13,19 @@ Implemented:
 - OAuth 2.1 + DCR + PKCE + scope enforcement and Edge-compatible login CSP/303;
 - MCP 2.0 `2026-07-28` and legacy initialize;
 - `events` capability and webhook-only MCP Events;
-- independent supervisor process with persistent queue and recovery;
-- OpenCode CLI v2.4.4 adapter (multi-provider allowlist, JSONL metrics);
+- independent control supervisor + isolated executor worker under `jarvis-exec`
+  (worker cannot read SQLite/secrets/control env);
+- OpenCode CLI v2.4.4 adapter (multi-provider allowlist, streaming JSONL metrics,
+  separate cache read/write, session export);
+- provider usage limits before/after via the verified OpenCode endpoint;
 - isolated git worktrees, branch selection, heartbeat, timeout, cancellation,
   process-tree termination, logs, session export;
 - lifecycle events `task.started`, `task.completed`, `task.failed`,
   `task.cancelled`, `task.interrupted`;
 - structured technical metrics: provider/subscription/model, task/run/session
   IDs, tokens/cost when available, CPU/RAM peak, disk, exit code, stop reason;
-- total supervisor resource boundary: 2 CPU / 2 GiB, concurrency 1;
-- 56 automated tests (including real HTTP OAuth, native webhook delivery,
+- one shared `jarvisworkers.slice` resource boundary: 2 CPU / 2 GiB, concurrency 1;
+- 60 automated tests (including real HTTP OAuth, native webhook delivery,
   parallel completion, crash recovery, timeout, and process-tree cancel).
 
 Not in scope: Google Sheets/Google API, autonomous orchestration, arbitrary

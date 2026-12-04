@@ -90,20 +90,26 @@ Jarvis Core — локальный процесс, который публику
 
 ## 2.1 Agent execution isolation
 
-- MCP service and supervisor run as separate systemd units and processes; the
-  public MCP request never owns the agent process.
-- Both run as `jarvis-core`, never as `jarvis`; `ProtectHome=true` prevents
-  access to `/home/jarvis`, GitHub credentials, SSH keys, and the user's
-  OpenCode auth.
-- OpenCode receives a minimal sanitized environment; no `JARVIS_*` secrets or
-  arbitrary provider tokens are forwarded.
+- Control (MCP + supervisor) and executor worker are separate systemd units,
+  processes, and UIDs. The public MCP request never owns the agent process.
+- Control runs as `jarvis-core`; worker runs as dedicated `jarvis-exec`.
+  Neither runs as `jarvis`. `ProtectHome=true` prevents access to
+  `/home/jarvis`, GitHub credentials, SSH keys, and user OpenCode auth.
+- `/var/lib/jarvis-core` is 0700 `jarvis-core`; the worker cannot read SQLite,
+  `secrets.key`, control env, OAuth control data, or control HOME.
+- The worker env file is separate from the control env. It contains no
+  `JARVIS_DATA_DIR`, DB path, OAuth password hash, or webhook secrets.
+- OpenCode runs under `jarvis-exec` with its own HOME and minimal sanitized
+  environment; control secrets are not forwarded.
 - The public MCP accepts only a project name under `JARVIS_PROJECTS_ROOT`, an
   exact allowlisted `provider/model`, and bounded prompt/timeout fields. It does
   not accept paths, shell, SSH, or CLI flags.
 - Every real task uses an isolated git worktree under `JARVIS_WORKTREES_ROOT`.
-- The supervisor owns the process group and kills it on timeout/cancel/shutdown.
-- The supervisor unit has one shared `MemoryMax=2G`, `CPUQuota=200%` cgroup;
-  there is no per-agent 2 CPU/2 GiB limit. Initial concurrency is 1.
+- The worker owns the OpenCode process group and kills it on timeout/cancel/
+  shutdown. The control supervisor handles only specs/heartbeats/cancel files.
+- The worker joins `jarvisworkers.slice`, which owns the one shared
+  `MemoryMax=2G`, `CPUQuota=200%` budget. There is no per-agent or per-worker
+  second 2 CPU/2 GiB limit. Initial concurrency is 1.
 - Large stdout/stderr/session artifacts stay under the task artifact root and are
   served only through bounded offset/limit log tools.
 - A crashed/unknown process outcome becomes `interrupted`; it is never retried
@@ -152,7 +158,7 @@ SQLite с задержкой и генерацией события.
 
 `start_agent_task` не принимает произвольный путь/команду: только allowlisted
 project name и точный provider/model. Реальное исполнение происходит в
-отдельном supervisor-процессе, а не в MCP.
+отдельном worker-процессе под UID `jarvis-exec`, а не в MCP/supervisor.
 
 ## 4. Webhook SSRF
 

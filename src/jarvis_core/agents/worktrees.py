@@ -7,7 +7,13 @@ from pathlib import Path
 
 from ..config import Settings
 from ..errors import WorktreeError
-from .util import child_environment, safe_child_path, validate_branch
+from .util import (
+    child_environment,
+    ensure_shared_dir,
+    make_tree_group_writable,
+    safe_child_path,
+    validate_branch,
+)
 
 
 class WorktreeManager:
@@ -46,7 +52,7 @@ class WorktreeManager:
         worktree_path = safe_child_path(self.settings.resolved_worktrees_root, task_id)
         if worktree_path.exists():
             raise WorktreeError(f"worktree path already exists for task {task_id}")
-        worktree_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ensure_shared_dir(worktree_path.parent, self.settings.executor_group)
         branch_check = subprocess.run(
             ["git", "-C", str(project_path), "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
             cwd=project_path,
@@ -73,4 +79,7 @@ class WorktreeManager:
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()[:500]
             raise WorktreeError(f"worktree creation failed: {detail}")
+        if self.settings.worker_isolated:
+            ensure_shared_dir(worktree_path, self.settings.executor_group)
+            make_tree_group_writable(worktree_path, self.settings.executor_group)
         return worktree_path, branch_name

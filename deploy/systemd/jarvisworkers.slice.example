@@ -1,0 +1,15 @@
+# Example shared slice for all Jarvis executor workers. NOT installed by the
+# project. If /etc/systemd/system/jarvisworkers.slice already exists, merge
+# these limits into the existing file instead of replacing it.
+#
+# This is the single total budget: old and new executor units placed in this
+# slice share 2 CPU / 2 GiB. Do not put a second 2 CPU / 2 GiB limit on each
+# worker service.
+
+[Unit]
+Description=Jarvis executor workers resource slice
+
+[Slice]
+MemoryMax=2G
+CPUQuota=200%
+TasksMax=512

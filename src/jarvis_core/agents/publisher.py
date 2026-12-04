@@ -16,7 +16,8 @@ def _unknown_usage() -> dict[str, Any]:
     return {
         "input_tokens": None,
         "output_tokens": None,
-        "cache_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
         "reasoning_tokens": None,
         "requests": None,
         "steps": None,

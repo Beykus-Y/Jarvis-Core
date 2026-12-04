@@ -3,6 +3,8 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from jarvis_core.agents.opencode import OpenCodeAdapter, parse_jsonl_stdout
 from jarvis_core.agents.resources import ProcessSample, ResourceGovernor
 from jarvis_core.config import Settings
@@ -15,14 +17,26 @@ def test_resource_governor_uses_shared_total_limits():
     assert not governor.memory_exceeded(ProcessSample(pid_count=1, rss_bytes=2048 * 1024 * 1024, cpu_seconds=0))
 
 
-def test_supervisor_unit_has_total_resource_budget():
-    path = Path(__file__).resolve().parents[1] / "deploy" / "systemd" / "jarvis-core-supervisor.service.example"
-    text = path.read_text()
-    assert "MemoryMax=2G" in text
-    assert "CPUQuota=200%" in text
-    assert text.count("MemoryMax=2G") == 1
-    assert text.count("CPUQuota=200%") == 1
-    assert "KillMode=control-group" in text
+def test_worker_units_use_one_shared_budget_and_separate_uid():
+    root = Path(__file__).resolve().parents[1] / "deploy" / "systemd"
+    supervisor = (root / "jarvis-core-supervisor.service.example").read_text()
+    worker = (root / "jarvis-core-worker.service.example").read_text()
+    slice_unit = (root / "jarvisworkers.slice.example").read_text()
+
+    assert "SupplementaryGroups=jarvis-worker" in supervisor
+    assert "MemoryMax=512M" in supervisor
+    assert "CPUQuota=50%" in supervisor
+    assert "KillMode=control-group" in supervisor
+
+    assert "User=jarvis-exec" in worker
+    assert "Group=jarvis-worker" in worker
+    assert "Slice=jarvisworkers.slice" in worker
+    assert "MemoryMax=2G" not in worker
+    assert "CPUQuota=200%" not in worker
+    assert "JARVIS_DATA_DIR" not in worker
+
+    assert "MemoryMax=2G" in slice_unit
+    assert "CPUQuota=200%" in slice_unit
 
 
 def test_opencode_launch_uses_verified_flags_and_sanitized_env():
@@ -62,7 +76,8 @@ def test_jsonl_parser_extracts_stable_ids_tokens_and_text(tmp_path):
     assert usage.input_tokens == 10
     assert usage.output_tokens == 4
     assert usage.reasoning_tokens == 2
-    assert usage.cache_tokens == 4
+    assert usage.cache_read_tokens == 3
+    assert usage.cache_write_tokens == 1
     assert usage.cost_usd == 0.25
     assert usage.steps == 1
 
@@ -79,6 +94,33 @@ def test_session_export_parser(tmp_path):
     assert info["actual_model"] == "opencode/deepseek-v4.1-flash-free"
     assert info["actual_variant"] == "default"
     assert info["input_tokens"] == 10
-    assert info["cache_tokens"] == 5
+    assert info["cache_read_tokens"] == 4
+    assert info["cache_write_tokens"] == 1
     assert info["cost_usd"] == 0.5
     assert info["message_count"] == 2
+
+
+def test_jsonl_parser_streams_entire_large_log_and_bounds_summary(tmp_path):
+    path = tmp_path / "large.log"
+    lines = ['{"type":"step_start","sessionID":"ses_large"}']
+    for _index in range(2000):
+        lines.append(
+            '{"type":"step_finish","sessionID":"ses_large","part":{"reason":"stop","cost":0.001,'
+            '"tokens":{"input":1,"output":1,"reasoning":1,"cache":{"read":1,"write":1}}}}'
+        )
+    lines.append('{"type":"text","sessionID":"ses_large","part":{"type":"text","text":"' + "x" * 20000 + '"}}')
+    lines.append('{"type":"text","sessionID":"ses_large","part":{"type":"text","text":"FINAL"}}')
+    path.write_text("\n".join(lines))
+    assert path.stat().st_size > 256 * 1024
+
+    usage = parse_jsonl_stdout(path, summary_limit=1024)
+    assert usage.input_tokens == 2000
+    assert usage.output_tokens == 2000
+    assert usage.reasoning_tokens == 2000
+    assert usage.cache_read_tokens == 2000
+    assert usage.cache_write_tokens == 2000
+    assert usage.cost_usd == pytest.approx(2.0)
+    assert usage.steps == 2000
+    assert usage.summary is not None
+    assert usage.summary.endswith("FINAL")
+    assert len(usage.summary) <= 1024

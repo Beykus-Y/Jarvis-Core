@@ -396,3 +396,93 @@ async def test_graceful_sigterm_marks_interrupted(agent_cfg, fake_opencode: Fake
     finally:
         supervisor.stop()
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_isolated_worker_spool_completes_without_control_access(agent_cfg, fake_opencode: FakeOpenCode, tmp_path):
+    from dataclasses import replace
+
+    from conftest import RunningWorker
+
+    worker_root = tmp_path / "worker"
+    project_root = worker_root / "projects"
+    make_git_project(project_root, "demo")
+    cfg = replace(
+        agent_cfg,
+        worker_root=worker_root,
+        executor_user="jarvis-exec",
+        executor_group="jarvis-worker",
+        projects_root=project_root,
+        worktrees_root=worker_root / "worktrees",
+        artifacts_root=worker_root / "tasks",
+    )
+    fake_opencode.set_control(text="ISOLATED WORKER RESULT", sleep_seconds=0.2)
+    worker = RunningWorker(cfg)
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
+    try:
+        worker.start()
+        await asyncio.sleep(0.3)
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Return a result from the isolated worker.",
+            timeout_seconds=15,
+        )
+        view = await wait_status(runtime.agents, task["task_id"], {"completed", "failed", "interrupted"}, timeout=30)
+        assert view["status"] == "completed", view
+        result = runtime.agents.result(task["task_id"])
+        assert "ISOLATED WORKER RESULT" in result["result"]
+        assert result["metrics"]["limits_before"]["go"]["rolling"]["percent"] == 10
+        assert result["metrics"]["limits_after"]["go"]["rolling"]["percent"] == 10
+        limits = runtime.agents.limits()
+        assert limits["isolation"]["mode"] == "separate-worker"
+        assert limits["providers"][0]["latest_observed"]["go"]["rolling"]["percent"] == 10
+        spec = json.loads((Path(cfg.resolved_artifacts_root) / task["task_id"] / "launch.json").read_text())
+        assert "JARVIS_DB_PATH" not in json.dumps(spec)
+        assert "JARVIS_OAUTH_PASSWORD_HASH" not in json.dumps(spec)
+        assert str(cfg.database_path) not in json.dumps(spec)
+        assert Path(spec["cwd"]).is_relative_to(worker_root)
+    finally:
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=20)
+        worker.stop()
+        await runtime.stop()
+
+
+def test_worker_protocol_rejects_paths_outside_worker_root(tmp_path):
+    from jarvis_core.agents.worker_protocol import WorkerProtocolError, validate_spec_paths
+
+    root = tmp_path / "worker"
+    task_dir = root / "tasks" / "agent_1"
+    task_dir.mkdir(parents=True)
+    spec = {
+        "task_dir": str(task_dir),
+        "cwd": str(tmp_path),
+        "stdout_path": str(task_dir / "stdout.log"),
+        "stderr_path": str(task_dir / "stderr.log"),
+        "session_export_path": str(task_dir / "session.json"),
+        "cancel_path": str(task_dir / "cancel"),
+        "heartbeat_path": str(task_dir / "heartbeat"),
+        "started_path": str(task_dir / "started.json"),
+        "status_path": str(task_dir / "status.json"),
+        "argv": ["/bin/true"],
+        "timeout_seconds": 10,
+    }
+    try:
+        validate_spec_paths(spec, root)
+    except WorkerProtocolError as exc:
+        assert "cwd escapes" in str(exc)
+    else:
+        raise AssertionError("worker accepted a work directory outside its root")
+
+
+def test_worker_env_example_has_no_control_secrets():
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "deploy" / "systemd" / "jarvis-worker.env.example").read_text()
+    assert "JARVIS_DATA_DIR" not in text
+    assert "JARVIS_OAUTH_PASSWORD_HASH" not in text
+    assert "JARVIS_DB_PATH" not in text
+    assert "JARVIS_WORKER_ROOT" in text

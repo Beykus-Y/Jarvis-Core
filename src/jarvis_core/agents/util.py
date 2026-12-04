@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import grp
 import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +103,48 @@ def request_fingerprint(payload: dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
+
+
+def shared_group_gid(group: str) -> int | None:
+    try:
+        return grp.getgrnam(group).gr_gid
+    except KeyError:
+        return None
+
+
+def ensure_shared_dir(path: Path, group: str, *, mode: int = 0o2770) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path, mode)
+    gid = shared_group_gid(group)
+    if gid is not None:
+        with contextlib.suppress(OSError):
+            os.chown(path, -1, gid)
+
+
+def make_tree_group_writable(path: Path, group: str) -> None:
+    """Grant the executor group write access to a freshly created worktree.
+
+    The supervisor creates the worktree as the control user, then the worker
+    user needs to modify files. Group ownership is inherited from the shared
+    setgid parent; this walk adds group write/execute bits.
+    """
+
+    gid = shared_group_gid(group)
+    for directory, dirnames, filenames in os.walk(path):
+        entries = [Path(directory), *[Path(directory) / name for name in dirnames + filenames]]
+        for full in entries:
+            try:
+                info = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if gid is not None:
+                with contextlib.suppress(OSError):
+                    os.chown(full, -1, gid)
+            with contextlib.suppress(OSError):
+                os.chmod(full, stat.S_IMODE(info.st_mode) | (0o770 if full.is_dir() else 0o660))
 
 
 def strip_ansi(value: str) -> str:

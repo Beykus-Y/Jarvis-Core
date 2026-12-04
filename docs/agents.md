@@ -28,7 +28,11 @@ Facts confirmed from the installed CLI:
   `--model provider/model#variant`, `--title`, and a message argument.
 - `--format json` emits JSONL events with `sessionID`.
 - `step_finish` events carry token counts and cost:
-  `input`, `output`, `reasoning`, `cache.read`, `cache.write`.
+  `input`, `output`, `reasoning`, `cache.read`, `cache.write`. Cache read and
+  write are stored and emitted as separate fields, never merged.
+- `opencode api --standalone GET /api/experimental/usage/limits` is verified on
+  v2.4.4; the worker records the raw per-provider response before/after a task.
+  Missing fields remain unknown.
 - `session export --sanitize` is available for best-effort session artifacts.
 - `--standalone` is mandatory: otherwise the agent may run in a shared
   background OpenCode server, outside the supervisor process group.
@@ -47,20 +51,23 @@ provider/subscription and never merged.
 Dots / MCP client
       │  start_agent_task (returns immediately)
       ▼
-MCP service (jarvis-core.service)
+MCP service (jarvis-core.service, UID jarvis-core)
       │  INSERT agent_tasks(status='queued')
       ▼
-SQLite (WAL)
+SQLite + secrets.key (0700 jarvis-core, worker cannot read)
       ▲
-      │  claim queued task, heartbeat, finalize
-Supervisor process (jarvis-core-supervisor.service)
-      │
-      ├── git worktree under JARVIS_WORKTREES_ROOT
-      ├── subprocess.Popen(..., start_new_session=True)
-      │      └── opencode run --standalone ...
-      │            └── provider/model
+      │  claim queued task, prepare worktree/spec, heartbeat, finalize
+Supervisor (jarvis-core-supervisor.service, UID jarvis-core)
+      │  writes launch.json + cancel/heartbeat files, no OpenCode spawn
+      ▼
+/var/lib/jarvis-worker/tasks/<task_id>/ (group jarvis-worker, 2770)
+      ▲
+      │  separate UID jarvis-exec, no DB/secrets/OAuth control env
+Worker (jarvis-core-worker.service, UID jarvis-exec)
+      ├── subprocess.Popen(opencode run --standalone ..., new session)
       ├── stdout.log / stderr.log / session.json
-      └── EventService outbox → signed webhook
+      ├── limits before/after via OpenCode usage endpoint
+      └── status.json → supervisor → EventService outbox → signed webhook
 ```
 
 The MCP process never owns the agent process. Closing the MCP HTTP connection,
@@ -69,41 +76,50 @@ stop the supervisor.
 
 ### Supervisor guarantees
 
-- The supervisor is a separate systemd unit and a separate process.
+- Control and executor are separate systemd units and separate UIDs.
+- The control supervisor never starts OpenCode. It writes a task spec; the
+  worker runs under `jarvis-exec`.
 - A file lock (`supervisor.lock`) prevents duplicate supervisors.
-- Task state, PID/PGID, workdir, logs, heartbeat, and metrics are persisted in
-  SQLite.
-- SIGTERM/SIGINT: the supervisor terminates the whole child process group
-  (SIGTERM, then SIGKILL after grace), marks the task `interrupted`, persists
-  metrics, and emits the terminal event.
-- If the supervisor is killed, the next start scans `starting`/`running` rows,
-  kills any surviving process group, marks the task `interrupted`, and emits the
-  event once. It does **not** automatically retry.
-- Timeout: process group termination, status `failed`, reason `timeout`.
-- Memory overshoot: status `failed`, reason `memory_limit`.
-- Cancellation: MCP sets `cancel_requested`; the supervisor terminates the tree
-  and records `cancelled`.
+- Task state, worktree, logs, heartbeat, and metrics are persisted in SQLite
+  (control) and per-task artifacts (worker-visible).
+- SIGTERM/SIGINT: the control supervisor writes a cancel file; the worker
+  terminates its own process group (SIGTERM, then SIGKILL after grace), writes
+  `status.json`, and the control supervisor marks the task `interrupted`.
+- If the control supervisor is killed, the worker continues independently; on
+  restart the control supervisor reattaches from `started.json`/`heartbeat` or
+  marks unknown state `interrupted`. It never auto-retries.
+- Timeout: worker enforces the deadline, status `failed`, reason `timeout`.
+- Memory overshoot: worker RSS monitor and the shared slice cgroup, status
+  `failed`, reason `memory_limit`.
+- Cancellation: MCP sets `cancel_requested`; control writes `cancel`; worker
+  terminates the tree and records `cancelled`.
 - A process that exits non-zero is `failed` with `exit_nonzero`; exit zero is
   `completed` with `exit_0`.
 - Unknown outcome after a crash must be `interrupted`, never `completed`.
 
 ## 3. Isolation and resource budget
 
-- Service users: `jarvis-core`, never `jarvis`; no access to `/home/jarvis`,
-  GitHub credentials, SSH keys, or the user's OpenCode auth.
-- OpenCode runs with a minimal sanitized environment (no `JARVIS_*` secrets,
-  no GitHub/OpenAI tokens from the service env).
+- Control service user: `jarvis-core`, never `jarvis`; no access to
+  `/home/jarvis`, GitHub credentials, SSH keys, or user OpenCode auth.
+- Executor service user: dedicated `jarvis-exec`, primary group
+  `jarvis-worker`. It cannot traverse `/var/lib/jarvis-core` (0700), read
+  SQLite, `secrets.key`, control env, OAuth control data, or control HOME.
+- OpenCode runs under `jarvis-exec` with its own HOME and a minimal sanitized
+  environment. It receives no `JARVIS_*` control secrets or GitHub/OpenAI tokens
+  from the control service.
 - Projects are restricted to `JARVIS_PROJECTS_ROOT`; the MCP accepts only a
   project **name**, never a path.
-- Every task gets an isolated git worktree under `JARVIS_WORKTREES_ROOT`.
-- The supervisor unit has one shared cgroup limit: `MemoryMax=2G`,
-  `CPUQuota=200%`. This is not copied per agent.
-- Initial concurrency: 1 (`JARVIS_AGENT_MAX_CONCURRENCY`). The supervisor is
-  written for a configurable pool; future increases share the same cgroup.
-- CPU affinity pins the child tree to at most two CPUs; RSS is sampled across
-  all active process trees, and total overshoot kills the violating tasks.
-- `MemoryMax`/`CPUQuota` are the hard production boundary. The RSS monitor is a
-  secondary in-process guard.
+- Every task gets an isolated git worktree under `JARVIS_WORKTREES_ROOT`; the
+  worktree and task directory are group-shared with `jarvis-worker` (2770).
+- The **worker service** joins `jarvisworkers.slice`; the slice owns the one
+  shared 2 CPU / 2 GiB budget for old and new executors. Do not add a second
+  2G/200% limit to each worker service.
+- Initial concurrency: 1 (`JARVIS_AGENT_MAX_CONCURRENCY`). Future increases
+  share the same slice.
+- Worker CPU affinity pins the child tree to at most two CPUs; worker RSS is
+  sampled and the slice cgroup is the hard production boundary.
+- The control supervisor has only a small control-plane budget and never runs
+  OpenCode.
 - Large logs remain on disk and are fetched in bounded chunks; they are never
   embedded in webhooks.
 
@@ -171,8 +187,10 @@ SQLite `agent_tasks.metrics_json` is the source of truth for local runs:
 - requested reasoning (actual reasoning is `unknown` unless the CLI exposes it);
 - task/run/session IDs;
 - UTC start/finish, duration, active time;
-- token counts and cost when present in OpenCode JSONL, then corrected from
-  `session export --sanitize` when available;
+- streaming parse of the entire JSONL (summary text bounded, metrics not
+  truncated), then corrected from `session export --sanitize` when available;
+- cache read and cache write tokens as separate fields;
+- provider usage limits before/after and their raw reset timestamps;
 - requested model/reasoning and actual provider/model/variant from session export;
   mismatches are recorded as `model_mismatch`, never hidden;
 - CPU peak, RSS peak, disk usage;

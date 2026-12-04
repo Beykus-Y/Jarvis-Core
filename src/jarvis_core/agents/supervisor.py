@@ -23,17 +23,27 @@ from ..config import Settings
 from ..db import Database
 from ..events import EventService
 from ..secrets import SecretBox
-from ..timeutil import isoformat, utcnow
+from ..timeutil import isoformat, parse_iso, utcnow
 from ..webhooks import WebhookPolicy, WebhookSender
-from .opencode import OpenCodeAdapter, parse_jsonl_stdout
+from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .publisher import AgentEventPublisher
 from .repository import AgentRepository
 from .resources import ProcessTracker, ResourceGovernor
 from .util import (
     disk_usage,
+    ensure_shared_dir,
     read_tail,
     resolve_project,
     safe_child_path,
+)
+from .worker_protocol import (
+    atomic_write_json,
+    build_spec,
+    read_json,
+    write_cancel,
+)
+from .worker_protocol import (
+    task_dir as worker_task_dir,
 )
 from .worktrees import WorktreeManager
 
@@ -162,6 +172,16 @@ class AgentSupervisor:
     # ------------------------------------------------------------------ recovery
 
     async def _recover(self) -> None:
+        if self.settings.worker_isolated:
+            await self._recover_worker()
+        else:
+            await self._recover_direct()
+        for row in self.repository.list_started_event_backlog():
+            self.publisher.emit_started(row)
+        for row in self.repository.list_terminal_event_backlog():
+            self.publisher.emit_terminal(row)
+
+    async def _recover_direct(self) -> None:
         for row in self.repository.list_unfinished():
             task_id = row["id"]
             pgid = row.get("pgid")
@@ -205,10 +225,60 @@ class AgentSupervisor:
             self.publisher.emit_terminal(finished)
             logger.warning("Recovered active task as %s: %s", status, task_id)
 
-        for row in self.repository.list_started_event_backlog():
-            self.publisher.emit_started(row)
-        for row in self.repository.list_terminal_event_backlog():
-            self.publisher.emit_terminal(row)
+    async def _recover_worker(self) -> None:
+        for row in self.repository.list_unfinished():
+            task_id = row["id"]
+            task_dir = Path(row.get("artifact_dir") or worker_task_dir(self.settings.worker_root, task_id))  # type: ignore[arg-type]
+            spec = read_json(task_dir / "launch.json") or self._spec_from_row(row, task_dir)
+            status = read_json(task_dir / "status.json")
+            if status is not None:
+                await self._finalize_worker(row, spec, status)
+                continue
+            started = read_json(task_dir / "started.json")
+            heartbeat = _read_heartbeat(task_dir / "heartbeat")
+            started_ts = None
+            if started and started.get("started_at"):
+                with suppress(ValueError):
+                    started_ts = parse_iso(str(started["started_at"])).timestamp()
+            heartbeat_ts = heartbeat if heartbeat is not None else started_ts
+            if (
+                started is not None
+                and heartbeat_ts is not None
+                and time.time() - heartbeat_ts <= self.settings.worker_heartbeat_stale_seconds
+            ):
+                monitor = asyncio.create_task(
+                    self._monitor_worker_job(row, spec, started), name=f"agent-worker-{task_id}"
+                )
+                self._active[task_id] = monitor
+                logger.info("Reattached to running worker task %s", task_id)
+                continue
+            write_cancel(task_dir, "worker_shutdown")
+            await self._finish_without_process(
+                row, status="interrupted", stop_reason="worker_lost", error="worker state is unknown"
+            )
+            logger.warning("Recovered worker task as interrupted: %s", task_id)
+
+    @staticmethod
+    def _spec_from_row(row: dict[str, Any], task_dir: Path) -> dict[str, Any]:
+        def path_or(key: str, name: str) -> str:
+            value = row.get(key)
+            return value if value else str(task_dir / name)
+
+        return {
+            "task_id": row["id"],
+            "run_id": row["run_id"],
+            "task_dir": str(task_dir),
+            "cwd": row.get("workdir") or str(task_dir),
+            "stdout_path": path_or("stdout_path", "stdout.log"),
+            "stderr_path": path_or("stderr_path", "stderr.log"),
+            "session_export_path": str(task_dir / "session.json"),
+            "cancel_path": str(task_dir / "cancel"),
+            "heartbeat_path": str(task_dir / "heartbeat"),
+            "started_path": str(task_dir / "started.json"),
+            "status_path": str(task_dir / "status.json"),
+            "spec_path": str(task_dir / "launch.json"),
+            "timeout_seconds": int(row.get("timeout_seconds") or 1),
+        }
 
     def _looks_like_our_process(self, pgid: int) -> bool:
         try:
@@ -282,6 +352,9 @@ class AgentSupervisor:
             )
 
     async def _run_task(self, task: dict[str, Any]) -> None:
+        if self.settings.worker_isolated:
+            await self._run_worker_task(task)
+            return
         task_id = task["id"]
         stdout_handle = None
         stderr_handle = None
@@ -465,7 +538,8 @@ class AgentSupervisor:
             usage = {
                 "input_tokens": parsed.input_tokens,
                 "output_tokens": parsed.output_tokens,
-                "cache_tokens": parsed.cache_tokens,
+                "cache_read_tokens": parsed.cache_read_tokens,
+                "cache_write_tokens": parsed.cache_write_tokens,
                 "reasoning_tokens": parsed.reasoning_tokens,
                 "requests": parsed.requests,
                 "steps": parsed.steps,
@@ -474,7 +548,14 @@ class AgentSupervisor:
             actual_model = None
             actual_reasoning = None
             if export_info:
-                for key in ("input_tokens", "output_tokens", "cache_tokens", "reasoning_tokens", "cost_usd"):
+                for key in (
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                    "reasoning_tokens",
+                    "cost_usd",
+                ):
                     if export_info.get(key) is not None:
                         usage[key] = export_info[key]
                 actual_model = export_info.get("actual_model")
@@ -566,14 +647,278 @@ class AgentSupervisor:
             if stderr_handle is not None:
                 stderr_handle.close()
 
+    async def _run_worker_task(self, task: dict[str, Any]) -> None:
+        task_id = task["id"]
+        task_dir = worker_task_dir(self.settings.worker_root, task_id)  # type: ignore[arg-type]
+        ensure_shared_dir(task_dir, self.settings.executor_group)
+        spec_path = task_dir / "launch.json"
+        started_path = task_dir / "started.json"
+        status_path = task_dir / "status.json"
+        workdir: Path | None = None
+        spec: dict[str, Any] | None = None
+        try:
+            if task["cancel_requested"]:
+                await self._finish_without_process(task, status="cancelled", stop_reason="cancelled")
+                return
+            try:
+                project_path = resolve_project(self.settings, task["project"])
+                workdir, _branch = await asyncio.to_thread(
+                    self.worktrees.prepare,
+                    task_id=task_id,
+                    project_path=project_path,
+                    branch=task.get("branch"),
+                    worktree_label=task.get("worktree"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                await self._finish_without_process(
+                    task, status="failed", stop_reason="worktree_error", error=str(exc)[:1000]
+                )
+                return
+            launch = self.adapter.build_launch(task=task, workdir=workdir, tmpdir=task_dir / "tmp")
+            spec = build_spec(
+                task=task,
+                argv=launch.argv,
+                cwd=workdir,
+                task_dir=task_dir,
+                timeout_seconds=int(task["timeout_seconds"]),
+            )
+            atomic_write_json(spec_path, spec)
+            self.repository.update_paths(
+                task_id,
+                artifact_dir=str(task_dir),
+                stdout_path=spec["stdout_path"],
+                stderr_path=spec["stderr_path"],
+                workdir=str(workdir),
+            )
+            start_deadline = time.monotonic() + self.settings.worker_start_timeout_seconds
+            while time.monotonic() < start_deadline:
+                status = read_json(status_path)
+                if status is not None:
+                    await self._finalize_worker(task, spec, status)
+                    return
+                started = read_json(started_path)
+                if started is not None:
+                    await self._monitor_worker_job(task, spec, started)
+                    return
+                if self._stop.is_set():
+                    write_cancel(task_dir, "worker_shutdown")
+                    with suppress(OSError):
+                        spec_path.unlink()
+                    await self._finish_without_process(task, status="interrupted", stop_reason="worker_shutdown")
+                    return
+                fresh = self.repository.get(task_id)
+                if fresh["cancel_requested"]:
+                    write_cancel(task_dir, "cancelled")
+                    with suppress(OSError):
+                        spec_path.unlink()
+                    await self._finish_without_process(task, status="cancelled", stop_reason="cancelled")
+                    return
+                await asyncio.sleep(self.settings.worker_poll_seconds)
+            write_cancel(task_dir, "worker_shutdown")
+            with suppress(OSError):
+                spec_path.unlink()
+            await self._finish_without_process(
+                task, status="failed", stop_reason="worker_unavailable", error="executor worker did not start"
+            )
+        except asyncio.CancelledError:
+            if spec is not None:
+                write_cancel(task_dir, "worker_shutdown")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Worker task setup failed: %s", task_id)
+            if spec is not None:
+                write_cancel(task_dir, "worker_shutdown")
+            await self._finish_without_process(
+                task, status="failed", stop_reason="worker_setup_error", error=str(exc)[:1000]
+            )
+
+    async def _monitor_worker_job(
+        self,
+        task: dict[str, Any],
+        spec: dict[str, Any],
+        started: dict[str, Any],
+    ) -> None:
+        task_id = task["id"]
+        task_dir = Path(spec["task_dir"])
+        status_path = Path(spec["status_path"])
+        heartbeat_path = Path(spec["heartbeat_path"])
+        started_at = started.get("started_at") or isoformat(utcnow())
+        pid = int(started.get("pid") or 0)
+        pgid = int(started.get("pgid") or 0)
+        session_id = started.get("session_id")
+        running = self.repository.mark_running(
+            task_id,
+            workdir=spec["cwd"],
+            session_id=session_id,
+            pid=pid,
+            pgid=pgid,
+            started_at=started_at,
+        )
+        self.publisher.emit_started(running)
+        deadline = parse_iso(started_at).timestamp() + int(task["timeout_seconds"])
+        pending_reason: str | None = None
+        pending_since: float | None = None
+        last_heartbeat = 0.0
+        while True:
+            status = read_json(status_path)
+            if status is not None:
+                await self._finalize_worker(task, spec, status)
+                return
+            now = time.monotonic()
+            if pending_reason is None:
+                if self._stop.is_set():
+                    pending_reason = "worker_shutdown"
+                elif self._memory_violation:
+                    pending_reason = "memory_limit"
+                elif time.time() >= deadline:
+                    pending_reason = "timeout"
+                else:
+                    fresh = self.repository.get(task_id)
+                    if fresh["cancel_requested"]:
+                        pending_reason = "cancelled"
+                if pending_reason is not None:
+                    write_cancel(task_dir, pending_reason)
+                    pending_since = now
+            if (
+                pending_reason is not None
+                and pending_since is not None
+                and (now - pending_since >= self.settings.agent_cancel_grace_seconds)
+            ):
+                fallback_status = {
+                    "worker_shutdown": "interrupted",
+                    "memory_limit": "failed",
+                    "timeout": "failed",
+                    "cancelled": "cancelled",
+                    "worker_lost": "interrupted",
+                }[pending_reason]
+                await self._finalize_worker(
+                    task,
+                    spec,
+                    {
+                        "state": fallback_status,
+                        "stop_reason": pending_reason,
+                        "started_at": started_at,
+                        "finished_at": isoformat(utcnow()),
+                        "summary": f"worker did not acknowledge {pending_reason}",
+                        "exit_code": None,
+                    },
+                )
+                return
+            if now - last_heartbeat >= self.settings.agent_heartbeat_seconds:
+                self.repository.heartbeat(task_id)
+                last_heartbeat = now
+                heartbeat = _read_heartbeat(heartbeat_path)
+                heartbeat_ts = heartbeat
+                if heartbeat_ts is None:
+                    with suppress(ValueError):
+                        heartbeat_ts = parse_iso(started_at).timestamp()
+                if (
+                    heartbeat_ts is not None
+                    and time.time() - heartbeat_ts > self.settings.worker_heartbeat_stale_seconds
+                    and pending_reason is None
+                ):
+                    pending_reason = "worker_lost"
+                    write_cancel(task_dir, "worker_shutdown")
+                    pending_since = now
+            await asyncio.sleep(self.settings.worker_poll_seconds)
+
+    async def _finalize_worker(self, task: dict[str, Any], spec: dict[str, Any], status: dict[str, Any]) -> None:
+        task_id = task["id"]
+        state = status.get("state")
+        if state not in {"completed", "failed", "cancelled", "interrupted"}:
+            state = "interrupted"
+        started_at = status.get("started_at") or task.get("started_at")
+        finished_at = status.get("finished_at") or isoformat(utcnow())
+        usage = {
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_tokens": None,
+            "cache_write_tokens": None,
+            "reasoning_tokens": None,
+            "requests": None,
+            "steps": None,
+            "cost_usd": None,
+        }
+        usage.update({key: value for key, value in (status.get("usage") or {}).items() if key in usage})
+        resources = {
+            "cpu_peak_percent": None,
+            "ram_peak_bytes": None,
+            "disk_bytes": None,
+            "active_seconds": None,
+        }
+        resources.update(
+            {key: value for key, value in (status.get("resource_usage") or {}).items() if key in resources}
+        )
+        unknown = [key for key, value in usage.items() if value is None]
+        limits_before = status.get("limits_before")
+        limits_after = status.get("limits_after")
+        if limits_before is None and limits_after is None:
+            unknown.append("limits")
+        if not status.get("actual_reasoning"):
+            unknown.append("actual_reasoning")
+        if not status.get("actual_model"):
+            unknown.append("actual_model")
+        metrics = {
+            "task_id": task_id,
+            "run_id": task["run_id"],
+            "provider": task["provider"],
+            "subscription": task["subscription"],
+            "model": task["model"],
+            "requested_reasoning": task.get("reasoning"),
+            "actual_reasoning": status.get("actual_reasoning"),
+            "requested_model": task["model"],
+            "actual_model": status.get("actual_model"),
+            "model_mismatch": bool(status.get("actual_model") and status["actual_model"] != task["model"]),
+            "session_id": status.get("session_id") or task.get("session_id"),
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "duration_ms": status.get("duration_ms"),
+            "active_seconds": status.get("active_seconds"),
+            "usage": usage,
+            "resource_usage": resources,
+            "exit_code": status.get("exit_code"),
+            "stop_reason": status.get("stop_reason") or state,
+            "provider_stop_reason": status.get("provider_stop_reason"),
+            "limits_before": limits_before,
+            "limits_after": limits_after,
+            "limit_reset_at": None,
+            "retries": max(0, int(task.get("attempts", 1)) - 1),
+            "attempts": int(task.get("attempts", 1)),
+            "unknown_metrics": sorted(set(unknown)),
+        }
+        if status.get("provider_outcome"):
+            metrics["provider_outcome"] = status["provider_outcome"]
+        summary = status.get("summary") or status.get("error") or status.get("stop_reason") or state
+        session_export = status.get("session_export_path")
+        session_export_path = Path(session_export) if session_export and Path(session_export).exists() else None
+        finished = self.repository.finish(
+            task_id,
+            status=state,
+            finished_at=finished_at,
+            exit_code=status.get("exit_code"),
+            stop_reason=status.get("stop_reason") or state,
+            result_available=bool(summary),
+            result_summary=str(summary)[: self.settings.agent_log_tail_bytes],
+            metrics=metrics,
+            artifact_dir=spec["task_dir"],
+            stdout_path=spec["stdout_path"],
+            stderr_path=spec["stderr_path"],
+            session_export_path=str(session_export_path) if session_export_path else None,
+            error=status.get("error"),
+            session_id=status.get("session_id"),
+        )
+        if not finished["started_event_emitted"] and finished["started_at"]:
+            self.publisher.emit_started(finished)
+        self.publisher.emit_terminal(finished)
+
     async def _wait_for_session(self, stdout_path: Path, process: subprocess.Popen[bytes]) -> str | None:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            parsed = parse_jsonl_stdout(stdout_path, tail_bytes=64 * 1024)
-            if parsed.session_id:
-                return parsed.session_id
+            session = read_session_id(stdout_path)
+            if session:
+                return session
             if process.poll() is not None:
-                return parsed.session_id
+                return read_session_id(stdout_path)
             await asyncio.sleep(0.2)
         return None
 
@@ -615,7 +960,8 @@ class AgentSupervisor:
             "usage": {
                 "input_tokens": None,
                 "output_tokens": None,
-                "cache_tokens": None,
+                "cache_read_tokens": None,
+                "cache_write_tokens": None,
                 "reasoning_tokens": None,
                 "requests": None,
                 "steps": None,
@@ -653,3 +999,11 @@ class AgentSupervisor:
 
 async def run_supervisor(settings: Settings) -> int:
     return await AgentSupervisor(settings).run()
+
+
+def _read_heartbeat(path: Path) -> float | None:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+        return parse_iso(text).timestamp() if text else None
+    except (OSError, ValueError):
+        return None

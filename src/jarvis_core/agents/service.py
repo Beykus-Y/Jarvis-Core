@@ -59,6 +59,7 @@ class AgentControlService:
                     "version": state.get("version"),
                     "checked_at": checked,
                     "supervisor_running": not stale,
+                    "isolation": self._isolation(),
                     "capabilities": self.adapter.describe(),
                 }
             ]
@@ -110,6 +111,9 @@ class AgentControlService:
                 },
             )
             entry["models"].append(model)
+        latest_limits = self._latest_provider_limits()
+        for provider, entry in providers.items():
+            entry["latest_observed"] = latest_limits.get(provider)
         projects = self._project_names()
         active = len(self.repository.list_active())
         return {
@@ -136,6 +140,7 @@ class AgentControlService:
             "providers": list(providers.values()),
             "projects": projects,
             "models": list(self.settings.opencode_allowed_models),
+            "isolation": self._isolation(),
         }
 
     # ------------------------------------------------------------------- tasks
@@ -289,6 +294,33 @@ class AgentControlService:
         return self._view(row)
 
     # ----------------------------------------------------------------- internals
+
+    def _isolation(self) -> dict[str, Any]:
+        return {
+            "mode": "separate-worker" if self.settings.worker_isolated else "local-fallback",
+            "executor_user": self.settings.executor_user,
+            "worker_root": str(self.settings.worker_root) if self.settings.worker_root else None,
+            "shared_budget": "jarvisworkers.slice",
+            "control_data_dir": str(self.settings.data_dir),
+        }
+
+    def _latest_provider_limits(self) -> dict[str, dict[str, Any]]:
+        rows = self.db.fetchall(
+            "SELECT provider, metrics_json FROM agent_tasks WHERE metrics_json IS NOT NULL "
+            "ORDER BY COALESCE(finished_at, created_at) DESC LIMIT 200"
+        )
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if row["provider"] in result:
+                continue
+            try:
+                metrics = json.loads(row["metrics_json"])
+            except ValueError:
+                continue
+            limits = metrics.get("limits_after") or metrics.get("limits_before")
+            if limits is not None:
+                result[row["provider"]] = limits
+        return result
 
     def _project_names(self) -> list[str]:
         root = self.settings.resolved_projects_root
