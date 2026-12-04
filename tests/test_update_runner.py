@@ -127,6 +127,7 @@ class FixtureTarget:
         self.fail_health = fail_health
         self.active_jobs = 1 if timeout else 0
         self.fenced: bool | None = False
+        self.fail_fence = False
         self.backups: list[str] = []
         self.restored: list[str] = []
         (root / "active-release.json").write_text(canonical({"commit": "b" * 40}).decode())
@@ -134,6 +135,9 @@ class FixtureTarget:
 
     def fence_writes(self):
         self.events.append("fence")
+        if self.fail_fence:
+            self.fenced = None
+            return False
         self.fenced = True
         return True
 
@@ -234,6 +238,29 @@ def test_drain_timeout_does_not_stop_jobs_or_restore_backup(signed_stage):
     assert result.status == "aborted"
     assert target.active_jobs == 1
     assert target.events == ["fence", "drain", "unfence"]
+    assert not target.backups and not target.restored
+
+
+def test_replay_ticket_is_consumed_once(signed_stage):
+    _, _, paths = signed_stage
+    ledger = ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())
+    ledger.consume("approval-fixture-0001", consumed_at=NOW.isoformat())
+    with pytest.raises(UpdateVerificationError, match="already been consumed"):
+        ledger.consume("approval-fixture-0001", consumed_at=NOW.isoformat())
+
+
+def test_unknown_fence_state_stops_for_manual_recovery(signed_stage):
+    verifier, _, paths = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / "fake-unknown-fence"
+    target_root.mkdir(mode=0o700)
+    target = FixtureTarget(target_root)
+    target.fail_fence = True
+    result = UpdateCoordinator(ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())).apply_to_fake_target(
+        release, target
+    )
+    assert result.status == "manual_recovery"
+    assert target.events == ["fence"]
     assert not target.backups and not target.restored
 
 

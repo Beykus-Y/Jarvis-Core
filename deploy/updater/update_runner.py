@@ -397,8 +397,12 @@ class ReleaseVerifier:
 
 
 def _strict_state_file(path: Path, *, owner_uid: int, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
-    if not path.exists():
+    try:
+        path.lstat()
+    except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise UpdateVerificationError("updater state file is inaccessible") from exc
     data = _read_file(path, owner_uid=owner_uid, max_bytes=max_bytes, immutable=False)
     return _decode_object(data, label="updater state")
 
@@ -443,7 +447,6 @@ class ReplayLedger:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             ledger_path = self.state_root / "used-approvals.json"
             ledger = _strict_state_file(ledger_path, owner_uid=self.owner_uid)
-            _exact_fields(ledger, set(ledger), "replay ledger")
             if any(not isinstance(k, str) or not APPROVAL_ID_RE.fullmatch(k) for k in ledger):
                 raise UpdateVerificationError("replay ledger contains invalid ids")
             if any(not isinstance(v, str) or len(v) > 32 for v in ledger.values()):
@@ -550,20 +553,34 @@ class UpdateCoordinator:
             self.ledger.consume(release.approval_id, consumed_at=datetime.now(timezone.utc).isoformat())
             previous_commit = _fake_current_commit(target.root)
             if not target.fence_writes():
-                return TransactionResult("aborted", release.commit, "not_needed", "write fence unavailable")
+                if target.fence_state() is True:
+                    target.release_fence()
+                    return TransactionResult("aborted", release.commit, "not_needed", "write fence unavailable")
+                return TransactionResult(
+                    "manual_recovery", release.commit, "not_attempted", "write fence state unknown"
+                )
             if not target.wait_quiescent(self.drain_timeout_seconds):
                 if target.fence_state() is True:
                     target.release_fence()
-                return TransactionResult("aborted", release.commit, "not_needed", "drain timed out")
+                    return TransactionResult("aborted", release.commit, "not_needed", "drain timed out")
+                return TransactionResult(
+                    "manual_recovery", release.commit, "not_attempted", "drain fence state unknown"
+                )
             if not target.stop_writers():
                 if target.fence_state() is True:
                     target.release_fence()
-                return TransactionResult("aborted", release.commit, "not_needed", "writer stop failed")
+                    return TransactionResult("aborted", release.commit, "not_needed", "writer stop failed")
+                return TransactionResult(
+                    "manual_recovery", release.commit, "not_attempted", "writer fence state unknown"
+                )
             backup_id = target.backup()
             if not backup_id:
                 if target.fence_state() is True:
                     target.release_fence()
-                return TransactionResult("aborted", release.commit, "not_needed", "backup failed")
+                    return TransactionResult("aborted", release.commit, "not_needed", "backup failed")
+                return TransactionResult(
+                    "manual_recovery", release.commit, "not_attempted", "backup fence state unknown"
+                )
             try:
                 if not target.migrate(release):
                     raise RuntimeError("migration failed")
