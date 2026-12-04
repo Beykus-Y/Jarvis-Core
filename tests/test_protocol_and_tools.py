@@ -62,6 +62,7 @@ async def test_modern_client_tools_lifecycle(server):
             "cancel_agent_task",
             "list_active_agent_tasks",
             "get_agent_limits",
+            "get_agent_preflight",
         } <= tools
 
         ping = (await client.call_tool("ping")).structured_content
@@ -73,6 +74,17 @@ async def test_modern_client_tools_lifecycle(server):
         assert info["capabilities"]["events"]["supported"] is True
         assert info["execution"]["real_ai_models"] is False
         assert info["execution"]["arbitrary_shell"] is False
+        assert "executors" in info["execution"]["agent_runtime"]
+        assert "control_data_dir" not in str(info["execution"]["agent_runtime"])
+        preflight = (
+            await client.call_tool(
+                "get_agent_preflight",
+                {"project": "not-configured", "model": "opencode/model-not-configured"},
+            )
+        ).structured_content
+        assert preflight["request"]["project"] == "not-configured"
+        assert preflight["model"]["allowed"] is False
+        assert preflight["billing"]["cli_cost_usd_is_confirmed_charge"] is False
 
         task = (
             await client.call_tool("register_test_task", {"delay_seconds": 0.2, "label": "smoke"})
