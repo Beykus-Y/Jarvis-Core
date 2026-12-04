@@ -169,15 +169,22 @@ class TerminalOutcome:
 class DurableOutcomeOutbox:
     """Immutable, fixed-root terminal records outside the rollback DB snapshot."""
 
-    def __init__(self, root: Path, *, owner_uid: int):
+    def __init__(self, root: Path, *, owner_uid: int, reader_gid: int | None = None):
         if not root.is_absolute() or ".." in root.parts:
             raise UpdateVerificationError("update outcome outbox root is not canonical")
+        if reader_gid is not None and (type(reader_gid) is not int or reader_gid < 0):
+            raise UpdateVerificationError("update outcome reader group id is invalid")
+        if reader_gid is not None and owner_uid != 0:
+            raise UpdateVerificationError("group-readable update outcomes require a root writer")
         self.root = root
         self.owner_uid = owner_uid
+        self.reader_gid = reader_gid
 
     def _check_root(self) -> None:
         _check_directory_chain(self.root.parent, owner_uid=self.owner_uid)
-        _check_directory(self.root, owner_uid=self.owner_uid, sealed=False)
+        info = _check_directory(self.root, owner_uid=self.owner_uid, sealed=False)
+        if self.reader_gid is not None and (info.st_gid != self.reader_gid or stat.S_IMODE(info.st_mode) != 0o750):
+            raise UpdateVerificationError("update outcome directory is not root-owned with the approved reader group")
 
     def _path(self, update_id: str) -> Path:
         stable_update_event_id(update_id)
@@ -217,7 +224,11 @@ class DurableOutcomeOutbox:
                 with os.fdopen(fd, "wb", closefd=True) as handle:
                     handle.write(data)
                     handle.flush()
-                    os.fchmod(handle.fileno(), 0o400)
+                    if self.reader_gid is None:
+                        os.fchmod(handle.fileno(), 0o400)
+                    else:
+                        os.fchown(handle.fileno(), self.owner_uid, self.reader_gid)
+                        os.fchmod(handle.fileno(), 0o440)
                     os.fsync(handle.fileno())
                 os.replace(temp, path)
             finally:
@@ -235,6 +246,17 @@ class DurableOutcomeOutbox:
     def read(self, update_id: str) -> TerminalOutcome:
         self._check_root()
         path = self._path(update_id)
+        if self.reader_gid is not None:
+            info = path.lstat()
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != self.owner_uid
+                or info.st_gid != self.reader_gid
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o440
+            ):
+                raise UpdateVerificationError("update outcome file failed approved reader-group ownership checks")
         raw = _read_file(path, owner_uid=self.owner_uid, max_bytes=MAX_OUTCOME_BYTES, immutable=True)
         parsed = _decode_object(raw, label="terminal update outcome")
         outcome = TerminalOutcome.from_mapping(parsed)
@@ -255,6 +277,26 @@ class DurableOutcomeOutbox:
                 raise UpdateVerificationError("update outcome directory contains an invalid record name")
             outcomes.append(self.read(update_id))
         return outcomes
+
+    def preflight(self) -> None:
+        """Validate the fixed outbox boundary before an update can drain work."""
+        self._check_root()
+        for name in os.listdir(self.root):
+            if name == ".outcome.lock":
+                path = self.root / name
+                info = path.lstat()
+                if (
+                    stat.S_ISLNK(info.st_mode)
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != self.owner_uid
+                    or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                ):
+                    raise UpdateVerificationError("update outcome lock failed preflight ownership checks")
+            elif name.endswith(".json"):
+                self.read(name[:-5])
+            else:
+                raise UpdateVerificationError("update outbox contains an unexpected or incomplete entry")
 
 
 class UpdateEventSink(Protocol):

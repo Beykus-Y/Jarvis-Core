@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 REPOSITORY = "Beykus-Y/Jarvis-Core"
 GITHUB_API_HOST = "api.github.com"
 CI_WORKFLOW_NAME = "CI"
-REQUIRED_CI_JOBS = frozenset({"test (3.10)", "test (3.12)"})
+REQUIRED_CI_JOBS = frozenset({"test (3.10)", "test (3.12)", "package-candidate"})
 MAX_GITHUB_RESPONSE_BYTES = 1024 * 1024
 MANIFEST_NAME = "release-manifest.json"
 MANIFEST_SIGNATURE_NAME = "release-manifest.sig"
