@@ -170,7 +170,7 @@ async def test_cancelling_one_isolated_task_leaves_peer_running(agent_cfg, fake_
 
 
 @pytest.mark.asyncio
-async def test_worker_shutdown_drains_started_tasks_without_cancelling_them(agent_cfg, fake_opencode, tmp_path):
+async def test_supervisor_shutdown_drains_to_one_without_cancelling_running_tasks(agent_cfg, fake_opencode, tmp_path):
     cfg = _isolated_settings(agent_cfg, fake_opencode, tmp_path, capacity=2)
     active_dir = tmp_path / "active"
     fake_opencode.set_control(sleep_seconds=1.5, active_dir=str(active_dir))
@@ -182,16 +182,23 @@ async def test_worker_shutdown_drains_started_tasks_without_cancelling_them(agen
     try:
         worker.start()
         await asyncio.sleep(0.3)
-        task = runtime.agents.start(
-            project="demo", model="opencode/test-model", prompt="Drain this task", timeout_seconds=20
-        )
-        task_id = task["task_id"]
-        await _wait_for(lambda: len(list(active_dir.glob("*"))) == 1)
-        await asyncio.to_thread(worker.stop)
-        finished = await _wait_terminal(runtime.agents, task_id)
-        assert finished["status"] == "completed", finished
-    finally:
+        tasks = [
+            runtime.agents.start(
+                project="demo", model="opencode/test-model", prompt=f"Drain task {i}", timeout_seconds=20
+            )
+            for i in range(3)
+        ]
+        ids = [task["task_id"] for task in tasks]
+        await _wait_for(lambda: len(list(active_dir.glob("*"))) == 2)
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=30)
+        for task_id in ids[:2]:
+            finished = await _wait_terminal(runtime.agents, task_id)
+            assert finished["status"] == "completed", finished
+        assert runtime.agents.status(ids[2])["status"] == "queued"
+    finally:
+        supervisor._stop.set()
+        if not supervisor_task.done():
+            await asyncio.wait_for(supervisor_task, timeout=30)
         worker.stop()
         await runtime.stop()
