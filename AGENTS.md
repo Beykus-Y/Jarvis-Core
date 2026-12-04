@@ -113,6 +113,9 @@ deploy/            Nginx/systemd/env примеры, не устанавлива
 - Ошибки callback-проверки отдавать как `-32015` с категорией в `data.reason`.
 - Не ослаблять `validate_token_resource`, PKCE, redirect URI validation и scope
   checks.
+- CSP login-страницы должен разрешать только `self` и точный
+  `https://chatgpt.com/connector_platform_oauth_redirect`; не заменять на `*`.
+- Успешный POST `/oauth/login` обязан отвечать `303 See Other` (хотфикс Edge).
 - Не хранить access/refresh tokens, authorization codes и пароли в plaintext.
 - Не добавлять OAuth endpoints в обход SDK без крайней необходимости.
 - Публичный URL должен быть origin-only; issuer канонизируется SDK с `/`, и

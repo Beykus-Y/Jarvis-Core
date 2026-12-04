@@ -525,7 +525,8 @@ class SQLiteOAuthProvider:
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": (
-                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "form-action 'self' https://chatgpt.com/connector_platform_oauth_redirect; "
                 "frame-ancestors 'none'; base-uri 'none'"
             ),
         }
@@ -660,7 +661,10 @@ against a local scrypt hash and is never logged.</p>
             state=pending.state,
             iss=self.issuer,
         )
-        return RedirectResponse(target, status_code=302, headers=self._response_headers())
+        # 303 makes the browser follow the redirect with GET after the password POST.
+        # Edge requires this for the ChatGPT connector callback. The CSP
+        # form-action allow-list stays scoped to the exact ChatGPT callback.
+        return RedirectResponse(target, status_code=303, headers=self._response_headers())
 
     def _client_ip(self, request: Request) -> str:
         if self.settings.trust_proxy_headers:

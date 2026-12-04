@@ -56,6 +56,10 @@ Jarvis Core — локальный процесс, который публику
 - Сравнение — constant-time.
 - Login page:
   - `Cache-Control: no-store`;
+  - `form-action` разрешает только `self` и точный ChatGPT callback
+    `https://chatgpt.com/connector_platform_oauth_redirect`; wildcard запрещён;
+  - успешный POST отвечает `303 See Other`, чтобы Edge корректно выполнил
+    redirect после пароля;
   - CSP `default-src 'none'; form-action 'self'; frame-ancestors 'none'`;
   - `X-Frame-Options: DENY`;
   - `Referrer-Policy: no-referrer`;

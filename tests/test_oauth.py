@@ -96,6 +96,9 @@ async def login(
     assert page.status_code == 200, page.text
     assert "Authorize Jarvis Core" in page.text
     assert "Owner password" in page.text
+    csp = page.headers["content-security-policy"]
+    assert "form-action 'self' https://chatgpt.com/connector_platform_oauth_redirect" in csp
+    assert "form-action *" not in csp
     request_id = parse_qs(urlsplit(login_url).query)["request_id"][0]
     response = await http.post(
         base_url + "/oauth/login",
@@ -121,7 +124,7 @@ async def authorization_code(
         resource=base_url + "/mcp",
     )
     response = await login(http, base_url, login_url)
-    assert response.status_code == 302, response.text
+    assert response.status_code == 303, response.text
     query = parse_qs(urlsplit(response.headers["location"]).query)
     assert query["state"] == ["state-value"]
     assert query["iss"] == [base_url + "/"]
@@ -404,6 +407,31 @@ async def test_confidential_client_secret_is_encrypted_and_usable(oauth_settings
         )
         assert token_response.status_code == 200, token_response.text
         assert token_response.json()["scope"] == "jarvis.read"
+
+
+@pytest.mark.asyncio
+async def test_oauth_login_csp_and_303_redirect(oauth_settings, server_factory):
+    server = server_factory(oauth_settings, public_url_from_bind=True)
+    async with httpx2.AsyncClient() as http:
+        client = await register_client(http, server.base_url, scope="jarvis.read")
+        _verifier, challenge = pkce_pair()
+        login_url = await start_authorize(
+            http,
+            server.base_url,
+            client["client_id"],
+            scope="jarvis.read",
+            challenge=challenge,
+            resource=server.url,
+        )
+        page = await http.get(login_url)
+        csp = page.headers["content-security-policy"]
+        assert "form-action 'self' https://chatgpt.com/connector_platform_oauth_redirect" in csp
+        assert "https://chatgpt.com/connector_platform_oauth_redirect" in csp
+        assert "https://evil.example" not in csp
+        assert "form-action *" not in csp
+        response = await login(http, server.base_url, login_url)
+        assert response.status_code == 303
+        assert "code=" in response.headers["location"]
 
 
 @pytest.mark.asyncio
