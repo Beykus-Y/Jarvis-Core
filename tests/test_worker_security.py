@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from conftest import FakeOpenCode, make_git_project
 
 from jarvis_core.agents.supervisor import AgentSupervisor
 from jarvis_core.agents.util import (
@@ -15,8 +17,10 @@ from jarvis_core.agents.util import (
     secure_read_bytes,
     secure_read_json,
 )
+from jarvis_core.agents.worker import AgentWorker, WorkerConfig
 from jarvis_core.agents.worker_protocol import (
     WorkerProtocolError,
+    build_spec,
     read_json,
     validate_spec_paths,
 )
@@ -132,6 +136,58 @@ def test_worker_read_json_never_follows_symlink(tmp_path):
     (task_dir / "launch.json").symlink_to(victim)
 
     assert read_json(task_dir / "launch.json", root=root, allowed_uids=None) is None
+
+
+def test_isolated_worker_passes_exact_worktree_git_trust_to_child(tmp_path):
+    worker_root = (tmp_path / "worker").resolve()
+    project = make_git_project(worker_root / "projects", "demo")
+    workdir = worker_root / "worktrees" / "agent_git_env"
+    workdir.parent.mkdir(parents=True)
+    base_sha = subprocess.run(
+        ["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            f"safe.directory={project}",
+            "-C",
+            str(project),
+            "worktree",
+            "add",
+            "-b",
+            "jarvis/agent_git_env",
+            str(workdir),
+            base_sha,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    fake = FakeOpenCode(tmp_path / "fake-bin")
+    capture = tmp_path / "child-git-env.json"
+    fake.set_control(capture_git_env=str(capture))
+    task_dir = worker_root / "tasks" / "agent_git_env"
+    task_dir.mkdir(parents=True)
+    spec = build_spec(
+        task={"id": "agent_git_env", "run_id": "run_git_env"},
+        argv=[str(fake.path), "run"],
+        cwd=workdir,
+        task_dir=task_dir,
+        timeout_seconds=5,
+    )
+    validate_spec_paths(spec, worker_root)
+    worker = AgentWorker(WorkerConfig(worker_root=worker_root, home=str(tmp_path / "worker-home")))
+
+    assert worker._execute(spec, task_dir) is True
+    captured = json.loads(capture.read_text())
+    assert captured == {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": str(workdir.resolve()),
+    }
+    assert capture.with_suffix(".probe").read_text() == "0"
+    status = json.loads((task_dir / "status.json").read_text())
+    assert status["state"] == "completed"
 
 
 def test_recovery_reconstructs_spec_from_sqlite_not_launch_json(settings, tmp_path):

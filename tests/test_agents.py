@@ -21,6 +21,7 @@ from conftest import (
 from mcp import Client
 
 from jarvis_core.agents.supervisor import AgentSupervisor
+from jarvis_core.agents.util import request_fingerprint
 from jarvis_core.events import get_event_definition
 from jarvis_core.runtime import JarvisRuntime
 
@@ -320,17 +321,21 @@ async def test_subprocess_supervisor_delivers_native_completion_webhook(
                 )
             ).structured_content
         assert task["status"] == "queued"
-        delivered = await wait_for(
-            lambda: next((e for e in receiver.events if e["payload"]["name"] == "task.completed"), None),
-            timeout=20,
-        )
+
+        def matching_events():
+            events = [event for event in receiver.events if event["payload"]["data"].get("task_id") == task["task_id"]]
+            names = {event["payload"]["name"] for event in events}
+            return events if names >= {"task.started", "task.completed"} else None
+
+        delivered_events = await wait_for(matching_events, timeout=20)
+        delivered = next(event for event in delivered_events if event["payload"]["name"] == "task.completed")
         payload = delivered["payload"]
         assert payload["name"] == "task.completed"
         assert payload["data"]["task_id"] == task["task_id"]
         assert payload["data"]["executor"] == "opencode"
         assert payload["data"]["model"] == "opencode/test-model"
         assert delivered["signature_valid"] is True
-        names = {event["payload"]["name"] for event in receiver.events}
+        names = {event["payload"]["name"] for event in delivered_events}
         assert {"task.started", "task.completed"} <= names
         async with Client(server.url) as client:
             result = (await client.call_tool("get_agent_task_result", {"task_id": task["task_id"]})).structured_content
@@ -580,3 +585,185 @@ def test_worker_env_example_has_no_control_secrets():
     assert "JARVIS_OAUTH_PASSWORD_HASH" not in text
     assert "JARVIS_DB_PATH" not in text
     assert "JARVIS_WORKER_ROOT" in text
+
+
+@pytest.mark.asyncio
+async def test_mcp_task_uses_verified_base_sha_without_touching_main(
+    settings, fake_opencode: FakeOpenCode, project_root: Path, server_factory
+):
+    project = project_root / "demo"
+    base_sha = subprocess.run(
+        ["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run(["git", "-C", str(project), "branch", "selected/base", base_sha], check=True)
+    (project / "README.md").write_text("# changed on main\n")
+    subprocess.run(["git", "-C", str(project), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(project), "commit", "-qm", "main advances"], check=True)
+    main_sha = subprocess.run(
+        ["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert main_sha != base_sha
+
+    cfg = agent_settings(settings, fake_opencode, project_root)
+    runs_file = settings.data_dir.parent / "fake-opencode-runs.txt"
+    fake_opencode.set_control(run_count_file=str(runs_file))
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
+    server = server_factory(cfg)
+    try:
+        async with Client(server.url) as client:
+            rejected = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "This must not be queued.",
+                    "expected_base_sha": "not-a-sha",
+                },
+            )
+            assert rejected.is_error
+            assert "full hexadecimal commit SHA" in rejected.content[0].text
+            invalid_branch = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "This must not be queued.",
+                    "branch": "../DEV",
+                },
+            )
+            assert invalid_branch.is_error
+            assert "safe git ref" in invalid_branch.content[0].text
+            mismatch = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "This must not be queued.",
+                    "base_ref": "selected/base",
+                    "expected_base_sha": "0" * 40,
+                },
+            )
+            assert mismatch.is_error
+            assert "base ref mismatch" in mismatch.content[0].text
+
+            legacy_args = {
+                "project": "demo",
+                "executor": "opencode",
+                "model": "opencode/test-model",
+                "reasoning": None,
+                "prompt": "Legacy v4 task.",
+                "timeout_seconds": 5,
+                "branch": None,
+                "worktree": None,
+            }
+            legacy_id = "legacy-v4-pending"
+            runtime.agents.repository.create(
+                task_id=legacy_id,
+                run_id="run_legacy_v4_pending",
+                request_hash=request_fingerprint(legacy_args),
+                project="demo",
+                project_path=str(project),
+                executor="opencode",
+                provider="opencode",
+                model="opencode/test-model",
+                reasoning=None,
+                subscription="OpenCode Personal",
+                prompt="Legacy v4 task.",
+                timeout_seconds=5,
+                branch=None,
+                worktree=None,
+            )
+            legacy_retry = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "Legacy v4 task.",
+                    "timeout_seconds": 5,
+                    "task_id": legacy_id,
+                },
+            )
+            assert legacy_retry.is_error is False, legacy_retry.content
+            assert legacy_retry.structured_content["idempotent"] is True
+            assert legacy_retry.structured_content["base_sha"] in {None, main_sha}
+
+            args = {
+                "project": "demo",
+                "model": "opencode/test-model",
+                "prompt": "Return a short result.",
+                "task_id": "verified-base",
+                "base_ref": "selected/base",
+                "expected_base_sha": base_sha,
+                "timeout_seconds": 5,
+            }
+            first_response = await client.call_tool("start_agent_task", args)
+            assert first_response.is_error is False, first_response.content
+            task = first_response.structured_content
+            subprocess.run(
+                ["git", "-C", str(project), "branch", "-f", "selected/base", main_sha],
+                check=True,
+                capture_output=True,
+            )
+            replay_response = await client.call_tool("start_agent_task", args)
+            assert replay_response.is_error is False, replay_response.content
+            replay = replay_response.structured_content
+            assert replay["task_id"] == task["task_id"]
+            assert replay["idempotent"] is True
+            assert task["base_sha"] == base_sha
+            assert task["base_ref"] == "selected/base"
+            status = None
+            deadline = asyncio.get_running_loop().time() + 15
+            while asyncio.get_running_loop().time() < deadline:
+                status = (
+                    await client.call_tool("get_agent_task_status", {"task_id": task["task_id"]})
+                ).structured_content
+                if status["status"] in {"completed", "failed", "interrupted"}:
+                    break
+                await asyncio.sleep(0.05)
+            assert status is not None and status["status"] == "completed", status
+            assert status["base_sha"] == base_sha
+            assert status["branch"] == "jarvis/verified-base"
+            row = runtime.db.fetchone("SELECT workdir FROM agent_tasks WHERE id=?", (task["task_id"],))
+            workdir = Path(row["workdir"])
+            actual_worktree_sha = subprocess.run(
+                ["git", "-C", str(workdir), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            assert actual_worktree_sha == base_sha
+            legacy_status = None
+            legacy_deadline = asyncio.get_running_loop().time() + 15
+            while asyncio.get_running_loop().time() < legacy_deadline:
+                legacy_status = (
+                    await client.call_tool("get_agent_task_status", {"task_id": legacy_id})
+                ).structured_content
+                if legacy_status["status"] in {"completed", "failed", "interrupted"}:
+                    break
+                await asyncio.sleep(0.05)
+            assert legacy_status is not None and legacy_status["status"] == "completed", legacy_status
+            assert legacy_status["base_ref"] == "HEAD"
+            assert legacy_status["base_sha"] == main_sha
+            assert runs_file.read_text().splitlines() == ["run", "run"]
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+                ).stdout.strip()
+                == main_sha
+            )
+            bad_ref = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "Must fail before queueing.",
+                    "base_ref": "does-not-exist",
+                },
+            )
+            assert bad_ref.is_error
+            assert "does not resolve to a commit" in bad_ref.content[0].text
+    finally:
+        server.stop()
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=15)
+        await runtime.stop()

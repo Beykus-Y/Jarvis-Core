@@ -27,10 +27,15 @@ class WorktreeManager:
         project_path: Path,
         branch: str | None,
         worktree_label: str | None,
-    ) -> tuple[Path, str]:
+        base_sha: str | None,
+    ) -> tuple[Path, str, str]:
         project_path = project_path.resolve()
         env = child_environment()
         env["GIT_TERMINAL_PROMPT"] = "0"
+        # Trust only the configured repository root and this task's worktree.
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "safe.directory"
+        env["GIT_CONFIG_VALUE_0"] = str(project_path)
         try:
             top = subprocess.run(
                 ["git", "-C", str(project_path), "rev-parse", "--show-toplevel"],
@@ -54,16 +59,63 @@ class WorktreeManager:
             raise WorktreeError(f"worktree path already exists for task {task_id}")
         ensure_shared_dir(worktree_path.parent, self.settings.executor_group)
         branch_check = subprocess.run(
-            ["git", "-C", str(project_path), "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            [
+                "git",
+                "-c",
+                f"safe.directory={project_path}",
+                "-C",
+                str(project_path),
+                "show-ref",
+                "--verify",
+                "--quiet",
+                f"refs/heads/{branch_name}",
+            ],
             cwd=project_path,
             env=env,
             timeout=30,
             check=False,
         )
         if branch_check.returncode == 0:
-            argv = ["git", "-C", str(project_path), "worktree", "add", str(worktree_path), branch_name]
-        else:
-            argv = ["git", "-C", str(project_path), "worktree", "add", str(worktree_path), "-b", branch_name, "HEAD"]
+            raise WorktreeError(f"task branch already exists: {branch_name}; choose a unique branch name")
+        if not base_sha:
+            # v4 queued tasks predate persisted base commits. Resolve local
+            # HEAD once at dequeue time; never fetch or change the main copy.
+            base_result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"safe.directory={project_path}",
+                    "-C",
+                    str(project_path),
+                    "rev-parse",
+                    "--verify",
+                    "HEAD^{commit}",
+                ],
+                cwd=project_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if base_result.returncode != 0:
+                raise WorktreeError("legacy task base is unavailable: local HEAD does not resolve to a commit")
+            base_sha = base_result.stdout.strip().lower()
+        if len(base_sha) not in {40, 64} or any(ch not in "0123456789abcdef" for ch in base_sha.lower()):
+            raise WorktreeError("verified base commit SHA is missing or invalid")
+        argv = [
+            "git",
+            "-c",
+            f"safe.directory={project_path}",
+            "-C",
+            str(project_path),
+            "worktree",
+            "add",
+            str(worktree_path),
+            "-b",
+            branch_name,
+            base_sha,
+        ]
         try:
             result = subprocess.run(
                 argv,
@@ -82,4 +134,4 @@ class WorktreeManager:
         if self.settings.worker_isolated:
             ensure_shared_dir(worktree_path, self.settings.executor_group)
             make_tree_group_writable(worktree_path, self.settings.executor_group)
-        return worktree_path, branch_name
+        return worktree_path, branch_name, base_sha

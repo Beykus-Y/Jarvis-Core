@@ -17,7 +17,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -191,6 +191,8 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     prompt TEXT NOT NULL,
     timeout_seconds INTEGER NOT NULL,
     branch TEXT,
+    base_ref TEXT,
+    base_sha TEXT,
     worktree TEXT,
     workdir TEXT,
     status TEXT NOT NULL CHECK (
@@ -290,6 +292,23 @@ class Database:
         elif version == 3:
             self.connection.executescript(AGENT_SCHEMA)
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        elif version == 4:
+            # Serialize first-start migrations and re-read after acquiring the
+            # write lock: another server process may have completed v5 while
+            # this connection was opening.
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+                if version == 4:
+                    self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_ref TEXT")
+                    self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_sha TEXT")
+                    self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                elif version != SCHEMA_VERSION:
+                    raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
+                self.connection.commit()
+            except BaseException:
+                self.connection.rollback()
+                raise
         elif version != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
 

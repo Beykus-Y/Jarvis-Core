@@ -189,7 +189,7 @@ class AgentWorker:
                 path.touch(mode=0o660, exist_ok=True)
             stdout_handle = open(stdout_path, "wb")  # noqa: SIM115 - closed in finally
             stderr_handle = open(stderr_path, "wb")  # noqa: SIM115 - closed in finally
-            env = child_environment(home=self.config.home, tmpdir=str(directory / "tmp"))
+            env = self._task_child_environment(workdir, directory / "tmp")
             env["GIT_TERMINAL_PROMPT"] = "0"
             os.makedirs(directory / "tmp", mode=0o700, exist_ok=True)
             limits_before = self._usage_limits(spec["argv"][0], workdir, directory)
@@ -375,6 +375,19 @@ class AgentWorker:
                 stderr_handle.close()
         return True
 
+    def _task_child_environment(self, workdir: Path, tmpdir: Path) -> dict[str, str]:
+        """Trust only this validated task worktree for Git subprocesses."""
+
+        root = self.worker_root.resolve()
+        workdir = workdir.resolve()
+        if not workdir.is_relative_to(root):
+            raise WorkerProtocolError("work directory escapes the worker root")
+        env = child_environment(home=self.config.home, tmpdir=str(tmpdir))
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "safe.directory"
+        env["GIT_CONFIG_VALUE_0"] = str(workdir)
+        return env
+
     def _terminate(self, process: subprocess.Popen[bytes], pgid: int) -> None:
         if process.poll() is None:
             self._governor.terminate_group(pgid, signal.SIGTERM)
@@ -394,7 +407,7 @@ class AgentWorker:
             result = subprocess.run(
                 [binary, "api", "--standalone", "GET", "/api/experimental/usage/limits"],
                 cwd=str(workdir),
-                env=child_environment(home=self.config.home, tmpdir=str(task_dir / "tmp")),
+                env=self._task_child_environment(workdir, task_dir / "tmp"),
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -416,7 +429,7 @@ class AgentWorker:
             result = subprocess.run(
                 [binary, "session", "export", session_id, "--sanitize"],
                 cwd=str(workdir),
-                env=child_environment(home=self.config.home, tmpdir=str(task_dir / "tmp")),
+                env=self._task_child_environment(workdir, task_dir / "tmp"),
                 capture_output=True,
                 timeout=self.config.session_export_timeout_seconds,
                 check=False,

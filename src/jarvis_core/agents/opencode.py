@@ -169,6 +169,9 @@ class OpenCodeAdapter:
             prompt,
         ]
         env = child_environment(home=os.environ.get("HOME"), tmpdir=str(tmpdir))
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "safe.directory"
+        env["GIT_CONFIG_VALUE_0"] = str(workdir.resolve())
         return LaunchSpec(argv=argv, env=env, cwd=str(workdir))
 
     def version(self) -> tuple[str | None, bool, str | None]:
