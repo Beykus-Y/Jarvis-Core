@@ -29,23 +29,27 @@ def _read_cpu_usage(path: Path) -> int | None:
 
 
 def resource_evidence(root: Path | None) -> dict[str, Any]:
-    """Return measured usage and configured caps; unavailable readings stay unknown."""
+    """Measure only the caller's cgroup and an explicitly supplied project's filesystem."""
     measured_at = utcnow().isoformat().replace("+00:00", "Z")
     result: dict[str, Any] = {
         "measured_at": measured_at,
+        "cgroup_scope": "control_process_cgroup",
         "cpu": {"configured_limit": None, "observed_usage_usec": None, "source": None},
         "memory": {"configured_limit_bytes": None, "observed_bytes": None, "source": None},
-        "disk": {"used_bytes": None, "available_bytes": None, "source": None},
+        "disk": {"used_bytes": None, "available_bytes": None, "source": None, "scope": "project_filesystem"},
     }
-    try:
-        statvfs = os.statvfs(root or Path.cwd())
-        result["disk"] = {
-            "used_bytes": (statvfs.f_blocks - statvfs.f_bfree) * statvfs.f_frsize,
-            "available_bytes": statvfs.f_bavail * statvfs.f_frsize,
-            "source": "statvfs",
-        }
-    except OSError:
-        pass
+    if root is not None:
+        try:
+            statvfs = os.statvfs(root)
+            result["disk"].update(
+                {
+                    "used_bytes": (statvfs.f_blocks - statvfs.f_bfree) * statvfs.f_frsize,
+                    "available_bytes": statvfs.f_bavail * statvfs.f_frsize,
+                    "source": "statvfs",
+                }
+            )
+        except OSError:
+            pass
     try:
         lines = Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
         rel = next(line.split("::", 1)[1] for line in lines if line.startswith("0::"))

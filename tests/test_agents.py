@@ -137,7 +137,16 @@ async def test_isolated_worker_model_probe_is_unknown_when_only_control_was_chec
             name="opencode",
             version="fake-opencode",
             available=True,
-            details={"available_models": []},
+            details={
+                "available_models": [],
+                "quota_snapshot": {
+                    "workspace": {
+                        "id": "raw-workspace-id",
+                        "url": "https://private.invalid",
+                        "token": "sup3r-secret-value",
+                    }
+                },
+            },
         )
         model = runtime.agents.list_models()["models"][0]
         assert model["cli_available"] is None
@@ -149,11 +158,58 @@ async def test_isolated_worker_model_probe_is_unknown_when_only_control_was_chec
         snapshot = runtime.agents.preflight(project="demo", model="opencode/test-model")
         assert snapshot["readiness"] == "unknown"
         assert snapshot["executor"]["available"] is None
-        assert snapshot["model"]["route_available"] is None
-        assert snapshot["model"]["route_probe_source"] == "worker_not_probed"
+        assert snapshot["model"]["catalog_available"] is None
+        assert snapshot["model"]["scope"] == "worker"
+        assert "route_available" not in snapshot["model"]
+        assert snapshot["resources"]["observed_control_process"]["cgroup_scope"] == "control_process_cgroup"
+        assert snapshot["resources"]["observed_control_process"]["disk"]["scope"] == "project_filesystem"
+        assert snapshot["resources"]["worker_shared_budget"]["status"] == "unknown"
         executor = runtime.agents.list_executors()["executors"][0]
         assert executor["available"] is None
         assert executor["availability_status"] == "unknown"
+        limits = runtime.agents.limits()
+        assert limits["executor_available"] is None
+        assert limits["resource_limits"]["verification"] == "declared_not_measured"
+        assert limits["resource_limits"]["worker_shared_usage"]["status"] == "unknown"
+        runtime_info = runtime.agents.runtime_info()
+        rendered = json.dumps({"runtime_info": runtime_info, "preflight": snapshot})
+        assert str(tmp_path) not in rendered
+        assert "jarvis-exec" not in rendered
+        assert "binary" not in rendered
+        assert "workspace" not in rendered
+        assert "limits" not in rendered
+        assert "raw-workspace-id" not in rendered
+        assert "https://private.invalid" not in rendered
+        assert "sup3r-secret-value" not in rendered
+
+        runtime.db.execute("UPDATE agent_executor_state SET checked_at='2000-01-01T00:00:00Z' WHERE name='opencode'")
+        stale_snapshot = runtime.agents.preflight(project="demo", model="opencode/test-model")
+        assert stale_snapshot["readiness"] == "not_ready"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_preflight_reports_catalog_absence_without_claiming_route_failure(agent_cfg):
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    try:
+        runtime.agents.repository.set_executor_state(
+            name="opencode",
+            version="fake-opencode",
+            available=True,
+            details={"available_models": []},
+        )
+        snapshot = runtime.agents.preflight(project="demo", model="opencode/test-model")
+        assert snapshot["readiness"] == "not_ready"
+        assert snapshot["model"]["catalog_available"] is False
+        assert snapshot["model"]["scope"] == "control_process_cli_catalog"
+        assert "route_available" not in snapshot["model"]
+        invalid = runtime.agents.preflight(project="../not-a-project", model="opencode/test-model")
+        disk = invalid["resources"]["observed_control_process"]["disk"]
+        assert invalid["project"]["allowed"] is False
+        assert disk["used_bytes"] is None
+        assert disk["available_bytes"] is None
     finally:
         await runtime.stop()
 

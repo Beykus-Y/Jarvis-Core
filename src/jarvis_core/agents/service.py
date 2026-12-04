@@ -90,7 +90,6 @@ class AgentControlService:
                         "worker_probe",
                         "freshness",
                         "version",
-                        "capabilities",
                     )
                     if key in entry
                 }
@@ -169,7 +168,9 @@ class AgentControlService:
                 "cpu_limit": self.settings.agent_cpu_limit,
                 "memory_limit_mb": self.settings.agent_memory_limit_mb,
                 "max_concurrency": self.settings.agent_max_concurrency,
-                "scope": "shared across all executors",
+                "scope": "configured_shared_budget",
+                "verification": "declared_not_measured",
+                "worker_shared_usage": {"status": "unknown", "measured_at": None},
                 "enforcement": [
                     "systemd MemoryMax/CPUQuota for supervisor unit",
                     "CPU affinity for child tree",
@@ -185,7 +186,11 @@ class AgentControlService:
             "available_slots": max(0, self.settings.agent_max_concurrency - active),
             "supervisor_running": not stale,
             "executor_freshness": freshness_info,
-            "executor_available": bool(states.get("opencode", {}).get("available")) and not stale,
+            "executor_available": (
+                None
+                if self.settings.worker_isolated
+                else bool(states.get("opencode", {}).get("available")) and not stale
+            ),
             "providers": list(providers.values()),
             "projects": projects,
             "models": list(self.settings.opencode_allowed_models),
@@ -212,42 +217,51 @@ class AgentControlService:
             (bool(executor_state.get("available")) and health["status"] == "fresh") if not worker_isolated else None
         )
         active = len(self.repository.list_active())
-        providers = self.limits()["providers"]
-        provider = next((p for p in providers if p["provider"] == provider_for_model(model)), None)
+        provider_name = provider_for_model(model)
+        subscription = subscription_for_model(model)
+        supervisor_dead = health["status"] == "stale" or (
+            not worker_isolated and health["status"] == "fresh" and not executor_state.get("available")
+        )
+        known_not_ready = (
+            not project_ok
+            or not allowed
+            or self.settings.agent_max_concurrency <= active
+            or supervisor_dead
+            or (not worker_isolated and (running is False or routed is False))
+        )
+        readiness_status = (
+            "not_ready"
+            if known_not_ready
+            else (
+                "unknown"
+                if worker_isolated or health["status"] == "unknown" or running is None or routed is None
+                else "ready"
+            )
+        )
+        observed_resources = resource_evidence(project_path)
         return {
             "measured_at": now,
             "request": {"project": project, "model": model, "executor": executor},
-            "readiness": "unknown"
-            if worker_isolated and project_ok and allowed and self.settings.agent_max_concurrency > active
-            else (
-                "ready"
-                if project_ok
-                and running
-                and allowed
-                and routed is True
-                and self.settings.agent_max_concurrency > active
-                else "not_ready"
-            ),
+            "readiness": readiness_status,
             "executor": {
-                "available": running if health["status"] != "unknown" else None,
+                "available": running if not worker_isolated and health["status"] != "unknown" else None,
                 "declared": executor in {"opencode"},
                 "health": health,
                 "observation_source": "control_process",
                 "worker_probe": "not_available" if worker_isolated else "same_process",
                 "version": executor_state.get("version"),
-                "capabilities": self.adapter.describe(),
+                "runtime_kind": "isolated_worker" if worker_isolated else "local_cli",
             },
             "project": {
                 "allowed": project_ok,
                 "configured": project in self._project_names(),
-                "path": str(project_path) if project_path else None,
             },
             "model": {
                 "allowed": allowed,
-                "route_available": routed,
+                "catalog_available": routed,
                 "status": "unknown" if routed is None else ("available" if routed else "unavailable"),
-                "evidence": "configured" if routed is None else "observed",
-                "route_probe_source": "worker_not_probed" if worker_isolated else "control_process",
+                "scope": "worker" if worker_isolated else "control_process_cli_catalog",
+                "catalog_source": "worker_not_probed" if worker_isolated else "control_process",
             },
             "slot": {
                 "active": active,
@@ -259,19 +273,14 @@ class AgentControlService:
                     "cpu_limit": self.settings.agent_cpu_limit,
                     "memory_limit_mb": self.settings.agent_memory_limit_mb,
                 },
-                "observed": resource_evidence(project_path),
+                "observed_control_process": observed_resources,
+                "worker_shared_budget": {"status": "unknown", "measured_at": None},
             },
             "quota": {
-                **(
-                    provider
-                    or {
-                        "provider": provider_for_model(model),
-                        "subscription": subscription_for_model(model),
-                        "status": "unknown",
-                        "latest_observed": None,
-                    }
-                ),
+                "provider": provider_name,
+                "subscription": subscription,
                 "scope": "provider_subscription",
+                "evidence": "unknown",
                 "verified_billing": False,
                 "status": "unknown",
                 "measured_at": None,
