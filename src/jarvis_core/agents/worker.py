@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import pwd
 import signal
 import subprocess
 import time
@@ -19,16 +20,24 @@ from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .quota import snapshot_from_limits
 from .resources import ProcessTracker, ResourceGovernor
 from .util import child_environment, disk_usage, read_tail, secure_read_text
-from .worker_admission import MAX_CAPACITY, read_capacity_lease, write_worker_state
+from .worker_admission import (
+    MAX_CAPACITY,
+    check_system_worker_cgroup,
+    read_capacity_lease_details,
+    write_worker_state,
+)
 from .worker_protocol import (
     WorkerProtocolError,
     atomic_write_json,
     read_json,
     validate_spec_paths,
+    write_cancel,
     write_text_atomic,
 )
 
 logger = logging.getLogger(__name__)
+WORKER_SYSTEMD_STOP_TIMEOUT_SECONDS = 30
+WORKER_STOP_CLEANUP_MARGIN_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -50,6 +59,7 @@ class WorkerConfig:
     cpu_limit: int = 2
     memory_limit_mb: int = 2048
     max_concurrency: int = MAX_CAPACITY
+    control_uid: int | None = None
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_concurrency <= MAX_CAPACITY:
@@ -63,6 +73,14 @@ class WorkerConfig:
         max_concurrency = int(os.environ.get("JARVIS_WORKER_MAX_CONCURRENCY", MAX_CAPACITY))
         if not 1 <= max_concurrency <= MAX_CAPACITY:
             raise ValueError(f"JARVIS_WORKER_MAX_CONCURRENCY must be between 1 and {MAX_CAPACITY}")
+        raw_control_uid = os.environ.get("JARVIS_CONTROL_UID")
+        if raw_control_uid is not None:
+            control_uid = int(raw_control_uid)
+        else:
+            try:
+                control_uid = pwd.getpwnam("jarvis-core").pw_uid
+            except KeyError:
+                control_uid = None
         return cls(
             worker_root=Path(raw).expanduser().resolve(),
             home=os.environ.get("HOME", str(Path(raw) / "home")),
@@ -74,6 +92,7 @@ class WorkerConfig:
             cpu_limit=int(os.environ.get("JARVIS_WORKER_CPU_LIMIT", 2)),
             memory_limit_mb=int(os.environ.get("JARVIS_WORKER_MEMORY_LIMIT_MB", 2048)),
             max_concurrency=max_concurrency,
+            control_uid=control_uid,
         )
 
 
@@ -83,6 +102,8 @@ class AgentWorker:
         self.worker_root = config.worker_root
         self.tasks_root = self.worker_root / "tasks"
         self._stop = False
+        self._stop_requested_at: float | None = None
+        self._shutdown_cancellation_sent = False
         self._lock_handle = None
         self._governor = ResourceGovernor(
             cpu_limit=config.cpu_limit,
@@ -111,9 +132,37 @@ class AgentWorker:
 
                 if self._stop and not active:
                     break
-                capacity = (
-                    1 if self._stop else read_capacity_lease(self.worker_root, maximum=self.config.max_concurrency)
+                if self._stop and active and not self._shutdown_cancellation_sent:
+                    grace_budget = self.config.cancel_grace_seconds + WORKER_STOP_CLEANUP_MARGIN_SECONDS
+                    drain_seconds = max(0, WORKER_SYSTEMD_STOP_TIMEOUT_SECONDS - grace_budget)
+                    if (
+                        self._stop_requested_at is not None
+                        and time.monotonic() - self._stop_requested_at >= drain_seconds
+                    ):
+                        for task_id in set(active.values()):
+                            with suppress(OSError):
+                                write_cancel(self.worker_root, self.tasks_root / task_id, "worker_shutdown")
+                        self._shutdown_cancellation_sent = True
+                requested_capacity, lease_reason = (
+                    (1, "single_slot")
+                    if self._stop
+                    else read_capacity_lease_details(
+                        self.worker_root,
+                        maximum=self.config.max_concurrency,
+                        allowed_uids={self.config.control_uid if self.config.control_uid is not None else os.getuid()},
+                    )
                 )
+                capacity_reason = lease_reason
+                if requested_capacity > 1:
+                    gate = check_system_worker_cgroup()
+                    if gate.allowed:
+                        capacity = requested_capacity
+                        capacity_reason = gate.reason
+                    else:
+                        capacity = 1
+                        capacity_reason = gate.reason
+                else:
+                    capacity = 1
                 available = max(0, capacity - len(active))
                 queued: list[str] = []
                 tasks = sorted(self.tasks_root.iterdir()) if self.tasks_root.exists() else []
@@ -133,7 +182,11 @@ class AgentWorker:
                         available -= 1
                         queued.pop()
                 self._publish_admission_state(
-                    capacity, active.values(), queued, phase="draining" if self._stop else "running"
+                    capacity,
+                    active.values(),
+                    queued,
+                    phase="draining" if self._stop else "running",
+                    capacity_reason=capacity_reason,
                 )
                 time.sleep(self.config.poll_seconds)
         finally:
@@ -143,13 +196,16 @@ class AgentWorker:
             logger.info("Agent worker stopped")
         return 0
 
-    def _publish_admission_state(self, capacity: int, active, queued, *, phase: str) -> None:
+    def _publish_admission_state(
+        self, capacity: int, active, queued, *, phase: str, capacity_reason: str = "single_slot"
+    ) -> None:
         write_worker_state(
             self.worker_root,
             {
                 "phase": phase,
                 "heartbeat_at": _now(),
                 "capacity": capacity,
+                "capacity_reason": capacity_reason,
                 "active_count": len(active),
                 "active_task_ids": sorted(active),
                 "queued_count": len(queued),
@@ -158,6 +214,8 @@ class AgentWorker:
         )
 
     def _on_signal(self, _signum, _frame) -> None:
+        if not self._stop:
+            self._stop_requested_at = time.monotonic()
         self._stop = True
 
     def _acquire_lock(self) -> bool:

@@ -489,7 +489,7 @@ class RunningWorker:
         self.log_path = settings.data_dir / "worker-test.log"
         self._handle = None
 
-    def start(self) -> None:
+    def start(self, *, allow_test_cgroup: bool = False, stop_timeout_seconds: int | None = None) -> None:
         worker_root = str(self.settings.worker_root)
         home = self.settings.worker_root / "home"
         home.mkdir(parents=True, exist_ok=True)
@@ -497,6 +497,7 @@ class RunningWorker:
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": str(home),
             "JARVIS_WORKER_ROOT": worker_root,
+            "JARVIS_CONTROL_UID": str(os.getuid()),
             "JARVIS_WORKER_POLL_SECONDS": "0.05",
             "JARVIS_WORKER_HEARTBEAT_SECONDS": "1",
             "JARVIS_WORKER_CANCEL_GRACE_SECONDS": "2",
@@ -505,8 +506,36 @@ class RunningWorker:
             "JARVIS_WORKER_MEMORY_LIMIT_MB": "2048",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        if allow_test_cgroup or stop_timeout_seconds is not None:
+            bootstrap = self.settings.worker_root / "test-worker-bootstrap.py"
+            lines = []
+            if allow_test_cgroup:
+                lines.extend(
+                    (
+                        "from jarvis_core.agents import worker_admission\n",
+                        "from jarvis_core.agents.worker_admission import CgroupGate\n",
+                        "worker_admission.check_system_worker_cgroup = lambda: CgroupGate(True, 'cgroup_ok')\n",
+                    )
+                )
+            if stop_timeout_seconds is not None:
+                lines.extend(
+                    (
+                        "from jarvis_core.agents import worker\n",
+                        f"worker.WORKER_SYSTEMD_STOP_TIMEOUT_SECONDS = {stop_timeout_seconds}\n",
+                    )
+                )
+            lines.extend(
+                (
+                    "from jarvis_core.agents.worker import AgentWorker, WorkerConfig\n",
+                    "raise SystemExit(AgentWorker(WorkerConfig.from_env()).run())\n",
+                )
+            )
+            bootstrap.write_text("".join(lines))
+            command = [sys.executable, str(bootstrap)]
+        else:
+            command = [sys.executable, "-m", "jarvis_core.cli", "agent-worker", "--worker-root", worker_root]
         self._handle = subprocess.Popen(
-            [sys.executable, "-m", "jarvis_core.cli", "agent-worker", "--worker-root", worker_root],
+            command,
             env=env,
             stdout=self.log_path.open("ab"),
             stderr=subprocess.STDOUT,

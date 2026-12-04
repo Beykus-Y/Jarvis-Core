@@ -114,6 +114,10 @@ Jarvis Core — локальный процесс, который публику
   per-agent or per-worker second 2 CPU/2 GiB limit. Initial concurrency is 1;
   the isolated worker supports a limit through 4 inside this same shared
   budget, without promising that four heavy processes will fit.
+- The worker fails closed to one slot unless kernel-reported cgroup-v2 ancestry
+  proves the system `jarvisworkers.slice` bounds. Spool reads require the
+  expected control or worker UID and validate bounded, sanitized lease and
+  heartbeat fields.
 - Large stdout/stderr/session artifacts stay under the task artifact root and are
   served only through bounded offset/limit log tools.
 - A crashed/unknown process outcome becomes `interrupted`; it is never retried

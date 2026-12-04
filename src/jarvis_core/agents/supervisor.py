@@ -40,6 +40,7 @@ from .util import (
     secure_is_regular,
     secure_read_json,
     secure_read_text,
+    worker_owned_uids,
 )
 from .worker_admission import (
     LEASE_REFRESH_SECONDS,
@@ -59,6 +60,7 @@ from .worker_protocol import (
 from .worktrees import WorktreeManager
 
 logger = logging.getLogger(__name__)
+SUPERVISOR_DRAIN_TIMEOUT_SECONDS = 25
 
 
 class AgentSupervisor:
@@ -179,10 +181,7 @@ class AgentSupervisor:
             await asyncio.wait_for(
                 asyncio.gather(*list(self._active.values()), return_exceptions=True),
                 timeout=(
-                    self.settings.worker_start_timeout_seconds
-                    + self.settings.agent_max_timeout_seconds * min(self.settings.agent_max_concurrency, MAX_CAPACITY)
-                    + self.settings.agent_cancel_grace_seconds
-                    + 15
+                    SUPERVISOR_DRAIN_TIMEOUT_SECONDS
                     if self.settings.worker_isolated
                     else self.settings.agent_cancel_grace_seconds + 15
                 ),
@@ -819,6 +818,8 @@ class AgentSupervisor:
             )
             start_deadline = time.monotonic() + self.settings.worker_start_timeout_seconds
             last_worker_seen: float | None = None
+            active_admission_deadline: float | None = None
+            admission_failure = "worker_unavailable"
             while True:
                 status = self._spool_json(status_path)
                 if status is not None:
@@ -835,24 +836,61 @@ class AgentSupervisor:
                         spec_path.unlink()
                     await self._finish_without_process(task, status="cancelled", stop_reason="cancelled")
                     return
-                worker_fresh = self._worker_heartbeat_fresh()
+                worker_state = self._read_worker_admission_state()
+                worker_fresh = worker_state is not None
                 if worker_fresh:
                     last_worker_seen = time.monotonic()
-                elif last_worker_seen is not None:
-                    if time.monotonic() - last_worker_seen >= self.settings.worker_start_timeout_seconds:
+                queued_ids = worker_state.get("queued_task_ids", []) if worker_state else []
+                active_ids = worker_state.get("active_task_ids", []) if worker_state else []
+                now = time.monotonic()
+                if task_id in queued_ids:
+                    # A fresh, explicit queue entry is a capacity wait, not a worker failure.
+                    active_admission_deadline = None
+                    start_deadline = now + self.settings.worker_start_timeout_seconds
+                elif task_id in active_ids:
+                    active_admission_deadline = active_admission_deadline or (
+                        now + self.settings.worker_start_timeout_seconds
+                    )
+                    if now >= active_admission_deadline:
+                        admission_failure = "worker_start_timeout"
                         break
-                elif time.monotonic() >= start_deadline:
+                elif worker_fresh:
+                    active_admission_deadline = None
+                    if now >= start_deadline:
+                        admission_failure = "worker_admission_timeout"
+                        break
+                elif last_worker_seen is not None:
+                    if now - last_worker_seen >= self.settings.worker_start_timeout_seconds:
+                        break
+                elif now >= start_deadline:
                     break
                 await asyncio.sleep(self.settings.worker_poll_seconds)
             write_cancel(self.settings.worker_root, task_dir, "worker_shutdown")
             with suppress(OSError):
                 spec_path.unlink()
             await self._finish_without_process(
-                task, status="failed", stop_reason="worker_unavailable", error="executor worker heartbeat unavailable"
+                task,
+                status="failed",
+                stop_reason=admission_failure,
+                error=(
+                    "worker heartbeat unavailable"
+                    if admission_failure == "worker_unavailable"
+                    else "worker did not admit or start the task before its bounded start deadline"
+                ),
             )
         except asyncio.CancelledError:
             if spec is not None:
-                write_cancel(self.settings.worker_root, task_dir, "worker_shutdown")
+                started = self._spool_json(started_path)
+                if started is None:
+                    write_cancel(self.settings.worker_root, task_dir, "worker_shutdown")
+                    with suppress(OSError):
+                        spec_path.unlink()
+                    await self._finish_without_process(
+                        task,
+                        status="interrupted",
+                        stop_reason="supervisor_shutdown",
+                        error="task did not start before the bounded supervisor drain ended",
+                    )
             raise
         except Exception as exc:  # noqa: BLE001
             logger.exception("Worker task setup failed: %s", task_id)
@@ -956,16 +994,21 @@ class AgentSupervisor:
             await asyncio.sleep(self.settings.worker_poll_seconds)
 
     def _worker_heartbeat_fresh(self) -> bool:
+        return self._read_worker_admission_state() is not None
+
+    def _read_worker_admission_state(self) -> dict[str, Any] | None:
         if self.settings.worker_root is None:
-            return False
-        state = read_worker_state(self.settings.worker_root)
+            return None
+        state = read_worker_state(
+            self.settings.worker_root, allowed_uids=worker_owned_uids(self.settings.executor_user)
+        )
         if state is None or state.get("phase") == "stopped":
-            return False
+            return None
         try:
             age = (utcnow() - parse_iso(str(state["heartbeat_at"]))).total_seconds()
         except (KeyError, ValueError):
-            return False
-        return 0 <= age <= self.settings.worker_heartbeat_stale_seconds
+            return None
+        return state if 0 <= age <= self.settings.worker_heartbeat_stale_seconds else None
 
     async def _finalize_worker(self, task: dict[str, Any], spec: dict[str, Any], status: dict[str, Any]) -> None:
         task_id = task["id"]

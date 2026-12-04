@@ -36,6 +36,7 @@ from .util import (
     validate_branch,
     validate_task_id,
     validate_variant,
+    worker_owned_uids,
 )
 from .worker_admission import read_worker_state
 
@@ -518,14 +519,17 @@ class AgentControlService:
     def _worker_admission(self, *, task_id: str | None = None, task_status: str | None = None) -> dict[str, Any]:
         if not self.settings.worker_isolated or self.settings.worker_root is None:
             return {"status": "not_isolated"}
-        state = read_worker_state(self.settings.worker_root)
+        state = read_worker_state(
+            self.settings.worker_root, allowed_uids=worker_owned_uids(self.settings.executor_user)
+        )
         if state is None:
             return {
                 "status": "unavailable",
                 "capacity": None,
-                "active_tasks": 0,
-                "queued_tasks": 0,
-                "available_slots": 0,
+                "capacity_reason": "worker_state_unavailable",
+                "active_tasks": None,
+                "queued_tasks": None,
+                "available_slots": None,
                 "task_state": "pending_supervisor" if task_status == "queued" else "worker_unavailable",
             }
         heartbeat_at = parse_iso(state["heartbeat_at"])
@@ -547,12 +551,14 @@ class AgentControlService:
         capacity = state.get("capacity") if isinstance(state.get("capacity"), int) else None
         active_count = state.get("active_count") if isinstance(state.get("active_count"), int) else 0
         queued_count = state.get("queued_count") if isinstance(state.get("queued_count"), int) else 0
+        available = max(0, capacity - active_count) if fresh and capacity is not None else None
         return {
             "status": phase if fresh else "unavailable",
-            "capacity": capacity,
-            "active_tasks": active_count,
-            "queued_tasks": queued_count,
-            "available_slots": max(0, (capacity or 0) - active_count),
+            "capacity": capacity if fresh else None,
+            "capacity_reason": state["capacity_reason"] if fresh else "worker_state_stale",
+            "active_tasks": active_count if fresh else None,
+            "queued_tasks": queued_count if fresh else None,
+            "available_slots": available,
             "heartbeat_age_seconds": round(age, 3),
             "task_state": task_state,
         }

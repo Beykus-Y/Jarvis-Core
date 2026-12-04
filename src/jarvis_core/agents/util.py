@@ -103,6 +103,17 @@ def allowed_spool_uids(executor_user: str | None) -> set[int]:
     return uids
 
 
+def worker_owned_uids(executor_user: str | None) -> set[int]:
+    """Return only the UID that writes worker-owned status/heartbeat files."""
+
+    if executor_user:
+        try:
+            return {pwd.getpwnam(executor_user).pw_uid}
+        except KeyError:
+            pass
+    return {os.getuid()}
+
+
 def _relative_parts(root: Path, path: Path) -> tuple[str, ...]:
     root_abs = os.path.abspath(os.fspath(root))
     path_abs = os.path.abspath(os.fspath(path))

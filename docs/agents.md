@@ -122,6 +122,22 @@ stop the supervisor.
   admission leases; pending work stays queued while all slots are occupied.
   Every task still shares the same slice, so the limit of 4 is a supported
   ceiling, not a promise that four resource-heavy tasks fit in 2 CPU / 2 GiB.
+- The worker raises its effective limit above 1 only when `/proc/self/cgroup`
+  places it beneath the system-level `/system.slice/jarvisworkers.slice` and
+  that slice's cgroup-v2 `cpu.max` and `memory.max` prove the shared bounds.
+  Missing, malformed, unlimited, over-budget, or user-manager cgroups force one
+  slot; a safe reason code appears in worker-admission status.
+- The example supervisor unit has `TimeoutStopSec=40`. On SIGTERM it leases
+  capacity 1 and drains for at most 25 seconds. Already-started worker jobs
+  continue and can be reattached when a supervisor starts again; specs that did
+  not start are marked interrupted at the bound; unclaimed queue rows stay
+  queued. The example worker unit has
+  `TimeoutStopSec=30`; with the example 10-second cancel grace it drains for
+  10 seconds, then requests cooperative shutdown of remaining jobs with time
+  reserved for termination and status writes. systemd may still kill its
+  process group at 30 seconds if a child is stuck in a pre-launch operation.
+  Stop the supervisor first, wait until worker admission reports zero active
+  jobs, then stop the worker. CI has no system manager; tests model these bounds.
 - Worker CPU affinity pins the child tree to at most two CPUs; worker RSS is
   sampled and the slice cgroup is the hard production boundary.
 - The control supervisor has only a small control-plane budget and never runs
