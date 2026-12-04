@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -42,7 +43,9 @@ def _paths(tmp_path: Path) -> RecoveryPaths:
         journal_root=journal,
         maintenance_db=maintenance,
         outbox_root=outbox,
-        owner_uid=os.getuid(),
+        journal_owner_uid=os.getuid(),
+        outbox_owner_uid=os.getuid(),
+        maintenance_owner_uid=os.getuid(),
     )
 
 
@@ -121,7 +124,7 @@ def test_missing_terminal_after_rollback_resume_is_not_claimed_as_rollback(tmp_p
 def test_existing_protected_terminal_record_is_reported_without_reconstruction(tmp_path):
     paths = _paths(tmp_path)
     _write_journal(paths, phase="resumed", generation=8)
-    outbox = DurableOutcomeOutbox(paths.outbox_root, owner_uid=paths.owner_uid)
+    outbox = DurableOutcomeOutbox(paths.outbox_root, owner_uid=paths.outbox_owner_uid)
     outbox.record(_terminal_outcome())
     outcome_path = paths.outbox_root / f"{UPDATE_ID}.json"
     before = hashlib.sha256(outcome_path.read_bytes()).hexdigest()
@@ -139,14 +142,15 @@ def test_terminal_record_with_different_commit_is_manual_recovery(tmp_path):
     _write_journal(paths, phase="resume_requested")
     outcome = _terminal_outcome().as_mapping()
     outcome["commit"] = "c" * 40
-    outbox = DurableOutcomeOutbox(paths.outbox_root, owner_uid=paths.owner_uid)
+    outbox = DurableOutcomeOutbox(paths.outbox_root, owner_uid=paths.outbox_owner_uid)
     outbox.record(TerminalOutcome.from_mapping(outcome))
 
     result = inspect_recovery_status(UPDATE_ID, paths)
 
     assert result.classification == "manual_recovery_required"
     assert result.reason == "journal_and_terminal_commit_mismatch"
-    assert result.terminal_outcome is None
+    assert result.terminal_outcome is not None
+    assert result.terminal_outcome["commit"] == "c" * 40
 
 
 def test_no_durable_records_is_indeterminate_not_success(tmp_path):
@@ -181,6 +185,97 @@ def test_invalid_current_fence_keeps_missing_terminal_manual(tmp_path):
     result = inspect_recovery_status(UPDATE_ID, paths)
 
     assert result.classification == "manual_recovery_required"
-    assert result.reason == "maintenance_state_unavailable_or_invalid"
+    assert "maintenance_state_unavailable_or_invalid" in result.reason
     assert result.maintenance_mode is None
     assert result.terminal_outcome is None
+
+
+def test_missing_fence_identity_does_not_hide_verified_terminal_outcome(tmp_path):
+    paths = replace(_paths(tmp_path), maintenance_owner_uid=None)
+    _write_journal(paths, phase="resume_requested")
+    outbox = DurableOutcomeOutbox(paths.outbox_root, owner_uid=paths.outbox_owner_uid)
+    outbox.record(_terminal_outcome())
+
+    result = inspect_recovery_status(UPDATE_ID, paths)
+
+    assert result.classification == "terminal_outcome_recorded"
+    assert result.maintenance_state_status == "unconfigured"
+    assert result.maintenance_mode is None
+    assert result.terminal_outcome is not None
+    assert result.terminal_outcome["status"] == "succeeded"
+    assert "maintenance_path_or_owner_identity_unconfigured" in result.reason
+
+
+def test_no_records_with_unavailable_fence_is_indeterminate_not_manual(tmp_path):
+    paths = replace(_paths(tmp_path), maintenance_owner_uid=None)
+
+    result = inspect_recovery_status(UPDATE_ID, paths)
+
+    assert result.classification == "indeterminate"
+    assert result.maintenance_state_status == "unconfigured"
+    assert result.terminal_outcome is None
+
+
+def test_default_paths_do_not_guess_control_runtime_uid():
+    assert RecoveryPaths().journal_owner_uid == 0
+    assert RecoveryPaths().outbox_owner_uid == 0
+    assert RecoveryPaths().maintenance_db is None
+    assert RecoveryPaths().maintenance_owner_uid is None
+
+
+def test_journal_outbox_and_maintenance_use_separate_trusted_identities(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    journal_uid, outbox_uid, maintenance_uid = 1201, 1202, 1203
+    paths = replace(
+        paths,
+        journal_owner_uid=journal_uid,
+        outbox_owner_uid=outbox_uid,
+        maintenance_owner_uid=maintenance_uid,
+    )
+    _write_journal(paths, phase="resume_requested")
+    directory_owners = []
+    file_owners = []
+
+    def check_directory_chain(path, *, owner_uid):
+        directory_owners.append((Path(path), owner_uid))
+
+    def check_directory(path, *, owner_uid, sealed):
+        directory_owners.append((Path(path), owner_uid))
+        return Path(path).lstat()
+
+    def read_file(path, *, owner_uid, max_bytes, immutable=True, required_mode=None):
+        file_owners.append((Path(path).name, owner_uid))
+        data = Path(path).read_bytes()
+        assert len(data) <= max_bytes
+        return data
+
+    monkeypatch.setattr("deploy.updater.recovery_status._check_directory_chain", check_directory_chain)
+    monkeypatch.setattr("deploy.updater.recovery_status._check_directory", check_directory)
+    monkeypatch.setattr("deploy.updater.recovery_status._read_file", read_file)
+
+    result = inspect_recovery_status(UPDATE_ID, paths)
+
+    assert result.classification == "manual_recovery_required"
+    assert (paths.journal_root, journal_uid) in directory_owners
+    assert (paths.outbox_root, outbox_uid) in directory_owners
+    assert ("maintenance.sqlite3", maintenance_uid) in file_owners
+    assert ("maintenance.sqlite3.initialized", maintenance_uid) in file_owners
+    assert (f"{UPDATE_ID}.json", journal_uid) in file_owners
+    assert os.stat(paths.maintenance_db).st_uid != maintenance_uid
+
+
+def test_unavailable_fence_does_not_hide_verified_terminal_record(tmp_path):
+    paths = _paths(tmp_path)
+    _write_journal(paths, phase="resume_requested")
+    outbox = DurableOutcomeOutbox(paths.outbox_root, owner_uid=paths.outbox_owner_uid)
+    outbox.record(_terminal_outcome())
+    paths.maintenance_db.with_suffix(paths.maintenance_db.suffix + ".initialized").unlink()
+
+    result = inspect_recovery_status(UPDATE_ID, paths)
+
+    assert result.classification == "terminal_outcome_recorded"
+    assert result.maintenance_state_status == "unavailable_or_invalid"
+    assert result.maintenance_mode is None
+    assert result.terminal_outcome is not None
+    assert result.terminal_outcome["status"] == "succeeded"
+    assert "maintenance_state_unavailable_or_invalid" in result.reason
