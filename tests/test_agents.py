@@ -294,6 +294,69 @@ async def test_malformed_quota_snapshot_does_not_block_terminal_event(agent_cfg)
 
 
 @pytest.mark.asyncio
+async def test_legacy_raw_go_limits_are_not_published_as_free_quota(agent_cfg, tmp_path: Path):
+    runtime = JarvisRuntime(agent_cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor.db.open()
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode/test-model",
+            prompt="Publish only legacy raw quota evidence matching this Free task.",
+            timeout_seconds=5,
+        )
+        row = runtime.agents.repository.claim_next()
+        assert row is not None
+        task_dir = tmp_path / "legacy-raw-quota"
+        task_dir.mkdir()
+        raw_go_limits = {
+            "go": {
+                "rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000},
+                "weekly": {"percent": 20, "limited": True, "resetsAt": 1796398614000},
+                "monthly": {"percent": 30, "limited": False, "resetsAt": 1796398614000},
+            }
+        }
+
+        await supervisor._finalize_worker(
+            row,
+            {
+                "task_dir": str(task_dir),
+                "stdout_path": str(task_dir / "stdout.log"),
+                "stderr_path": str(task_dir / "stderr.log"),
+            },
+            {
+                "state": "completed",
+                "stop_reason": "exit_0",
+                "started_at": "2026-12-04T12:00:00.000Z",
+                "finished_at": "2026-12-04T12:01:00.000Z",
+                "limits_before": raw_go_limits,
+                "limits_after": raw_go_limits,
+            },
+        )
+
+        result = runtime.agents.result(task["task_id"])
+        assert result["metrics"]["limits_before"] == raw_go_limits
+        assert result["metrics"]["quota_before"]["status"] == "not_applicable"
+        assert result["metrics"]["quota_after"]["status"] == "not_applicable"
+        row = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.completed' AND data_json LIKE ?",
+            (f"%{task['task_id']}%",),
+        )
+        assert row is not None
+        payload = json.loads(row["data_json"])
+        assert payload["provider"] == "opencode"
+        assert payload["subscription"] == "OpenCode Personal"
+        assert payload["quota"]["before"]["status"] == "not_applicable"
+        assert payload["quota"]["after"]["status"] == "not_applicable"
+        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        assert payload["quota"]["after"]["windows"]["rolling_5h"]["limited"] is None
+    finally:
+        supervisor.db.close()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_never_started_worker_failure_does_not_emit_started(agent_cfg, tmp_path: Path):
     runtime = JarvisRuntime(agent_cfg)
     await runtime.start()
