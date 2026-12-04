@@ -28,7 +28,17 @@ ChatGPT: **webhook delivery**. Polling, streaming и control-уведомлен�
 
 ## 2. Каталог
 
-Сейчас доступно одно событие:
+Доступны события:
+
+- `task.started` — реальный процесс запущен;
+- `task.completed` — успешное завершение (симуляция или реальный executor);
+- `task.failed` — ненулевой exit, timeout, memory limit, ошибка старта;
+- `task.cancelled` — отмена до/во время выполнения;
+- `task.interrupted` — supervisor shutdown/restart или неизвестный исход.
+
+Общая схема фильтра для всех событий — необязательный `task_id`.
+
+Пример `task.completed`:
 
 ```json
 {
@@ -50,6 +60,20 @@ ChatGPT: **webhook delivery**. Polling, streaming и control-уведомлен�
     "type": "object",
     "properties": {
       "task_id": { "type": "string" },
+      "run_id": { "type": "string" },
+      "executor": { "type": "string" },
+      "provider": { "type": "string" },
+      "subscription": { "type": ["string", "null"] },
+      "model": { "type": "string" },
+      "reasoning": { "type": ["string", "null"] },
+      "session_id": { "type": ["string", "null"] },
+      "started_at": { "type": ["string", "null"], "format": "date-time" },
+      "finished_at": { "type": "string", "format": "date-time" },
+      "duration_ms": { "type": ["integer", "null"] },
+      "exit_code": { "type": ["integer", "null"] },
+      "stop_reason": { "type": "string" },
+      "usage": { "type": "object" },
+      "resource_usage": { "type": "object" },
       "status": { "type": "string", "enum": ["completed"] },
       "label": { "type": ["string", "null"] },
       "completed_at": { "type": "string", "format": "date-time" },

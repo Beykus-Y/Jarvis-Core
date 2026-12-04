@@ -2,10 +2,16 @@
 
 ## 1. Контекст
 
-Jarvis Core — локальный MCP-сервер, который в перспективе будет оркестрировать
-несколько ИИ-агентов через ChatGPT Dots. На текущем этапе реализованы:
+Jarvis Core — исполнительный слой для локального запуска разрешённых агентов
+по запросу внешнего оркестратора Джарвис (ChatGPT Dots). Оркестратор принимает
+решения о моделях, распределении задач, повторах, качестве и глобальном журнале.
+Jarvis Core не является самостоятельным оркестратором и не интегрируется с
+Google Sheets/Google API.
 
-- безопасная имитация задач;
+На текущем этапе реализованы:
+
+- безопасная имитация задач и реальный OpenCode CLI;
+- независимый supervisor процессов;
 - MCP Events с webhook-доставкой;
 - OAuth 2.1 resource/authorization server;
 - production-профиль за TLS reverse proxy;
@@ -102,7 +108,9 @@ Principal берётся из OAuth subject (`owner`) или `local`, если a
 
 - v1 — tasks, subscriptions, events, deliveries, metrics;
 - v2/v3 — OAuth clients, pending authorizations, codes, access/refresh tokens,
-  grant linkage для отзыва access+refresh одной сессией.
+  grant linkage для отзыва access+refresh одной сессией;
+- v4 — agent_tasks, agent_executor_state, task/run/session IDs, metrics,
+  heartbeat, stop reason и terminal-event flags.
 
 Транзакции пишутся через `BEGIN IMMEDIATE`, один процесс-владелец. Это
 осознанное ограничение: горизонтальное масштабирование потребует общего
@@ -117,12 +125,45 @@ Principal берётся из OAuth subject (`owner`) или `local`, если a
 - обязательные флаги `real_ai_models`, `arbitrary_shell`,
   `arbitrary_file_access`, `outbound_network`;
 - без fallback-провайдера: неизвестный adapter — ошибка;
-- stage 0.1 принимает только `SimulatedTestExecutor`;
+- simulation mode принимает только `SimulatedTestExecutor`;
 - TaskService отвергает adapter с небезопасными capabilities.
 
 Реальные адаптеры (OpenCode Free/Go, Antigravity CLI, Alibaba) будут
 реализовывать этот интерфейс после security review и проверки условий
 использования.
+
+### `agents/`
+
+Исполнительный слой отделён от MCP:
+
+- `repository.py` — очередь и постоянное состояние `agent_tasks`;
+- `supervisor.py` — отдельный процесс: claim, worktree, spawn, heartbeat,
+  timeout, cancel, process-tree kill, recovery, metrics, terminal events;
+- `opencode.py` — OpenCode v2.4.4 adapter (JSONL, session ID, token/cost);
+- `worktrees.py` — контролируемый `git worktree add` по allowlisted project;
+- `resources.py` — affinity, RSS/CPU sampling, process-tree helpers;
+- `publisher.py` — идемпотентные `task.started`/terminal events в outbox;
+- `tools.py` — MCP control-plane tools.
+
+MCP только вставляет `queued` задачу в SQLite. Supervisor работает отдельным
+systemd-процессом и не зависит от HTTP-запроса, Dots или MCP-сервиса.
+
+```text
+Dots -> MCP start_agent_task -> SQLite queued
+                                  |
+                    supervisor (separate process)
+                                  |
+                    isolated git worktree + OpenCode
+                                  |
+                    stdout/stderr/session.json + metrics
+                                  |
+                    EventService outbox -> signed webhook
+```
+
+Resource budget: один общий cgroup supervisor `MemoryMax=2G`,
+`CPUQuota=200%`; начальная concurrency 1. Задачи не получают отдельный
+лимит 2 CPU/2 GiB. MCP-сервис работает под `jarvis-core`, не под `jarvis`,
+и не имеет доступа к `/home/jarvis` или GitHub credentials.
 
 ### `tasks.py`
 
@@ -330,6 +371,12 @@ events/subscribe
 
 ## 7. Ограничения архитектуры
 
+- MCP и supervisor — два процесса, но одна SQLite-база; горизонтальное
+  масштабирование потребует общего хранилища и lease;
+- один локальный owner и один allowlist проектов;
+- OpenCode — единственный реальный адаптер 0.2; Codex/Antigravity/Alibaba —
+  будущие адаптеры;
+- глобальный журнал и Google Sheets принадлежат оркестратору Джарвис, не Jarvis Core;
 - один процесс/одна SQLite-база;
 - один owner principal;
 - at-least-once webhook delivery;

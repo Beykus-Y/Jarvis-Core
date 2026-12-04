@@ -88,6 +88,29 @@ Jarvis Core — локальный процесс, который публику
   Для публичного production стоит добавить allowlist при появлении реальных
   клиентов.
 
+## 2.1 Agent execution isolation
+
+- MCP service and supervisor run as separate systemd units and processes; the
+  public MCP request never owns the agent process.
+- Both run as `jarvis-core`, never as `jarvis`; `ProtectHome=true` prevents
+  access to `/home/jarvis`, GitHub credentials, SSH keys, and the user's
+  OpenCode auth.
+- OpenCode receives a minimal sanitized environment; no `JARVIS_*` secrets or
+  arbitrary provider tokens are forwarded.
+- The public MCP accepts only a project name under `JARVIS_PROJECTS_ROOT`, an
+  exact allowlisted `provider/model`, and bounded prompt/timeout fields. It does
+  not accept paths, shell, SSH, or CLI flags.
+- Every real task uses an isolated git worktree under `JARVIS_WORKTREES_ROOT`.
+- The supervisor owns the process group and kills it on timeout/cancel/shutdown.
+- The supervisor unit has one shared `MemoryMax=2G`, `CPUQuota=200%` cgroup;
+  there is no per-agent 2 CPU/2 GiB limit. Initial concurrency is 1.
+- Large stdout/stderr/session artifacts stay under the task artifact root and are
+  served only through bounded offset/limit log tools.
+- A crashed/unknown process outcome becomes `interrupted`; it is never retried
+  automatically when duplicate side effects are possible.
+- Google Sheets/Google API access is absent by design; the orchestrator owns the
+  global journal.
+
 ## 3. MCP surface
 
 Разрешены только:
@@ -100,6 +123,15 @@ Jarvis Core — локальный процесс, который публику
 - `events/list`
 - `events/subscribe`
 - `events/unsubscribe`
+- `list_agent_executors`
+- `list_agent_models`
+- `start_agent_task`
+- `get_agent_task_status`
+- `get_agent_task_result`
+- `get_agent_task_log`
+- `cancel_agent_task`
+- `list_active_agent_tasks`
+- `get_agent_limits`
 
 Запрещено добавлять:
 
@@ -108,10 +140,14 @@ Jarvis Core — локальный процесс, который публику
 - запуск кода;
 - управление системой;
 - доступ к чужим репозиториям/конфигурациям;
-- реальные ИИ-модели на этапе 0.1.
+- реальные модели вне точного allowlist и без разрешения владельца.
 
 `register_test_task` не принимает команд, путей или URL. Это только запись в
 SQLite с задержкой и генерацией события.
+
+`start_agent_task` не принимает произвольный путь/команду: только allowlisted
+project name и точный provider/model. Реальное исполнение происходит в
+отдельном supervisor-процессе, а не в MCP.
 
 ## 4. Webhook SSRF
 

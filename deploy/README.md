@@ -65,6 +65,51 @@ If the code is not under `/opt/jarvis-core`, update `WorkingDirectory` and
 `ExecStart`. If you use a different state directory, update both
 `JARVIS_DATA_DIR`, `ReadWritePaths`, and `StateDirectory`.
 
+## 3a. OpenCode CLI for `jarvis-core`
+
+Install OpenCode under the dedicated account, never as `jarvis` and never by
+copying `/home/jarvis/.local/share/opencode` or credentials:
+
+```bash
+sudo install -d -o jarvis-core -g jarvis-core -m 0700 /var/lib/jarvis-core/home
+sudo -u jarvis-core env HOME=/var/lib/jarvis-core/home   /opt/opencode/bin/opencode auth login
+sudo -u jarvis-core env HOME=/var/lib/jarvis-core/home   /opt/opencode/bin/opencode models
+```
+
+Set `JARVIS_OPENCODE_BIN` to the verified binary and keep
+`JARVIS_OPENCODE_ALLOWED_MODELS` as an exact allowlist. The default example uses
+the free `opencode/deepseek-v4.1-flash-free`. Add paid/provider models only after
+confirming that the provider and tariff permit automated execution. Do not run a
+paid task during installation without owner approval.
+
+Projects must be git repositories directly under `JARVIS_PROJECTS_ROOT`, owned by
+`jarvis-core`. The supervisor creates isolated worktrees under
+`JARVIS_WORKTREES_ROOT`; it needs write access to the project's `.git` metadata.
+
+## 3b. Agent supervisor
+
+Review and install `systemd/jarvis-core-supervisor.service.example` as
+`/etc/systemd/system/jarvis-core-supervisor.service`.
+
+This unit is deliberately separate from `jarvis-core.service`:
+
+- an MCP restart cannot kill an active agent;
+- the supervisor continues independently if the HTTP request/Dots dialog ends;
+- `MemoryMax=2G` and `CPUQuota=200%` are **total** for the supervisor cgroup;
+- concurrency is `JARVIS_AGENT_MAX_CONCURRENCY` (start with `1`);
+- the supervisor applies CPU affinity and monitors aggregate RSS as a secondary
+  guard; systemd cgroup limits are the hard boundary.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now jarvis-core-supervisor
+sudo systemctl status jarvis-core-supervisor
+```
+
+Verify with MCP tools `list_agent_executors`, `get_agent_limits`, then a free
+model smoke task only if the owner has approved it. Do not run paid tasks during
+deployment.
+
 ## 4. Nginx
 
 Review `nginx/jarvis.beykus.fun.conf.example` against the existing
@@ -126,5 +171,13 @@ delivery.
   its rows from the `oauth_*` tables in a controlled maintenance window.
 - Keep `JARVIS_ALLOW_LOOPBACK_HTTP_WEBHOOKS=0` in production. OpenAI callbacks
   must be HTTPS.
+- Agent stdout/stderr/session artifacts live under
+  `/var/lib/jarvis-core/agent-tasks`; they are never embedded in webhook payloads.
+- Provider quotas are not merged in `get_agent_limits`; unknown quota is reported
+  as unknown.
+- Jarvis Core is an execution layer only. It does not own Google Sheets/Google
+  API or global orchestration decisions.
+
+See `UPGRADE-0.2.md` for a safe backup/rollback update procedure.
 - Do not expose port 8765 directly. The app is bound to loopback, and the OAuth
   issuer/resource URLs assume the public HTTPS origin.

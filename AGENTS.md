@@ -4,12 +4,13 @@
 
 ## Назначение проекта
 
-Jarvis Core — MCP-сервер для оркестрации ИИ-агентов через ChatGPT Dots.
-Публичный production endpoint: `https://jarvis.beykus.fun/mcp`; приложение
-слушает только `127.0.0.1:8765`, TLS и публикация — через Nginx. Этап 0.1
-намеренно ограничен безопасной имитацией задач, MCP Events и инфраструктурой
-авторизации. Реальные ИИ-модели, произвольные команды и файловый доступ не
-реализуются.
+Jarvis Core — исполнительный слой локального запуска разрешённых агентов по
+запросу внешнего оркестратора Джарвис (ChatGPT Dots). Оркестратор принимает
+решения о моделях, задачах, повторах, качестве и глобальном журнале; Jarvis Core
+отвечает за процессы, изоляцию, лимиты, результаты, технические метрики и MCP
+Events. Публичный production endpoint: `https://jarvis.beykus.fun/mcp`;
+приложение слушает только `127.0.0.1:8765`, TLS и публикация — через Nginx.
+Google Sheets/Google API в Jarvis Core не входят.
 
 ## Неподвижные ограничения
 
@@ -18,10 +19,17 @@ Jarvis Core — MCP-сервер для оркестрации ИИ-агенто
   non-loopback запрещён.
 - Не добавлять MCP-инструменты для Bash, shell, чтения/записи файлов, запуска
   произвольного кода или управления системой.
-- Не запускать реальные ИИ-модели из MCP на текущем этапе.
-- TaskService принимает только executor с `real_ai_models=False`,
+- Не запускать реальные платные задачи без отдельного разрешения владельца.
+- MCP не должен владеть процессом агента: только supervisor запускает OpenCode.
+- TaskService симуляции принимает только executor с `real_ai_models=False`,
   `arbitrary_shell=False`, `arbitrary_file_access=False`,
   `outbound_network=False`.
+- Реальный executor не принимает путь/команду/SSH/произвольный CLI-флаг:
+  только allowlisted project name и точный provider/model.
+- Ресурсный лимит 2 CPU/2 GiB — общий cgroup supervisor, не на задачу.
+- Провайдерские квоты разных провайдеров/подписок не объединять.
+- При неизвестном исходе процесса не делать автоматический retry; статус
+  `interrupted`.
 - Не читать и не экспортировать существующие учётные данные.
 - Не использовать `sudo`.
 - Не изменять nginx, firewall, systemd, ChatGPT, OpenCode и чужие конфигурации.
@@ -35,7 +43,7 @@ Jarvis Core — MCP-сервер для оркестрации ИИ-агенто
 - Python `>=3.10`.
 - Официальный SDK: `mcp==2.3.0` (точный pin, потому что используются
   низкоуровневые custom methods и OAuth routes).
-- SQLite + WAL, схема версионируется через `PRAGMA user_version` (сейчас v3).
+- SQLite + WAL, схема версионируется через `PRAGMA user_version` (сейчас v4).
 - Streamable HTTP, JSON responses, endpoint `/mcp`.
 - MCP 2.0 / protocol `2026-07-28`: `server/discover` и per-request `_meta`.
 - Legacy handshake `initialize` также поддерживается SDK (2024-11-05 … 2025-11-25).
@@ -72,17 +80,19 @@ src/jarvis_core/
   app.py           MCPServer + OAuth settings + ASGI + lifespan
   server.py        MCP tools, events/* handlers, scopes/principal
   runtime.py       жизненный цикл сервисов
-  db.py            SQLite схема и миграции v1→v3
-  events.py        каталог, подписки, outbox, delivery worker
+  db.py            SQLite схема и миграции v1→v4
+  events.py        каталог task.* событий, подписки, outbox, delivery worker
   tasks.py         безопасные тестовые задачи и восстановление
   webhooks.py      SSRF, Standard Webhooks, доставка
   auth.py          scrypt, OAuth provider, login page, tokens
   executors/       ExecutorAdapter + explicit registry + safe simulation
+  agents/          real task queue, OpenCode adapter, supervisor, resources,
+                   worktrees, metrics, MCP tools
   secrets.py       AES-256-GCM
   capabilities.py  events capability + OAuth discovery metadata
   protocol.py      Pydantic-модели events/*
   config.py        localhost, public URL, auth scopes/lifetimes
-  cli.py           serve / init-db / info / hash-password
+  cli.py           serve / supervisor / init-db / info / hash-password
 tests/             pytest + HTTP/OAuth/webhook сценарии
 docs/              архитектура, MCP Events, безопасность, roadmap
 deploy/            Nginx/systemd/env примеры, не устанавливаются автоматически
