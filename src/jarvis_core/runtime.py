@@ -49,7 +49,6 @@ class JarvisRuntime:
         self._delivery_worker_started = False
         self._maintenance_state = {"mode": "unknown", "generation": None, "updated_at": None}
         self._maintenance_lock = asyncio.Lock()
-        self._resume_lock = self._maintenance_lock
 
     async def start(self) -> None:
         if self._started:
@@ -214,7 +213,7 @@ class JarvisRuntime:
             raise
 
     async def resume_maintenance(self, generation: int) -> dict[str, Any]:
-        async with self._resume_lock:
+        async with self._maintenance_lock:
             current = self.maintenance.status()
             if current["mode"] != "health_only" or current["generation"] != generation:
                 raise MaintenanceFenced("maintenance generation or mode mismatch")
@@ -230,15 +229,24 @@ class JarvisRuntime:
             if not self._db_open:
                 self.db.open(require_existing=True)
                 self._db_open = True
+            committed = False
             try:
                 with self.maintenance.resume_guard(generation) as complete:
                     await self._start_maintenance_background(
                         cleanup_oauth=True, start_delivery_worker=True, resume_tasks=False
                     )
                     state = complete()
+                    committed = True
                 await self.tasks.resume_pending()
                 self._maintenance_state = state
-            except BaseException:
+            except BaseException as exc:
+                if committed and isinstance(exc, (Exception, asyncio.CancelledError)):
+                    reason = (
+                        "pending_task_resume_cancelled"
+                        if isinstance(exc, asyncio.CancelledError)
+                        else "pending_task_resume_failed"
+                    )
+                    return self._post_commit_resume_result(reason)
                 await self.tasks.shutdown()
                 await self.events.stop_worker()
                 self._maintenance_background_started = False
@@ -250,13 +258,39 @@ class JarvisRuntime:
                         self.db.open(read_only=True)
                         self._db_open = True
                 raise
-        counts = self._active_counts()
+            try:
+                counts = self._active_counts()
+            except Exception:
+                return self._post_commit_resume_result("post_commit_status_unavailable")
+            return {
+                **state,
+                "accepting_work": True,
+                **counts,
+                "active_tasks_known": True,
+                "state": "normal",
+                "outcome": "committed",
+                "manual_recovery_required": False,
+            }
+
+    def _post_commit_resume_result(self, reason: str) -> dict[str, Any]:
+        """Report the committed fence state; post-commit errors are never rollback claims."""
+        try:
+            state = self.maintenance.status()
+        except Exception:
+            state = {"mode": "unknown", "generation": None, "updated_at": None}
+        try:
+            counts = self._active_counts() if self._db_open else None
+        except Exception:
+            counts = None
         return {
             **state,
-            "accepting_work": True,
-            **counts,
-            "active_tasks_known": True,
-            "state": "normal",
+            "accepting_work": state["mode"] == "normal",
+            **(counts or {"active": None, "active_tasks": None, "active_effects": None}),
+            "active_tasks_known": counts is not None,
+            "state": "degraded",
+            "outcome": "committed",
+            "degraded_reason": reason,
+            "manual_recovery_required": True,
         }
 
     @property

@@ -319,7 +319,9 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                 return await runtime.resume_maintenance(generation)
             except Exception:
                 logger.exception("Maintenance resume failed")
-                raise ToolError("Maintenance resume failed closed; inspect maintenance status") from None
+                raise ToolError(
+                    "Maintenance resume outcome is unknown; inspect maintenance status before recovery"
+                ) from None
 
 
 def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:

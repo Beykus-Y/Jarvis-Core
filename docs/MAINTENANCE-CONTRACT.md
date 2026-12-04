@@ -21,7 +21,9 @@ fail-closed.
   services while still fenced, then atomically reopen admissions only if startup
   succeeds and the generation still matches. Pending simulated work is scheduled
   only after the matching generation commits. Failure/cancellation before commit
-  leaves the fence closed.
+  leaves the fence closed. An error/cancellation after commit reports the actual
+  gate state as `outcome=committed`, `state=degraded`, and requires manual
+  recovery; it is never described as rollback-safe.
 
 The separate `jarvis.maintenance` OAuth scope is omitted from OAuth defaults.
 The normal `jarvis.read` / `jarvis.write` scopes cannot drain or resume, and the

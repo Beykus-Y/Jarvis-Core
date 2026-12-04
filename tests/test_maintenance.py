@@ -291,6 +291,71 @@ async def test_concurrent_resume_allows_only_one_matching_generation(settings):
         await runtime.stop()
 
 
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (RuntimeError("injected post-commit startup failure"), "pending_task_resume_failed"),
+        (asyncio.CancelledError(), "pending_task_resume_cancelled"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_resume_post_commit_failure_reports_actual_open_fence(settings, failure, reason):
+    runtime = JarvisRuntime(settings)
+    await runtime.start()
+    try:
+        fenced = await runtime.begin_maintenance(2)
+
+        async def fail_after_commit():
+            raise failure
+
+        runtime.tasks.resume_pending = fail_after_commit
+        outcome = await runtime.resume_maintenance(fenced["generation"])
+
+        assert runtime.maintenance.status()["mode"] == "normal"
+        assert runtime.db._read_only is False
+        assert outcome["mode"] == "normal"
+        assert outcome["accepting_work"] is True
+        assert outcome["state"] == "degraded"
+        assert outcome["outcome"] == "committed"
+        assert outcome["degraded_reason"] == reason
+        assert outcome["manual_recovery_required"] is True
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_begin_waits_for_in_progress_resume_transition(settings):
+    runtime = JarvisRuntime(settings)
+    await runtime.start()
+    try:
+        fenced = await runtime.begin_maintenance(2)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        start_background = runtime._start_maintenance_background
+
+        async def delayed_start(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            await start_background(*args, **kwargs)
+
+        runtime._start_maintenance_background = delayed_start
+        resume = asyncio.create_task(runtime.resume_maintenance(fenced["generation"]))
+        await entered.wait()
+        drain = asyncio.create_task(runtime.begin_maintenance(2))
+        await asyncio.sleep(0.05)
+        assert not drain.done()
+
+        release.set()
+        resumed = await resume
+        drained = await drain
+        assert resumed["mode"] == "normal"
+        assert resumed["outcome"] == "committed"
+        assert drained["mode"] == "health_only"
+        assert runtime.maintenance.status()["mode"] == "health_only"
+    finally:
+        await runtime.stop()
+
+
 @pytest.mark.asyncio
 async def test_status_separates_task_and_transient_effect_evidence(settings):
     runtime = JarvisRuntime(settings)
