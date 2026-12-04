@@ -17,7 +17,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -233,6 +233,48 @@ CREATE TABLE IF NOT EXISTS agent_executor_state (
 );
 """
 
+QUOTA_SCHEMA = """
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+    snapshot_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    subscription TEXT,
+    scope TEXT NOT NULL,
+    bucket_id TEXT NOT NULL,
+    window_id TEXT NOT NULL,
+    window_kind TEXT NOT NULL,
+    window_minutes INTEGER,
+    used_percent REAL,
+    remaining_percent REAL,
+    raw_percent REAL,
+    raw_percent_semantics TEXT NOT NULL DEFAULT 'unknown',
+    remaining_absolute REAL,
+    unit TEXT,
+    limited INTEGER CHECK (limited IS NULL OR limited IN (0,1)),
+    resets_at TEXT,
+    measured_at TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    correlation_id TEXT,
+    phase TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, bucket_id, window_id)
+);
+CREATE INDEX IF NOT EXISTS ix_quota_lookup
+    ON quota_snapshots(provider, scope, bucket_id, window_id, measured_at DESC);
+CREATE INDEX IF NOT EXISTS ix_quota_correlation
+    ON quota_snapshots(correlation_id, phase, measured_at DESC);
+
+CREATE TABLE IF NOT EXISTS quota_collector_state (
+    provider TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    retry_after_until TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider, scope)
+);
+"""
+
 
 class Database:
     def __init__(self, path: Path | str) -> None:
@@ -275,10 +317,12 @@ class Database:
             self.connection.executescript(SCHEMA)
             self.connection.executescript(AUTH_SCHEMA)
             self.connection.executescript(AGENT_SCHEMA)
+            self._apply_quota_schema()
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 1:
             self.connection.executescript(AUTH_SCHEMA)
             self.connection.executescript(AGENT_SCHEMA)
+            self._apply_quota_schema()
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 2:
             self.connection.execute("ALTER TABLE oauth_access_tokens ADD COLUMN grant_id TEXT")
@@ -288,20 +332,36 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS ix_oauth_refresh_grant ON oauth_refresh_tokens(grant_id)"
             )
             self.connection.executescript(AGENT_SCHEMA)
+            self._apply_quota_schema()
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 3:
             self.connection.executescript(AGENT_SCHEMA)
+            self._apply_quota_schema()
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 4:
             # Serialize first-start migrations and re-read after acquiring the
-            # write lock: another server process may have completed v5 while
-            # this connection was opening.
+            # write lock: another server process may have completed a later
+            # version while this connection was opening.
             self.connection.execute("BEGIN IMMEDIATE")
             try:
                 version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
                 if version == 4:
                     self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_ref TEXT")
                     self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_sha TEXT")
+                    self._apply_quota_schema()
+                    self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                elif version != SCHEMA_VERSION:
+                    raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
+                self.connection.commit()
+            except BaseException:
+                self.connection.rollback()
+                raise
+        elif version == 5:
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+                if version == 5:
+                    self._apply_quota_schema()
                     self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 elif version != SCHEMA_VERSION:
                     raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
@@ -311,6 +371,11 @@ class Database:
                 raise
         elif version != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
+
+    def _apply_quota_schema(self) -> None:
+        for statement in QUOTA_SCHEMA.split(";"):
+            if statement.strip():
+                self.connection.execute(statement)
 
     def close(self) -> None:
         with self._lock:

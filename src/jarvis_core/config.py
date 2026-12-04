@@ -93,6 +93,15 @@ class Settings:
     agent_export_session: bool = True
     agent_session_export_timeout_seconds: int = 20
     agent_log_tail_bytes: int = 32 * 1024
+    quota_cache_ttl_seconds: int = 60
+    quota_history_limit: int = 200
+    quota_refresh_timeout_seconds: float = 20.0
+    quota_rate_limit_cooldown_seconds: int = 60
+    quota_opencode_enabled: bool = True
+    codex_quota_enabled: bool = False
+    codex_quota_binary: str = "codex"
+    codex_quota_home: Path | None = None
+    codex_quota_scope: str = "codex-local"
     supervisor_poll_seconds: float = 0.5
     worker_root: Path | None = None
     executor_user: str | None = None
@@ -170,6 +179,18 @@ class Settings:
             raise ConfigurationError("Webhook payloads above the MCP Events limit (256 KiB) are not supported")
         if self.task_min_delay_seconds > self.task_max_delay_seconds:
             raise ConfigurationError("task delay bounds are inverted")
+        if self.quota_cache_ttl_seconds < 1 or not 1 <= self.quota_history_limit <= 1000:
+            raise ConfigurationError("Quota cache/history settings are invalid")
+        if not 1.0 <= self.quota_refresh_timeout_seconds <= 120.0:
+            raise ConfigurationError("Quota refresh timeout must be between 1 and 120 seconds")
+        if self.quota_rate_limit_cooldown_seconds < 1:
+            raise ConfigurationError("Quota rate-limit cooldown must be positive")
+        if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", self.codex_quota_scope):
+            raise ConfigurationError("codex_quota_scope must be an opaque local identifier")
+        if self.codex_quota_enabled and self.codex_quota_home is None:
+            raise ConfigurationError("Codex quota collection requires a separate private HOME")
+        if not self.codex_quota_binary or "/" in self.codex_quota_binary or self.codex_quota_binary.startswith("-"):
+            raise ConfigurationError("codex_quota_binary must be a plain executable name")
         object.__setattr__(self, "public_base_url", public_base_url)
         object.__setattr__(self, "data_dir", Path(self.data_dir).expanduser().resolve())
         if self.db_path is None:
@@ -182,6 +203,8 @@ class Settings:
             object.__setattr__(self, "worktrees_root", Path(self.worktrees_root).expanduser().resolve())
         if self.artifacts_root is not None:
             object.__setattr__(self, "artifacts_root", Path(self.artifacts_root).expanduser().resolve())
+        if self.codex_quota_home is not None:
+            object.__setattr__(self, "codex_quota_home", Path(self.codex_quota_home).expanduser().resolve())
 
     @property
     def database_path(self) -> Path:
@@ -277,6 +300,17 @@ class Settings:
             agent_stale_after_seconds=int(os.environ.get("JARVIS_AGENT_STALE_AFTER_SECONDS", 30)),
             agent_cancel_grace_seconds=int(os.environ.get("JARVIS_AGENT_CANCEL_GRACE_SECONDS", 10)),
             agent_export_session=_env_bool("JARVIS_AGENT_EXPORT_SESSION", True),
+            quota_cache_ttl_seconds=int(os.environ.get("JARVIS_QUOTA_CACHE_TTL_SECONDS", 60)),
+            quota_history_limit=int(os.environ.get("JARVIS_QUOTA_HISTORY_LIMIT", 200)),
+            quota_refresh_timeout_seconds=float(os.environ.get("JARVIS_QUOTA_REFRESH_TIMEOUT_SECONDS", 20)),
+            quota_rate_limit_cooldown_seconds=int(os.environ.get("JARVIS_QUOTA_RATE_LIMIT_COOLDOWN_SECONDS", 60)),
+            quota_opencode_enabled=_env_bool("JARVIS_QUOTA_OPENCODE_ENABLED", True),
+            codex_quota_enabled=_env_bool("JARVIS_CODEX_QUOTA_ENABLED", False),
+            codex_quota_binary=os.environ.get("JARVIS_CODEX_QUOTA_BIN", "codex"),
+            codex_quota_home=Path(os.environ["JARVIS_CODEX_QUOTA_HOME"])
+            if os.environ.get("JARVIS_CODEX_QUOTA_HOME")
+            else None,
+            codex_quota_scope=os.environ.get("JARVIS_CODEX_QUOTA_SCOPE", "codex-local"),
             supervisor_poll_seconds=float(os.environ.get("JARVIS_SUPERVISOR_POLL_SECONDS", 0.5)),
             worker_root=Path(os.environ["JARVIS_WORKER_ROOT"]) if os.environ.get("JARVIS_WORKER_ROOT") else None,
             executor_user=os.environ.get("JARVIS_EXECUTOR_USER"),

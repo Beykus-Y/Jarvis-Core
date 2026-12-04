@@ -11,6 +11,7 @@ from .auth import SQLiteOAuthProvider, create_oauth_provider
 from .config import Settings
 from .db import Database
 from .events import PRINCIPAL_LOCAL, EventService
+from .quotas import QuotaService
 from .secrets import SecretBox
 from .tasks import TaskService
 from .webhooks import WebhookPolicy, WebhookSender
@@ -37,6 +38,7 @@ class JarvisRuntime:
         )
         self.tasks = TaskService(self.db, self.events, settings)
         self.agents = AgentControlService(settings, self.db, self.events)
+        self.quotas = QuotaService(settings, self.db, self.events)
         self._started = False
         self._started_monotonic: float | None = None
 
@@ -56,6 +58,7 @@ class JarvisRuntime:
     async def stop(self) -> None:
         if not self._started:
             return
+        await self.quotas.close()
         await self.tasks.shutdown()
         await self.events.stop_worker()
         self.db.close()

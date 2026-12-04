@@ -321,12 +321,95 @@ TASK_INTERRUPTED = EventDefinition(
     },
 )
 
+_QUOTA_FILTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "provider": {"type": "string", "minLength": 1, "maxLength": 64},
+        "scope": {"type": "string", "minLength": 1, "maxLength": 128},
+        "bucket": {"type": "string", "minLength": 1, "maxLength": 128},
+        "correlation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "phase": {"type": "string", "enum": ["before", "after"]},
+    },
+    "additionalProperties": False,
+}
+
+_QUOTA_DELTA_SCHEMA = {
+    "type": ["object", "null"],
+    "properties": {
+        "correlation_id": {"type": ["string", "null"]},
+        "phase": {"type": ["string", "null"]},
+        "provider": {"type": "string"},
+        "subscription": {"type": ["string", "null"]},
+        "scope": {"type": "string"},
+        "bucket": {"type": "string"},
+        "window": {"type": "string"},
+        "attribution": {"type": "string"},
+        "agent_attribution": {"type": "boolean"},
+        "comparable": {"type": "boolean"},
+        "reason": {"type": ["string", "null"]},
+        "used_percent_delta": {"type": ["number", "null"]},
+        "remaining_percent_delta": {"type": ["number", "null"]},
+    },
+    "additionalProperties": False,
+}
+
+QUOTA_SNAPSHOT = EventDefinition(
+    name="quota.snapshot",
+    description=(
+        "A normalized provider quota snapshot was measured, refreshed, or captured for a caller "
+        "correlation ID. Scope-level deltas are never attributed to a single agent. The payload "
+        "contains no credentials, raw provider envelopes, account identifiers, or workspace paths."
+    ),
+    input_schema=_QUOTA_FILTER_SCHEMA,
+    payload_schema={
+        "type": "object",
+        "properties": {
+            "snapshot_id": {"type": "string"},
+            "provider": {"type": "string"},
+            "subscription": {"type": ["string", "null"]},
+            "scope": {"type": "string"},
+            "bucket": {"type": "string"},
+            "window": {"type": "string"},
+            "window_kind": {"type": "string"},
+            "window_minutes": {"type": ["integer", "null"]},
+            "used_percent": {"type": ["number", "null"]},
+            "remaining_percent": {"type": ["number", "null"]},
+            "raw_percent": {"type": ["number", "null"]},
+            "raw_percent_semantics": {"type": "string"},
+            "remaining_absolute": {"type": ["number", "null"]},
+            "unit": {"type": ["string", "null"]},
+            "limited": {"type": ["boolean", "null"]},
+            "resets_at": {"type": ["string", "null"], "format": "date-time"},
+            "measured_at": {"type": "string", "format": "date-time"},
+            "source": {"type": "string"},
+            "status": {"type": "string"},
+            "correlation_id": {"type": ["string", "null"]},
+            "phase": {"type": ["string", "null"]},
+            "delta": _QUOTA_DELTA_SCHEMA,
+        },
+        "required": [
+            "snapshot_id",
+            "provider",
+            "scope",
+            "bucket",
+            "window",
+            "window_kind",
+            "measured_at",
+            "source",
+            "status",
+            "delta",
+        ],
+        "additionalProperties": False,
+    },
+)
+
 EVENTS: tuple[EventDefinition, ...] = (
     TASK_COMPLETED,
     TASK_STARTED,
     TASK_FAILED,
     TASK_CANCELLED,
     TASK_INTERRUPTED,
+    QUOTA_SNAPSHOT,
 )
 _EVENTS_BY_NAME = {event.name: event for event in EVENTS}
 
@@ -616,11 +699,24 @@ class EventService:
 
     # -------------------------------------------------------------------- outbox
 
-    def emit_event(self, name: str, data: dict[str, Any], *, occurred_at: str | None = None) -> str:
-        """Persist one event occurrence and enqueue its matching subscriptions."""
+    def emit_event(
+        self,
+        name: str,
+        data: dict[str, Any],
+        *,
+        occurred_at: str | None = None,
+        event_id: str | None = None,
+    ) -> str:
+        """Persist one event occurrence and enqueue its matching subscriptions.
+
+        ``event_id`` is optional for producers that need a stable/deduplicated
+        identity. Existing callers keep the generated-ID behavior.
+        """
 
         timestamp = occurred_at or isoformat(utcnow())
-        event_id = "evt_" + uuid.uuid4().hex
+        event_id = event_id or ("evt_" + uuid.uuid4().hex)
+        if self.db.scalar("SELECT 1 FROM event_occurrences WHERE event_id=?", (event_id,)):
+            return event_id
         with self.db.transaction() as conn:
             self.emit_in_transaction(conn, event_id=event_id, name=name, data=data, occurred_at=timestamp)
         self.wake()
