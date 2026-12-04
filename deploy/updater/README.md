@@ -41,7 +41,10 @@ python deploy/updater/update_runner.py <stage-id>
 ность: durable drain event и атомарный запрет новых write effects; подтверждённое
 `active=0` без отмены задач; остановка всех writers; согласованный backup SQLite,
 keys и config; миграция и атомарный switch; restart и health под fence; внешний
-durable update status/outbox; снятие fence только после всех PASS. Outbox и
+durable update status/outbox с точным commit и этапами request, drain, backup,
+switch, health и outcome; снятие fence только после всех PASS. Перед снятием
+fence записывается `ready_to_unfence`; `succeeded` фиксируется только после
+подтверждённого снятия. Outbox и
 текущий итог должны жить вне SQLite snapshot, который может быть восстановлен.
 Доставка event выполняется после возврата MCP. Нынешний webhook route такого
 контракта не подтверждает.

@@ -260,6 +260,18 @@ def test_github_client_rejects_malformed_token_header(token):
         GitHubActionsClient(token)
 
 
+def test_ci_token_file_requires_owner_only_mode(signed_stage):
+    verifier, _, paths, _ = signed_stage
+    token_path = paths.github_actions_token
+    token_path.write_text("test_read_token")
+    token_path.chmod(0o444)
+    verifier.ci_client = None
+    with pytest.raises(UpdateVerificationError, match="permissions"):
+        verifier._ci_client()
+    token_path.chmod(0o400)
+    assert isinstance(verifier._ci_client(), GitHubActionsClient)
+
+
 def test_rejects_digest_tampering_and_unknown_files(signed_stage):
     verifier, release_dir, _, _ = signed_stage
     artifact = release_dir / "jarvis_core.whl"
@@ -289,9 +301,12 @@ class FixtureTarget:
         self.events: list[str] = []
         self.timeout = timeout
         self.fail_health = fail_health
+        self.fence_lost_at_health = False
         self.active_jobs = 1 if timeout else 0
         self.fenced: bool | None = False
+        self.fail_release_fence = False
         self.fail_fence = False
+        self.fence_lost_after_health = False
         self.backups: list[str] = []
         self.restored: list[str] = []
         (root / "active-release.json").write_text(canonical({"commit": "b" * 40}).decode())
@@ -339,7 +354,12 @@ class FixtureTarget:
 
     def health_check_under_fence(self):
         self.events.append("health_fenced")
-        return HealthReport(True, True, True, True, True, True, not self.fail_health)
+        if self.fence_lost_at_health:
+            self.fenced = False
+        fence_held = self.fenced is True
+        if self.fence_lost_after_health:
+            self.fenced = False
+        return HealthReport(True, not self.fail_health, True, True, True, True, fence_held)
 
     def fence_state(self):
         return self.fenced
@@ -361,6 +381,8 @@ class FixtureTarget:
 
     def release_fence(self):
         self.events.append("unfence")
+        if self.fail_release_fence:
+            return False
         self.fenced = False
         return True
 
@@ -414,8 +436,14 @@ class SQLiteTransactionTarget(FixtureTarget):
         with sqlite3.connect(self.db_path) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
-        valid = version == 5 and integrity == "ok" and self.key_path.exists() and self.config_path.exists()
-        return HealthReport(valid, valid, valid, valid, valid, True, not self.fail_health)
+        valid = (
+            not self.fail_health
+            and version == 5
+            and integrity == "ok"
+            and self.key_path.exists()
+            and self.config_path.exists()
+        )
+        return HealthReport(valid, valid, valid, valid, valid, True, self.fenced is True)
 
     def restore_backup(self, backup_id):
         self.events.append("restore_backup")
@@ -457,8 +485,9 @@ def test_fake_transaction_orders_fence_backup_switch_health_outbox(signed_stage)
         "switch",
         "restart_fenced",
         "health_fenced",
-        "outbox:succeeded",
+        "outbox:ready_to_unfence",
         "unfence",
+        "outbox:succeeded",
     ]
 
 
@@ -478,6 +507,7 @@ def test_sqlite_file_transaction_success_keeps_key_config_and_external_event(sig
     assert target.config_path.read_bytes() == b"MODE=test-only\n"
     event = target.outbox_root / f"{COMMIT}-succeeded.json"
     assert json.loads(event.read_text()) == {"commit": COMMIT, "status": "succeeded"}
+    assert (target.outbox_root / f"{COMMIT}-ready_to_unfence.json").exists()
     assert result.status == "succeeded" and target.fenced is False
 
 
@@ -512,6 +542,22 @@ def test_drain_timeout_does_not_stop_jobs_or_restore_backup(signed_stage):
     assert result.status == "aborted"
     assert target.active_jobs == 1
     assert target.events == ["fence", "drain", "unfence"]
+    assert not target.backups and not target.restored
+
+
+def test_drain_timeout_with_unreleasable_fence_requires_manual_recovery(signed_stage):
+    verifier, _, paths, _ = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / "fake-drain-fence-stuck"
+    target_root.mkdir(mode=0o700)
+    target = FixtureTarget(target_root, timeout=True)
+    target.fail_release_fence = True
+    result = UpdateCoordinator(ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())).apply_to_fake_target(
+        release, target
+    )
+    assert result.status == "manual_recovery"
+    assert target.active_jobs == 1
+    assert target.fenced is True
     assert not target.backups and not target.restored
 
 
@@ -550,3 +596,33 @@ def test_failure_while_fenced_rolls_back_before_reopening(signed_stage):
     )
     assert result.status == "rolled_back"
     assert target.events[-4:] == ["restore_release", "restore_backup", "outbox:rolled_back", "unfence"]
+
+
+def test_health_with_unconfirmed_write_fence_forces_manual_recovery_without_restore(signed_stage):
+    verifier, _, paths, _ = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / "fake-lost-fence"
+    target_root.mkdir(mode=0o700)
+    target = FixtureTarget(target_root)
+    target.fence_lost_at_health = True
+    result = UpdateCoordinator(ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())).apply_to_fake_target(
+        release, target
+    )
+    assert result.status == "manual_recovery"
+    assert "restore_release" not in target.events
+    assert "restore_backup" not in target.events
+
+
+def test_fence_lost_after_health_does_not_claim_success_or_rollback(signed_stage):
+    verifier, _, paths, _ = signed_stage
+    release = verifier.verify("fixture-001")
+    target_root = paths.approval_state_root.parent / "fake-fence-lost-after-health"
+    target_root.mkdir(mode=0o700)
+    target = FixtureTarget(target_root)
+    target.fence_lost_after_health = True
+    result = UpdateCoordinator(ReplayLedger(paths.approval_state_root, owner_uid=os.getuid())).apply_to_fake_target(
+        release, target
+    )
+    assert result.status == "manual_recovery"
+    assert "outbox:succeeded" not in target.events
+    assert "restore_backup" not in target.events

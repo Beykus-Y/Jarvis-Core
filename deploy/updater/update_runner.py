@@ -310,8 +310,17 @@ def _check_file(path: Path, *, owner_uid: int, max_bytes: int, immutable: bool =
     return info
 
 
-def _read_file(path: Path, *, owner_uid: int, max_bytes: int, immutable: bool = True) -> bytes:
-    _check_file(path, owner_uid=owner_uid, max_bytes=max_bytes, immutable=immutable)
+def _read_file(
+    path: Path,
+    *,
+    owner_uid: int,
+    max_bytes: int,
+    immutable: bool = True,
+    required_mode: int | None = None,
+) -> bytes:
+    info = _check_file(path, owner_uid=owner_uid, max_bytes=max_bytes, immutable=immutable)
+    if required_mode is not None and stat.S_IMODE(info.st_mode) != required_mode:
+        raise UpdateVerificationError("protected file has unexpected permissions")
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC)
     except OSError as exc:
@@ -325,6 +334,7 @@ def _read_file(path: Path, *, owner_uid: int, max_bytes: int, immutable: bool = 
             or info.st_size > max_bytes
             or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
             or (immutable and info.st_mode & stat.S_IWUSR)
+            or (required_mode is not None and stat.S_IMODE(info.st_mode) != required_mode)
         ):
             raise UpdateVerificationError("opened staged file failed ownership checks")
         data = bytearray()
@@ -340,10 +350,10 @@ def _read_file(path: Path, *, owner_uid: int, max_bytes: int, immutable: bool = 
         os.close(fd)
 
 
-def _read_regular(path: Path, *, owner_uid: int, max_bytes: int) -> bytes:
+def _read_regular(path: Path, *, owner_uid: int, max_bytes: int, required_mode: int | None = None) -> bytes:
     """Read an installed trust file that may be root-owned but not writable."""
 
-    return _read_file(path, owner_uid=owner_uid, max_bytes=max_bytes, immutable=True)
+    return _read_file(path, owner_uid=owner_uid, max_bytes=max_bytes, immutable=True, required_mode=required_mode)
 
 
 def _load_ed25519_key(data: bytes) -> Ed25519PublicKey:
@@ -526,6 +536,7 @@ class ReleaseVerifier:
             self.paths.github_actions_token,
             owner_uid=self.paths.expected_root_uid,
             max_bytes=513,
+            required_mode=0o400,
         )
         try:
             token = token_bytes.decode("ascii")
@@ -753,6 +764,22 @@ class UpdateCoordinator:
         self.ledger = ledger
         self.drain_timeout_seconds = drain_timeout_seconds
 
+    @staticmethod
+    def _abort_before_backup(target: FakeTarget, release: VerifiedRelease, reason: str) -> TransactionResult:
+        try:
+            fence_state = target.fence_state()
+        except Exception:
+            fence_state = None
+        if fence_state is False:
+            return TransactionResult("aborted", release.commit, "not_needed", reason)
+        if fence_state is True:
+            try:
+                if target.release_fence():
+                    return TransactionResult("aborted", release.commit, "not_needed", reason)
+            except Exception:
+                pass
+        return TransactionResult("manual_recovery", release.commit, "not_attempted", "could not safely release fence")
+
     def apply_to_fake_target(self, release: VerifiedRelease, target: FakeTarget) -> TransactionResult:
         _check_directory(target.root, owner_uid=os.getuid(), sealed=False)
         lock_path = target.root / ".jarvis-update.lock"
@@ -770,35 +797,30 @@ class UpdateCoordinator:
                 consumed_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             )
             previous_commit = _fake_current_commit(target.root)
-            if not target.fence_writes():
-                if target.fence_state() is True:
-                    target.release_fence()
-                    return TransactionResult("aborted", release.commit, "not_needed", "write fence unavailable")
-                return TransactionResult(
-                    "manual_recovery", release.commit, "not_attempted", "write fence state unknown"
-                )
-            if not target.wait_quiescent(self.drain_timeout_seconds):
-                if target.fence_state() is True:
-                    target.release_fence()
-                    return TransactionResult("aborted", release.commit, "not_needed", "drain timed out")
-                return TransactionResult(
-                    "manual_recovery", release.commit, "not_attempted", "drain fence state unknown"
-                )
-            if not target.stop_writers():
-                if target.fence_state() is True:
-                    target.release_fence()
-                    return TransactionResult("aborted", release.commit, "not_needed", "writer stop failed")
-                return TransactionResult(
-                    "manual_recovery", release.commit, "not_attempted", "writer fence state unknown"
-                )
-            backup_id = target.backup()
+            try:
+                fence_acquired = target.fence_writes()
+            except Exception:
+                fence_acquired = False
+            if not fence_acquired:
+                return self._abort_before_backup(target, release, "write fence unavailable")
+            try:
+                quiescent = target.wait_quiescent(self.drain_timeout_seconds)
+            except Exception:
+                quiescent = False
+            if not quiescent:
+                return self._abort_before_backup(target, release, "drain timed out")
+            try:
+                writers_stopped = target.stop_writers()
+            except Exception:
+                writers_stopped = False
+            if not writers_stopped:
+                return self._abort_before_backup(target, release, "writer stop failed")
+            try:
+                backup_id = target.backup()
+            except Exception:
+                backup_id = None
             if not backup_id:
-                if target.fence_state() is True:
-                    target.release_fence()
-                    return TransactionResult("aborted", release.commit, "not_needed", "backup failed")
-                return TransactionResult(
-                    "manual_recovery", release.commit, "not_attempted", "backup fence state unknown"
-                )
+                return self._abort_before_backup(target, release, "backup failed")
             try:
                 if not target.migrate(release):
                     raise RuntimeError("migration failed")
@@ -809,27 +831,63 @@ class UpdateCoordinator:
                 if not target.restart_under_fence():
                     raise RuntimeError("restart failed")
                 health = target.health_check_under_fence()
+                if not health.write_fence_held:
+                    return TransactionResult(
+                        "manual_recovery", release.commit, "not_attempted", "health could not confirm write fence"
+                    )
+                if target.fence_state() is not True:
+                    return TransactionResult(
+                        "manual_recovery", release.commit, "not_attempted", "write fence changed after health check"
+                    )
                 if not health.all_passed:
                     raise RuntimeError("fenced health checks failed")
-                if not target.enqueue_update_event(release, "succeeded"):
-                    raise RuntimeError("durable update event enqueue failed")
+                if not target.enqueue_update_event(release, "ready_to_unfence"):
+                    raise RuntimeError("durable update status enqueue failed")
+                if target.fence_state() is not True:
+                    return TransactionResult(
+                        "manual_recovery", release.commit, "not_attempted", "write fence changed before release"
+                    )
                 if not target.release_fence():
                     return TransactionResult(
                         "manual_recovery", release.commit, "not_attempted", "fence release unknown"
                     )
+                if not target.enqueue_update_event(release, "succeeded"):
+                    return TransactionResult(
+                        "manual_recovery", release.commit, "not_attempted", "final status write failed after release"
+                    )
                 return TransactionResult("succeeded", release.commit, "not_needed")
             except Exception as exc:  # test target only; never hides an uncertain write boundary
-                if target.fence_state() is not True:
+                try:
+                    fence_held = target.fence_state() is True
+                except Exception:
+                    fence_held = False
+                if not fence_held:
                     return TransactionResult("manual_recovery", release.commit, "not_attempted", type(exc).__name__)
-                release_ok = target.restore_release(previous_commit)
-                backup_ok = target.restore_backup(backup_id)
-                if not release_ok or not backup_ok:
+                try:
+                    release_ok = target.restore_release(previous_commit)
+                except Exception:
+                    release_ok = False
+                if not release_ok:
                     return TransactionResult("manual_recovery", release.commit, "failed", type(exc).__name__)
-                if not target.enqueue_update_event(release, "rolled_back"):
+                try:
+                    backup_ok = target.restore_backup(backup_id)
+                except Exception:
+                    backup_ok = False
+                if not backup_ok:
+                    return TransactionResult("manual_recovery", release.commit, "failed", type(exc).__name__)
+                try:
+                    event_recorded = target.enqueue_update_event(release, "rolled_back")
+                except Exception:
+                    event_recorded = False
+                if not event_recorded:
                     return TransactionResult(
                         "manual_recovery", release.commit, "completed", "rollback event enqueue failed"
                     )
-                if not target.release_fence():
+                try:
+                    fence_released = target.release_fence()
+                except Exception:
+                    fence_released = False
+                if not fence_released:
                     return TransactionResult("manual_recovery", release.commit, "completed", "fence release unknown")
                 return TransactionResult("rolled_back", release.commit, "completed", type(exc).__name__)
         finally:
