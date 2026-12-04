@@ -62,7 +62,7 @@ class AgentSupervisor:
         self._memory_violation = False
         self._lock_handle = None
         self._monitor_task: asyncio.Task[None] | None = None
-        self._last_state_update = 0.0
+        self._state_task: asyncio.Task[None] | None = None
         self._last_models_update = 0.0
         self._available_models: list[str] | None = None
 
@@ -81,6 +81,7 @@ class AgentSupervisor:
             with suppress(NotImplementedError):
                 loop.add_signal_handler(sig, self._stop.set)
         self._monitor_task = asyncio.create_task(self._monitor_loop(), name="jarvis-agent-monitor")
+        self._state_task = asyncio.create_task(self._state_loop(), name="jarvis-agent-state")
         logger.info("Agent supervisor started")
         try:
             while not self._stop.is_set():
@@ -94,9 +95,13 @@ class AgentSupervisor:
                 await asyncio.sleep(self.settings.supervisor_poll_seconds)
         finally:
             await self._shutdown_active()
-            if self._monitor_task is not None:
-                self._monitor_task.cancel()
-                await asyncio.gather(self._monitor_task, return_exceptions=True)
+            for task in (self._monitor_task, self._state_task):
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(
+                *[task for task in (self._monitor_task, self._state_task) if task is not None],
+                return_exceptions=True,
+            )
             await self.events.stop_worker()
             self.db.close()
             self._release_lock()
@@ -220,24 +225,33 @@ class AgentSupervisor:
 
     async def _monitor_loop(self) -> None:
         while not self._stop.is_set():
-            total_rss = 0
-            for tracker in list(self._trackers.values()):
-                sample = tracker.observe()
-                total_rss += sample.rss_bytes
-            self._memory_violation = total_rss > self.governor.memory_limit_bytes and bool(self._trackers)
-            if self._memory_violation:
-                logger.error(
-                    "Agent memory limit exceeded: %s > %s bytes",
-                    total_rss,
-                    self.governor.memory_limit_bytes,
-                )
-            if not self._trackers:
-                self._memory_violation = False
-            now = time.monotonic()
-            if now - self._last_state_update > 10:
-                await self._update_executor_state()
+            try:
+                total_rss = 0
+                for tracker in list(self._trackers.values()):
+                    sample = tracker.observe()
+                    total_rss += sample.rss_bytes
+                self._memory_violation = total_rss > self.governor.memory_limit_bytes and bool(self._trackers)
+                if self._memory_violation:
+                    logger.error(
+                        "Agent memory limit exceeded: %s > %s bytes",
+                        total_rss,
+                        self.governor.memory_limit_bytes,
+                    )
+                if not self._trackers:
+                    self._memory_violation = False
+            except Exception:  # noqa: BLE001 - monitoring must keep running
+                logger.exception("Agent resource monitor failed")
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+
+    async def _state_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self._update_executor_state()
+            except Exception:  # noqa: BLE001 - catalog refresh must not kill the supervisor
+                logger.exception("Unable to refresh executor state")
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=10.0)
 
     async def _update_executor_state(self) -> None:
         version, available, error = await asyncio.to_thread(self.adapter.version)
@@ -254,7 +268,6 @@ class AgentSupervisor:
             available=available,
             details=details,
         )
-        self._last_state_update = time.monotonic()
 
     async def _run_task(self, task: dict[str, Any]) -> None:
         task_id = task["id"]
@@ -463,6 +476,9 @@ class AgentSupervisor:
                 "exit_code": exit_code,
                 "stop_reason": stop_reason,
                 "provider_stop_reason": parsed.provider_stop_reason,
+                "limits_before": None,
+                "limits_after": None,
+                "limit_reset_at": None,
                 "retries": max(0, int(task.get("attempts", 1)) - 1),
                 "attempts": int(task.get("attempts", 1)),
                 "unknown_metrics": sorted(unknown + ["limits", "actual_reasoning"]),
@@ -572,6 +588,9 @@ class AgentSupervisor:
             },
             "exit_code": None,
             "stop_reason": stop_reason,
+            "limits_before": None,
+            "limits_after": None,
+            "limit_reset_at": None,
             "retries": 0,
             "attempts": int(task.get("attempts", 1)),
             "unknown_metrics": ["tokens", "limits", "actual_reasoning", "exit_code"],

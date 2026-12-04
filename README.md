@@ -347,8 +347,10 @@ OAuth-клиентом MCP SDK.
 
 - Один owner-аккаунт (`JARVIS_OAUTH_SUBJECT`). Multi-tenant OAuth появится
   позже; DCR открыт, но авторизация требует owner-пароль.
-- Нет разграничения задач по owner в таблице `tasks`; в текущем профиле
-  владелец один.
+- Нет разграничения задач по owner в таблицах `tasks`/`agent_tasks`; в текущем
+  профиле владелец один.
+- Worktree и артефакты задач сохраняются для разбора; автоматическая очистка
+  старых worktree/логов — задача следующего этапа.
 - MCP-сервис и supervisor используют одну SQLite-базу; несколько независимых
   supervisor-реплик пока не поддерживаются.
 - Webhook-доставка at-least-once: при аварии между отправкой и подтверждением
@@ -375,14 +377,13 @@ OAuth-клиентом MCP SDK.
 
 Кратко; подробно — [docs/roadmap.md](docs/roadmap.md).
 
-1. **0.2 — auth hardening.** Завершить OAuth production-профиль, добавить
-   аудит-лог, очистку старых клиентов, multi-tenant principals.
-2. **0.3 — адаптеры исполнителей.** Стабильный интерфейс `ExecutorAdapter`,
-   allowlist возможностей, отдельные процессы/пользователи, никакой подмены
-   провайдера. Кандидаты: OpenCode Free, OpenCode Go, официальный Antigravity
-   CLI, Alibaba — только при допустимых условиях использования.
-3. **0.4 — наблюдаемость и надёжность.** Метрики, structured logs, replay
-   курсоров, dead-letter, несколько воркеров с lease.
+1. **0.2 — выполнено.** OpenCode CLI, независимый supervisor, реальные MCP
+   инструменты, lifecycle-события, worktree-изоляция, общий ресурсный бюджет.
+2. **0.3 — дополнительные исполнители и операции.** Codex CLI, официальный
+   Antigravity interface, Alibaba Model Studio API; аудит, multi-tenant,
+   очистка старых worktree/артефактов.
+3. **0.4 — наблюдаемость и надёжность.** Prometheus/OTel, structured logs,
+   replay курсоров, dead-letter, несколько supervisor-реплик с lease.
 4. **0.5 — production-операции.** Бэкапы, ротация ключей, алерты, нагрузочные
    тесты, multi-replica.
 
