@@ -96,6 +96,10 @@ class AgentRepository:
             raise AgentTaskNotFound(task_id)
         return dict(row)
 
+    def get_if_exists(self, task_id: str) -> dict[str, Any] | None:
+        row = self.db.fetchone("SELECT * FROM agent_tasks WHERE id=?", (task_id,))
+        return row_dict(row)
+
     def list_active(self) -> list[dict[str, Any]]:
         rows = self.db.fetchall(
             "SELECT * FROM agent_tasks WHERE status IN ('queued','starting','running') ORDER BY created_at, id"
@@ -143,10 +147,11 @@ class AgentRepository:
             (session_id, task_id),
         )
 
-    def set_git_context(self, task_id: str, *, branch: str, base_sha: str) -> None:
+    def set_git_context(self, task_id: str, *, branch: str, base_sha: str, base_ref: str = "HEAD") -> None:
         self.db.execute(
-            "UPDATE agent_tasks SET branch=?, base_sha=? WHERE id=? AND status='starting'",
-            (branch, base_sha, task_id),
+            "UPDATE agent_tasks SET branch=?, base_sha=?, base_ref=COALESCE(base_ref, ?) "
+            "WHERE id=? AND status='starting'",
+            (branch, base_sha, base_ref, task_id),
         )
 
     def heartbeat(self, task_id: str, *, at: str | None = None) -> None:

@@ -326,6 +326,16 @@ if len(sys.argv) > 1 and sys.argv[1] == "api":
     })}))
     raise SystemExit(0)
 if len(sys.argv) > 1 and sys.argv[1] == "run":
+    if control.get("run_count_file"):
+        with open(control["run_count_file"], "a", encoding="utf-8") as handle:
+            handle.write("run\\n")
+    if control.get("capture_git_env"):
+        capture_path = Path(control["capture_git_env"])
+        capture_path.write_text(json.dumps({key: os.environ.get(key) for key in (
+            "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"
+        )}))
+        result = subprocess.run(["git", "status", "--short"], cwd=Path.cwd(), capture_output=True, text=True)
+        capture_path.with_suffix(".probe").write_text(str(result.returncode))
     sid = control.get("session_id", "ses_fake_test")
     print(json.dumps({"type": "step_start", "sessionID": sid, "part": {"type": "step-start"}}), flush=True)
     if control.get("child"):

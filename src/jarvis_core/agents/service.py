@@ -12,6 +12,7 @@ from typing import Any
 from ..config import Settings
 from ..db import Database
 from ..errors import (
+    AgentTaskConflict,
     AgentValidationError,
     ExecutorUnavailable,
 )
@@ -184,11 +185,43 @@ class AgentControlService:
             raise AgentValidationError("worktree label must be alphanumeric, '-' or '_' and <=64 chars")
         project_path = resolve_project(self.settings, project)
         task_id = validate_task_id(task_id) if task_id else "agent_" + uuid.uuid4().hex[:20]
+        explicit_base_ref = base_ref is not None
         if base_ref is not None:
             base_ref = validate_branch(base_ref)
         base_ref = base_ref or "HEAD"
         if expected_base_sha is not None and not re.fullmatch(r"[0-9a-fA-F]{40,64}", expected_base_sha):
             raise AgentValidationError("expected_base_sha must be a full hexadecimal commit SHA")
+        provider = provider_for_model(model)
+        subscription = subscription_for_model(model)
+        request_fields = {
+            "project": project,
+            "executor": executor,
+            "model": model,
+            "reasoning": reasoning,
+            "prompt": prompt,
+            "timeout_seconds": timeout,
+            "branch": branch,
+            "worktree": worktree,
+        }
+        legacy_fingerprint = request_fingerprint(request_fields)
+        fingerprint = request_fingerprint(
+            {
+                **request_fields,
+                "base_ref": base_ref,
+                "expected_base_sha": expected_base_sha.lower() if expected_base_sha else None,
+            }
+        )
+        existing = self.repository.get_if_exists(task_id)
+        if existing is not None:
+            is_legacy_retry = (
+                not explicit_base_ref and expected_base_sha is None and existing["request_hash"] == legacy_fingerprint
+            )
+            if existing["request_hash"] != fingerprint and not is_legacy_retry:
+                raise AgentTaskConflict(f"Task ID already exists with different input: {task_id}")
+            view = self._view(existing)
+            view["idempotent"] = True
+            view["created"] = False
+            return view
         try:
             resolved = subprocess.run(
                 [
@@ -216,22 +249,6 @@ class AgentControlService:
             raise AgentValidationError(
                 f"base ref mismatch: {base_ref} resolved to {base_sha}, expected {expected_base_sha.lower()}"
             )
-        provider = provider_for_model(model)
-        subscription = subscription_for_model(model)
-        fingerprint = request_fingerprint(
-            {
-                "project": project,
-                "executor": executor,
-                "model": model,
-                "reasoning": reasoning,
-                "prompt": prompt,
-                "timeout_seconds": timeout,
-                "branch": branch,
-                "worktree": worktree,
-                "base_ref": base_ref,
-                "expected_base_sha": expected_base_sha.lower() if expected_base_sha else None,
-            }
-        )
         row, created = self.repository.create(
             task_id=task_id,
             run_id="run_" + uuid.uuid4().hex[:20],

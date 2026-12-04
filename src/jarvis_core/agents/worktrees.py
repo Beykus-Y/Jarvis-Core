@@ -27,8 +27,8 @@ class WorktreeManager:
         project_path: Path,
         branch: str | None,
         worktree_label: str | None,
-        base_sha: str,
-    ) -> tuple[Path, str]:
+        base_sha: str | None,
+    ) -> tuple[Path, str, str]:
         project_path = project_path.resolve()
         env = child_environment()
         env["GIT_TERMINAL_PROMPT"] = "0"
@@ -77,7 +77,31 @@ class WorktreeManager:
         )
         if branch_check.returncode == 0:
             raise WorktreeError(f"task branch already exists: {branch_name}; choose a unique branch name")
-        if not base_sha or any(ch not in "0123456789abcdef" for ch in base_sha.lower()):
+        if not base_sha:
+            # v4 queued tasks predate persisted base commits. Resolve local
+            # HEAD once at dequeue time; never fetch or change the main copy.
+            base_result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"safe.directory={project_path}",
+                    "-C",
+                    str(project_path),
+                    "rev-parse",
+                    "--verify",
+                    "HEAD^{commit}",
+                ],
+                cwd=project_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if base_result.returncode != 0:
+                raise WorktreeError("legacy task base is unavailable: local HEAD does not resolve to a commit")
+            base_sha = base_result.stdout.strip().lower()
+        if len(base_sha) not in {40, 64} or any(ch not in "0123456789abcdef" for ch in base_sha.lower()):
             raise WorktreeError("verified base commit SHA is missing or invalid")
         argv = [
             "git",
@@ -110,4 +134,4 @@ class WorktreeManager:
         if self.settings.worker_isolated:
             ensure_shared_dir(worktree_path, self.settings.executor_group)
             make_tree_group_writable(worktree_path, self.settings.executor_group)
-        return worktree_path, branch_name
+        return worktree_path, branch_name, base_sha

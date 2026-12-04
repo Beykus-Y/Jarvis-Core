@@ -20,6 +20,7 @@ from conftest import (
 from mcp import Client
 
 from jarvis_core.agents.supervisor import AgentSupervisor
+from jarvis_core.agents.util import request_fingerprint
 from jarvis_core.events import get_event_definition
 from jarvis_core.runtime import JarvisRuntime
 
@@ -138,6 +139,8 @@ async def test_mcp_task_uses_verified_base_sha_without_touching_main(
     assert main_sha != base_sha
 
     cfg = agent_settings(settings, fake_opencode, project_root)
+    runs_file = settings.data_dir.parent / "fake-opencode-runs.txt"
+    fake_opencode.set_control(run_count_file=str(runs_file))
     runtime = JarvisRuntime(cfg)
     await runtime.start()
     supervisor = AgentSupervisor(cfg)
@@ -180,6 +183,47 @@ async def test_mcp_task_uses_verified_base_sha_without_touching_main(
             assert mismatch.is_error
             assert "base ref mismatch" in mismatch.content[0].text
 
+            legacy_args = {
+                "project": "demo",
+                "executor": "opencode",
+                "model": "opencode/test-model",
+                "reasoning": None,
+                "prompt": "Legacy v4 task.",
+                "timeout_seconds": 5,
+                "branch": None,
+                "worktree": None,
+            }
+            legacy_id = "legacy-v4-pending"
+            runtime.agents.repository.create(
+                task_id=legacy_id,
+                run_id="run_legacy_v4_pending",
+                request_hash=request_fingerprint(legacy_args),
+                project="demo",
+                project_path=str(project),
+                executor="opencode",
+                provider="opencode",
+                model="opencode/test-model",
+                reasoning=None,
+                subscription="OpenCode Personal",
+                prompt="Legacy v4 task.",
+                timeout_seconds=5,
+                branch=None,
+                worktree=None,
+            )
+            legacy_retry = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "Legacy v4 task.",
+                    "timeout_seconds": 5,
+                    "task_id": legacy_id,
+                },
+            )
+            assert legacy_retry.is_error is False, legacy_retry.content
+            assert legacy_retry.structured_content["idempotent"] is True
+            assert legacy_retry.structured_content["base_sha"] in {None, main_sha}
+
             args = {
                 "project": "demo",
                 "model": "opencode/test-model",
@@ -192,6 +236,11 @@ async def test_mcp_task_uses_verified_base_sha_without_touching_main(
             first_response = await client.call_tool("start_agent_task", args)
             assert first_response.is_error is False, first_response.content
             task = first_response.structured_content
+            subprocess.run(
+                ["git", "-C", str(project), "branch", "-f", "selected/base", main_sha],
+                check=True,
+                capture_output=True,
+            )
             replay_response = await client.call_tool("start_agent_task", args)
             assert replay_response.is_error is False, replay_response.content
             replay = replay_response.structured_content
@@ -217,6 +266,19 @@ async def test_mcp_task_uses_verified_base_sha_without_touching_main(
                 ["git", "-C", str(workdir), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
             ).stdout.strip()
             assert actual_worktree_sha == base_sha
+            legacy_status = None
+            legacy_deadline = asyncio.get_running_loop().time() + 15
+            while asyncio.get_running_loop().time() < legacy_deadline:
+                legacy_status = (
+                    await client.call_tool("get_agent_task_status", {"task_id": legacy_id})
+                ).structured_content
+                if legacy_status["status"] in {"completed", "failed", "interrupted"}:
+                    break
+                await asyncio.sleep(0.05)
+            assert legacy_status is not None and legacy_status["status"] == "completed", legacy_status
+            assert legacy_status["base_ref"] == "HEAD"
+            assert legacy_status["base_sha"] == main_sha
+            assert runs_file.read_text().splitlines() == ["run", "run"]
             assert (
                 subprocess.run(
                     ["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
