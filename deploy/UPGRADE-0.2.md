@@ -4,6 +4,10 @@ This procedure is for a human administrator. Jarvis Core does not update the
 production host, Nginx, firewall, systemd, or credentials automatically. Do not
 run real paid agent tasks during the upgrade without explicit owner approval.
 
+Deploy only the reviewed 0.2 release candidate commit/tag from `DEV` or from
+`main` after the PR is merged. Do not deploy the old `main` commit, which
+predates the Edge OAuth hotfix and would overwrite it.
+
 ## 1. Freeze and back up
 
 ```bash
