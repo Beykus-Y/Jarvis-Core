@@ -19,7 +19,9 @@ python deploy/updater/update_runner.py <stage-id>
 репозитория CI run проверяется независимо от заявления в manifest: run должен
 быть из `Beykus-Y/Jarvis-Core`, workflow `CI`, иметь точный SHA релиза и оба
 успешных job: `test (3.10)`, `test (3.12)` и `package-candidate`. Последняя
-собирает wheel и выполняет package smoke. Pending, failed, skipped,
+собирает wheel и выполняет package smoke. Текущая базовая ветка DEV пока не
+содержит `package-candidate` в workflow `CI`, поэтому verifier закрывает проверку
+старых run до интеграции этого job. Pending, failed, skipped,
 отсутствующий job или несовпадающий SHA закрывают проверку. URL и репозиторий
 не принимаются от caller; HTTP redirect не следует. Ключ должен быть установлен
 администратором заранее по фиксированному пути. API read token с минимальным
@@ -62,9 +64,11 @@ owner-approved подтверждение, успешная проверка exa
 работающего systemd и привилегированного disposable host, поэтому компонент
 прошёл только локальные fixture и временные файловые проверки; фактические
 службы не запускались. Отдельный GitHub-hosted workflow
-`updater-systemd-fixture.yml` запускает только synthetic units, локальный
-тестовый ключ и временные пути; он не использует credentials из repository
-secrets и не обращается к panel. Условие запуска и fallback-runbook:
+`updater-systemd-fixture.yml` проверяет manager и затем должен запускать только
+synthetic units, локальный тестовый ключ и временные пути; он не использует
+credentials из repository secrets и не обращается к panel. На exact head
+`61c741cf` manager оставался `starting` после 30 секунд, поэтому workflow
+остановился до установки units. Условие запуска и fallback-runbook:
 [`SYSTEMD-FIXTURE-RUNBOOK.md`](SYSTEMD-FIXTURE-RUNBOOK.md).
 
 Текущий runtime startup запускает OAuth cleanup и фоновые workers; блокировка

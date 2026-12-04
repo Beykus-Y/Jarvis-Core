@@ -29,6 +29,14 @@ all sockets to `127.0.0.1`, and use the same synthetic test inputs; do not use
 panel credentials or production paths. If those conditions cannot be
 established, leave the systemd cutover unverified and apply disabled.
 
+Observed at PR #15 head `61c741cf29ea55899f58830db65a37b8362c0643`, hosted run
+`47417107215`: `systemctl is-system-running` remained `starting` through the
+bounded 30-second readiness check. The fixture exited before creating units,
+groups, or target files. A previous attempt reached fixture startup but its
+loopback API did not become reachable, so the successful and rollback cutovers
+remain unverified on this runner. Do not treat this workflow as a passing
+systemd acceptance check until a later exact-head run proves both outcomes.
+
 This harness proves the adapter's ordering against synthetic systemd services
 and a fixture fence. It does not exercise the application maintenance sidecar
 from PR #17. That integration still needs the exact merged runtime plus a
