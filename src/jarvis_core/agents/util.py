@@ -18,7 +18,7 @@ SAFE_BRANCH = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 SAFE_VARIANT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 PROVIDER_SUBSCRIPTIONS = {
-    "opencode": "OpenCode Free",
+    "opencode": "OpenCode Personal",
     "opencode-go": "OpenCode Go",
     "alibaba-token-plan": "Alibaba Token Plan",
 }
