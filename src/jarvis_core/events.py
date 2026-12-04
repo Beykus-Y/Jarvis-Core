@@ -292,6 +292,24 @@ class EventService:
     def catalog(self) -> list[dict[str, Any]]:
         return event_catalog()
 
+    def terminal_delivery_report(
+        self,
+        *,
+        task_id: str,
+        run_id: str | None = None,
+        principal: str | None = None,
+    ) -> dict[str, Any]:
+        """Return read-only terminal event delivery state for one principal."""
+
+        from .delivery_diagnostics import terminal_delivery_report
+
+        return terminal_delivery_report(
+            self.db,
+            task_id=task_id,
+            run_id=run_id,
+            principal=principal or self.principal,
+        )
+
     # -------------------------------------------------------------- subscriptions
 
     async def subscribe(

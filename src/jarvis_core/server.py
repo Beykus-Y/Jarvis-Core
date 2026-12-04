@@ -129,6 +129,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                     "register_test_task",
                     "get_task_status",
                     "get_task_result",
+                    "get_task_event_delivery",
                     "list_agent_executors",
                     "list_agent_models",
                     "start_agent_task",
@@ -226,6 +227,31 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             return runtime.tasks.get_task_result(task_id)
         except TaskNotFoundError as exc:
             raise ToolError(f"Task not found: {task_id}") from exc
+
+    @mcp.tool(
+        title="Get terminal event delivery",
+        description=(
+            "Return the recorded terminal task event and delivery state for the caller's own "
+            "webhook subscriptions. Shows status, attempts, timestamps, and a bounded reason; "
+            "never returns callback URLs, secrets, raw errors, or event payloads. Read-only."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_task_event_delivery(task_id: str, run_id: str | None = None) -> dict[str, Any]:
+        """Diagnose whether a terminal event was recorded and delivered."""
+
+        try:
+            return runtime.events.terminal_delivery_report(
+                task_id=task_id,
+                run_id=run_id,
+                principal=current_principal(),
+            )
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception:  # noqa: BLE001 - diagnostics must fail closed without leaking details
+            logger.exception("Terminal event delivery diagnostics failed")
+            raise ToolError("Terminal event delivery diagnostics are unavailable") from None
 
 
 def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:

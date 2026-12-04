@@ -53,6 +53,7 @@ async def test_modern_client_tools_lifecycle(server):
             "register_test_task",
             "get_task_status",
             "get_task_result",
+            "get_task_event_delivery",
             "list_agent_executors",
             "list_agent_models",
             "start_agent_task",
