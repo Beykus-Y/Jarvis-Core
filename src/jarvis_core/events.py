@@ -810,7 +810,7 @@ class EventService:
         activity = None
         if self.maintenance is not None:
             try:
-                activity = await asyncio.to_thread(self.maintenance.start_background_activity, "event_delivery")
+                activity = await self._acquire_background_activity()
             except (MaintenanceError, MaintenanceFenced):
                 return False
         try:
@@ -822,6 +822,28 @@ class EventService:
         finally:
             if activity is not None:
                 await asyncio.to_thread(self.maintenance.finish_worker_activity, activity)
+
+    async def _acquire_background_activity(self) -> str:
+        """Acquire a lease without losing its token to cancellation of to_thread."""
+        assert self.maintenance is not None
+        acquire = asyncio.create_task(asyncio.to_thread(self.maintenance.start_background_activity, "event_delivery"))
+        try:
+            return await asyncio.shield(acquire)
+        except asyncio.CancelledError as cancellation:
+            # Cancellation cannot stop the synchronous SQLite call in its thread.
+            # Wait for its outcome and, if it inserted a lease, release only that
+            # token before allowing cancellation to escape the delivery worker.
+            try:
+                activity = await asyncio.shield(acquire)
+            except BaseException as acquire_error:
+                raise cancellation from acquire_error
+            release = asyncio.create_task(asyncio.to_thread(self.maintenance.finish_worker_activity, activity))
+            try:
+                await asyncio.shield(release)
+            except BaseException as release_error:
+                logger.error("Could not release event-delivery activity after cancellation", exc_info=True)
+                raise cancellation from release_error
+            raise cancellation
 
     def _claim_next_delivery(self) -> dict[str, Any] | None:
         now = isoformat(utcnow())

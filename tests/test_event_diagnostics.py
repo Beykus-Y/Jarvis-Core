@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import threading
 
 import httpx2
 import pytest
@@ -12,6 +13,7 @@ from mcp import Client
 from jarvis_core.db import Database
 from jarvis_core.delivery_diagnostics import DeliveryDiagnosticsUnavailable
 from jarvis_core.events import EventService
+from jarvis_core.maintenance import MaintenanceFenced, MaintenanceGate
 from jarvis_core.secrets import SecretBox
 from jarvis_core.timeutil import isoformat, utcnow
 from jarvis_core.webhooks import WebhookPolicy
@@ -35,6 +37,54 @@ def _open_event_service(settings):
     secret_box.load()
     service = EventService(database, secret_box, _NoopDeliverySender(), settings)
     return database, service
+
+
+@pytest.mark.asyncio
+async def test_event_delivery_cancellation_releases_only_acquired_lease(settings, monkeypatch):
+    database = Database(settings.database_path)
+    database.open()
+    secret_box = SecretBox(settings.secret_key_path)
+    secret_box.load()
+    maintenance = MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
+    maintenance.initialize()
+    service = EventService(database, secret_box, _NoopDeliverySender(), settings, maintenance=maintenance)
+    unrelated = maintenance.start_worker_activity("unrelated-task")
+    inserted = threading.Event()
+    release_acquire = threading.Event()
+    start = maintenance.start_background_activity
+
+    def delayed_start(name: str, *, allow_draining: bool = False) -> str:
+        token = start(name, allow_draining=allow_draining)
+        inserted.set()
+        if not release_acquire.wait(timeout=5):
+            raise AssertionError("test did not release the blocked SQLite acquire")
+        return token
+
+    monkeypatch.setattr(maintenance, "start_background_activity", delayed_start)
+    try:
+        dispatch = asyncio.create_task(service.dispatch_once())
+        assert await asyncio.to_thread(inserted.wait, 2), "activity acquire did not reach its SQLite insert"
+        dispatch.cancel()
+        await asyncio.sleep(0)
+        assert not dispatch.done(), "cancellation escaped before the in-flight lease acquire was resolved"
+
+        release_acquire.set()
+        with pytest.raises(asyncio.CancelledError):
+            await dispatch
+
+        assert maintenance.worker_activity_task_ids() == {"unrelated-task"}
+        assert maintenance.worker_activity_count() == 1
+
+        def reject_acquire(_name: str, *, allow_draining: bool = False) -> str:
+            raise MaintenanceFenced("fixture fence")
+
+        monkeypatch.setattr(maintenance, "start_background_activity", reject_acquire)
+        assert await service.dispatch_once() is False
+        assert maintenance.worker_activity_task_ids() == {"unrelated-task"}
+    finally:
+        release_acquire.set()
+        maintenance.finish_worker_activity(unrelated)
+        database.close()
 
 
 async def _wait_for_task(client: Client, task_id: str, status: str = "completed") -> dict:
