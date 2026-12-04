@@ -174,11 +174,14 @@ class AgentSupervisor:
                     pass
             elif pgid:
                 logger.warning("Skipping orphan kill for unknown process group %s", pgid)
+            cancelled = bool(row.get("cancel_requested"))
+            status = "cancelled" if cancelled else "interrupted"
+            stop_reason = "cancelled" if cancelled else "supervisor_restart"
             metrics = self._stored_metrics(row)
-            metrics["interrupted_by"] = "supervisor_restart"
+            metrics["interrupted_by"] = None if cancelled else "supervisor_restart"
             finished_at = isoformat(utcnow())
             metrics["finished_at"] = finished_at
-            metrics["stop_reason"] = "supervisor_restart"
+            metrics["stop_reason"] = stop_reason
             metrics["exit_code"] = None
             metrics["unknown_metrics"] = sorted(
                 set(metrics.get("unknown_metrics", [])) | {"exit_code", "session_tokens"}
@@ -190,17 +193,17 @@ class AgentSupervisor:
             )
             finished = self.repository.finish(
                 task_id,
-                status="interrupted",
+                status=status,
                 finished_at=finished_at,
                 exit_code=None,
-                stop_reason="supervisor_restart",
+                stop_reason=stop_reason,
                 result_available=bool(summary),
                 result_summary=summary or None,
                 metrics=metrics,
-                error="supervisor restarted while task was active",
+                error=None if cancelled else "supervisor restarted while task was active",
             )
             self.publisher.emit_terminal(finished)
-            logger.warning("Recovered active task as interrupted: %s", task_id)
+            logger.warning("Recovered active task as %s: %s", status, task_id)
 
         for row in self.repository.list_started_event_backlog():
             self.publisher.emit_started(row)
@@ -255,9 +258,6 @@ class AgentSupervisor:
 
     async def _update_executor_state(self) -> None:
         version, available, error = await asyncio.to_thread(self.adapter.version)
-        if time.monotonic() - self._last_models_update > 60:
-            self._available_models = await asyncio.to_thread(self.adapter.available_models)
-            self._last_models_update = time.monotonic()
         details = self.adapter.describe()
         details["available_models"] = self._available_models
         if error:
@@ -268,6 +268,18 @@ class AgentSupervisor:
             available=available,
             details=details,
         )
+        # Model enumeration can be slow or network-bound; do not hide the
+        # executor's basic availability while it runs.
+        if time.monotonic() - self._last_models_update > 60:
+            self._available_models = await asyncio.to_thread(self.adapter.available_models)
+            self._last_models_update = time.monotonic()
+            details["available_models"] = self._available_models
+            self.repository.set_executor_state(
+                name="opencode",
+                version=version,
+                available=available,
+                details=details,
+            )
 
     async def _run_task(self, task: dict[str, Any]) -> None:
         task_id = task["id"]
@@ -434,7 +446,8 @@ class AgentSupervisor:
             summary = parsed.summary or read_tail(stdout_path, self.settings.agent_log_tail_bytes)
             if status != "completed" and not summary:
                 summary = read_tail(stderr_path, self.settings.agent_log_tail_bytes)
-            if session_id and self.settings.agent_export_session:
+            export_info: dict[str, Any] | None = None
+            if session_id and self.settings.agent_export_session and status in {"completed", "failed"}:
                 exported = await asyncio.to_thread(
                     self.adapter.export_session,
                     session_id=session_id,
@@ -444,6 +457,7 @@ class AgentSupervisor:
                 if exported:
                     with suppress(OSError):
                         os.chmod(session_export_path, 0o600)
+                    export_info = self.adapter.session_export_info(session_export_path)
             finished_at = isoformat(utcnow())
             active_seconds = time.monotonic() - active_started
             resource_usage = tracker.metrics(active_seconds=active_seconds)
@@ -457,6 +471,23 @@ class AgentSupervisor:
                 "steps": parsed.steps,
                 "cost_usd": parsed.cost_usd,
             }
+            actual_model = None
+            actual_reasoning = None
+            if export_info:
+                for key in ("input_tokens", "output_tokens", "cache_tokens", "reasoning_tokens", "cost_usd"):
+                    if export_info.get(key) is not None:
+                        usage[key] = export_info[key]
+                actual_model = export_info.get("actual_model")
+                actual_reasoning = export_info.get("actual_variant")
+                if export_info.get("session_id"):
+                    session_id = export_info["session_id"]
+                if actual_model and actual_model != task["model"]:
+                    logger.warning(
+                        "OpenCode used %s for requested model %s on task %s",
+                        actual_model,
+                        task["model"],
+                        task_id,
+                    )
             unknown = [key for key, value in usage.items() if value is None]
             metrics = {
                 "task_id": task_id,
@@ -465,7 +496,10 @@ class AgentSupervisor:
                 "subscription": task["subscription"],
                 "model": task["model"],
                 "requested_reasoning": task.get("reasoning"),
-                "actual_reasoning": None,
+                "actual_reasoning": actual_reasoning,
+                "requested_model": task["model"],
+                "actual_model": actual_model,
+                "model_mismatch": bool(actual_model and actual_model != task["model"]),
                 "session_id": session_id,
                 "started_at": started_at,
                 "finished_at": finished_at,
@@ -481,8 +515,13 @@ class AgentSupervisor:
                 "limit_reset_at": None,
                 "retries": max(0, int(task.get("attempts", 1)) - 1),
                 "attempts": int(task.get("attempts", 1)),
-                "unknown_metrics": sorted(unknown + ["limits", "actual_reasoning"]),
+                "unknown_metrics": sorted(
+                    unknown + ["limits", "actual_reasoning"] + ([] if actual_model else ["actual_model"])
+                ),
             }
+            if export_info:
+                metrics["provider_outcome"] = export_info.get("outcome")
+                metrics["session_message_count"] = export_info.get("message_count")
             if parsed.errors:
                 metrics["provider_errors"] = parsed.errors
             finished = self.repository.finish(
@@ -520,6 +559,8 @@ class AgentSupervisor:
             logger.info("Recorded supervisor_error for %s at %s", task_id, finished_at)
         finally:
             self._trackers.pop(task_id, None)
+            if not self._trackers:
+                self._memory_violation = False
             if stdout_handle is not None:
                 stdout_handle.close()
             if stderr_handle is not None:

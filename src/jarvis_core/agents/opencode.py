@@ -209,6 +209,35 @@ class OpenCodeAdapter:
         output.write_bytes(result.stdout)
         return True
 
+    def session_export_info(self, path: Path) -> dict[str, Any] | None:
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        info = payload.get("info") if isinstance(payload, dict) else None
+        if not isinstance(info, dict):
+            return None
+        model = info.get("model") if isinstance(info.get("model"), dict) else {}
+        tokens = info.get("tokens") if isinstance(info.get("tokens"), dict) else {}
+        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+        provider = model.get("providerID")
+        model_id = model.get("id")
+        actual_model = f"{provider}/{model_id}" if provider and model_id else None
+        return {
+            "session_id": info.get("id"),
+            "actual_model": actual_model,
+            "actual_variant": model.get("variant"),
+            "input_tokens": tokens.get("input"),
+            "output_tokens": tokens.get("output"),
+            "reasoning_tokens": tokens.get("reasoning"),
+            "cache_tokens": (cache.get("read") or 0) + (cache.get("write") or 0) if cache else None,
+            "cost_usd": info.get("cost"),
+            "outcome": info.get("outcome"),
+            "message_count": len(payload.get("messages", [])) if isinstance(payload.get("messages"), list) else None,
+        }
+
     def subscription(self, model: str) -> str | None:
         return subscription_for_model(model)
 

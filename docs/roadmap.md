@@ -22,7 +22,7 @@ Implemented:
 - structured technical metrics: provider/subscription/model, task/run/session
   IDs, tokens/cost when available, CPU/RAM peak, disk, exit code, stop reason;
 - total supervisor resource boundary: 2 CPU / 2 GiB, concurrency 1;
-- 55 automated tests (including real HTTP OAuth, native webhook delivery,
+- 56 automated tests (including real HTTP OAuth, native webhook delivery,
   parallel completion, crash recovery, timeout, and process-tree cancel).
 
 Not in scope: Google Sheets/Google API, autonomous orchestration, arbitrary

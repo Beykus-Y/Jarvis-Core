@@ -171,7 +171,10 @@ SQLite `agent_tasks.metrics_json` is the source of truth for local runs:
 - requested reasoning (actual reasoning is `unknown` unless the CLI exposes it);
 - task/run/session IDs;
 - UTC start/finish, duration, active time;
-- token counts and cost when present in OpenCode JSONL;
+- token counts and cost when present in OpenCode JSONL, then corrected from
+  `session export --sanitize` when available;
+- requested model/reasoning and actual provider/model/variant from session export;
+  mismatches are recorded as `model_mismatch`, never hidden;
 - CPU peak, RSS peak, disk usage;
 - exit code, stop reason, attempts/retries;
 - provider limit status (per provider, never merged).

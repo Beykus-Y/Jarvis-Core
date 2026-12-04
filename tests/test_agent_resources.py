@@ -65,3 +65,20 @@ def test_jsonl_parser_extracts_stable_ids_tokens_and_text(tmp_path):
     assert usage.cache_tokens == 4
     assert usage.cost_usd == 0.25
     assert usage.steps == 1
+
+
+def test_session_export_parser(tmp_path):
+    path = tmp_path / "session.json"
+    path.write_text(
+        '{"info":{"id":"ses_x","model":{"providerID":"opencode","id":"deepseek-v4.1-flash-free",'
+        '"variant":"default"},"tokens":{"input":10,"output":2,"reasoning":3,"cache":{"read":4,"write":1}},'
+        '"cost":0.5,"outcome":"succeeded"},"messages":[{"id":"m1"},{"id":"m2"}]}'
+    )
+    info = OpenCodeAdapter(Settings(data_dir=tmp_path)).session_export_info(path)
+    assert info["session_id"] == "ses_x"
+    assert info["actual_model"] == "opencode/deepseek-v4.1-flash-free"
+    assert info["actual_variant"] == "default"
+    assert info["input_tokens"] == 10
+    assert info["cache_tokens"] == 5
+    assert info["cost_usd"] == 0.5
+    assert info["message_count"] == 2

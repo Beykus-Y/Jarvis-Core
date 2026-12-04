@@ -311,7 +311,7 @@ HMAC-SHA256(
 Текущий результат (2026-12-04):
 
 ```text
-55 passed in 35s
+56 passed in 36s
 ruff: All checks passed!
 ```
 
