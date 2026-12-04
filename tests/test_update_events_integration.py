@@ -65,10 +65,10 @@ async def run_on_runtime_loop(runtime, awaitable):
 async def test_update_terminal_native_catalog_delivery_and_rollback_dedupe(
     settings, server_factory, callback_receiver, tmp_path, monkeypatch
 ):
-    import jarvis_core.runtime as runtime_module
+    import jarvis_core.update_events as update_events_module
 
     fixture_outbox = settings.data_dir / "update-outbox"
-    monkeypatch.setattr(runtime_module, "UPDATE_OUTBOX_ROOT", fixture_outbox)
+    monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", fixture_outbox)
     server = server_factory(settings)
     runtime = server.application.runtime
     definition = next(item for item in runtime.events.catalog() if item["name"] == UPDATE_EVENT_NAME)
@@ -142,9 +142,10 @@ async def test_update_outbox_waits_for_normal_mode_and_imports_after_resume(
     settings, server_factory, callback_receiver, monkeypatch
 ):
     import jarvis_core.runtime as runtime_module
+    import jarvis_core.update_events as update_events_module
 
     fixture_outbox = settings.data_dir / "update-outbox"
-    monkeypatch.setattr(runtime_module, "UPDATE_OUTBOX_ROOT", fixture_outbox)
+    monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", fixture_outbox)
     server = server_factory(settings)
     runtime = server.application.runtime
     async with httpx2.AsyncClient() as http:
@@ -178,6 +179,7 @@ async def test_update_outbox_waits_for_normal_mode_and_imports_after_resume(
         )
         is None
     )
+    assert not runtime.events.update_delivery_ledger.path.exists()
     await asyncio.sleep(0.1)
     assert callback_receiver.events == []
 
@@ -201,11 +203,14 @@ def test_update_event_input_and_payload_are_strictly_allowlisted():
     assert validate_update_outcome(recoverable)["rollback"] == "completed"
 
 
-def test_root_group_fixture_contract_and_symlink_outbox_fail_closed(settings, tmp_path):
+def test_root_group_fixture_contract_and_symlink_outbox_fail_closed(settings, tmp_path, monkeypatch):
     record = outcome_record()
     fixture_outbox = settings.data_dir / "update-outbox"
     write_fixture_outcome(fixture_outbox, record)
-    assert read_update_outbox(fixture_outbox)[0]["update_id"] == record["update_id"]
+    import jarvis_core.update_events as update_events_module
+
+    monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", fixture_outbox)
+    assert read_update_outbox()[0]["update_id"] == record["update_id"]
 
     alternate = tmp_path / "alternate"
     alternate.mkdir()
@@ -214,5 +219,6 @@ def test_root_group_fixture_contract_and_symlink_outbox_fail_closed(settings, tm
     symlink_parent.mkdir()
     symlink_outbox = symlink_parent / "update-outbox"
     symlink_outbox.symlink_to(alternate, target_is_directory=True)
+    monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", symlink_outbox)
     with pytest.raises(UpdateOutcomeError):
-        read_update_outbox(symlink_outbox)
+        read_update_outbox()
