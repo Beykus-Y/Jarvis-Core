@@ -38,6 +38,7 @@ class JarvisRuntime:
             self.sender,
             settings,
             principal=PRINCIPAL_LOCAL,
+            maintenance=self.maintenance,
         )
         self.tasks = TaskService(self.db, self.events, settings, maintenance=self.maintenance)
         self.agents = AgentControlService(settings, self.db, self.events, self.maintenance)
@@ -45,6 +46,7 @@ class JarvisRuntime:
         self._db_open = False
         self._started_monotonic: float | None = None
         self._maintenance_background_started = False
+        self._delivery_worker_started = False
         self._maintenance_state = {"mode": "error", "generation": 0, "updated_at": None}
         self._resume_lock = asyncio.Lock()
 
@@ -56,9 +58,13 @@ class JarvisRuntime:
         except MaintenanceError:
             self._maintenance_state = {"mode": "error", "generation": 0, "updated_at": None}
         if self._maintenance_state["mode"] in {"normal", "draining"}:
+            await asyncio.to_thread(self.maintenance.clear_stale_worker_activity)
             self.db.open()
             self._db_open = True
-            await self._start_maintenance_background(cleanup_oauth=self._maintenance_state["mode"] == "normal")
+            await self._start_maintenance_background(
+                cleanup_oauth=self._maintenance_state["mode"] == "normal",
+                start_delivery_worker=self._maintenance_state["mode"] == "normal",
+            )
         else:
             try:
                 self.db.open(read_only=True)
@@ -82,11 +88,13 @@ class JarvisRuntime:
         self._started_monotonic = None
         logger.info("Jarvis Core runtime stopped")
 
-    async def _start_maintenance_background(self, *, cleanup_oauth: bool) -> None:
+    async def _start_maintenance_background(self, *, cleanup_oauth: bool, start_delivery_worker: bool) -> None:
         self.secret_box.load()
         if cleanup_oauth and self.oauth_provider is not None:
             self.oauth_provider.cleanup_expired()
-        await self.events.start_worker()
+        if start_delivery_worker:
+            await self.events.start_worker()
+            self._delivery_worker_started = True
         await self.tasks.resume_pending()
         self._maintenance_background_started = True
 
@@ -128,6 +136,9 @@ class JarvisRuntime:
                 return await self.maintenance_status()
             if not self._db_open:
                 raise MaintenanceError("runtime database is not open while fenced")
+            if self._delivery_worker_started:
+                await self.events.stop_worker()
+                self._delivery_worker_started = False
             deadline = time.monotonic() + timeout
             while True:
                 state, active = await asyncio.to_thread(
@@ -135,14 +146,28 @@ class JarvisRuntime:
                 )
                 if active == 0:
                     if self._maintenance_background_started:
-                        await self.events.stop_worker()
                         await self.tasks.shutdown()
                         self._maintenance_background_started = False
+                    if self._delivery_worker_started:
+                        await self.events.stop_worker()
+                        self._delivery_worker_started = False
                     self._maintenance_state = state
-                    return {**state, "accepting_work": False, "active_tasks": 0, "state": "health_only"}
+                    return {
+                        **state,
+                        "accepting_work": False,
+                        "active_tasks": 0,
+                        "active_tasks_known": True,
+                        "state": "health_only",
+                    }
                 if time.monotonic() >= deadline:
                     self._maintenance_state = state
-                    return {**state, "accepting_work": False, "active_tasks": active, "state": "drain_timeout"}
+                    return {
+                        **state,
+                        "accepting_work": False,
+                        "active_tasks": active,
+                        "active_tasks_known": True,
+                        "state": "drain_timeout",
+                    }
                 await asyncio.sleep(0.05)
         except Exception:
             with suppress(Exception):
@@ -154,21 +179,28 @@ class JarvisRuntime:
             current = self.maintenance.status()
             if current["mode"] != "health_only" or current["generation"] != generation:
                 raise MaintenanceFenced("maintenance generation or mode mismatch")
+            await asyncio.to_thread(self.maintenance.clear_stale_worker_activity)
+            if not self._db_open:
+                raise MaintenanceError("application database is unavailable; resume remains fenced")
+            active = self._active_task_count()
+            if active != 0:
+                raise MaintenanceFenced("active work must be zero before resuming")
             if self.db._read_only:
                 self.db.close()
                 self._db_open = False
             if not self._db_open:
-                self.db.open()
+                self.db.open(require_existing=True)
                 self._db_open = True
             try:
                 with self.maintenance.resume_guard(generation) as complete:
-                    await self._start_maintenance_background(cleanup_oauth=True)
+                    await self._start_maintenance_background(cleanup_oauth=True, start_delivery_worker=True)
                     state = complete()
                 self._maintenance_state = state
             except Exception:
                 await self.tasks.shutdown()
                 await self.events.stop_worker()
                 self._maintenance_background_started = False
+                self._delivery_worker_started = False
                 raise
         return {
             **state,

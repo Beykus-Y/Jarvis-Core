@@ -247,13 +247,21 @@ class Database:
             raise RuntimeError("Database is not open")
         return self._connection
 
-    def open(self, *, read_only: bool = False) -> None:
+    def open(self, *, read_only: bool = False, require_existing: bool = False) -> None:
         with self._lock:
             if self._connection is not None:
                 return
             if read_only:
                 connection = sqlite3.connect(
                     self.path.as_uri() + "?mode=ro",
+                    uri=True,
+                    isolation_level=None,
+                    check_same_thread=False,
+                    timeout=10.0,
+                )
+            elif require_existing:
+                connection = sqlite3.connect(
+                    self.path.as_uri() + "?mode=rw",
                     uri=True,
                     isolation_level=None,
                     check_same_thread=False,
@@ -278,10 +286,16 @@ class Database:
                 connection.execute("PRAGMA query_only=ON")
             self._connection = connection
             self._read_only = read_only
-            if not read_only:
-                self._migrate()
-                with suppress(OSError):
-                    os.chmod(self.path, 0o600)
+            try:
+                if not read_only:
+                    self._migrate()
+                    with suppress(OSError):
+                        os.chmod(self.path, 0o600)
+            except BaseException:
+                self._connection = None
+                self._read_only = False
+                connection.close()
+                raise
 
     def _migrate(self) -> None:
         version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])

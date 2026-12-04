@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from mcp.server import MCPServer
@@ -95,7 +96,8 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     ) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
-            return service.start(
+            return await asyncio.to_thread(
+                service.start,
                 project=project,
                 executor=executor,
                 model=model,
@@ -166,7 +168,7 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     async def cancel_agent_task(task_id: str) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
-            return service.cancel(task_id)
+            return await asyncio.to_thread(service.cancel, task_id)
         except (AgentValidationError, AgentTaskNotFound) as exc:
             raise ToolError(str(exc)) from exc
         except (MaintenanceFenced, MaintenanceError) as exc:

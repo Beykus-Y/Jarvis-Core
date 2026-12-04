@@ -315,7 +315,7 @@ def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     async def subscribe_events(_ctx, params: EventsSubscribeParams) -> dict[str, Any]:
         require_event_scope(WRITE_SCOPE)
         try:
-            with runtime.maintenance.admission():
+            async with runtime.maintenance.async_admission():
                 return await runtime.events.subscribe(
                     name=params.name,
                     arguments=params.arguments,
@@ -349,7 +349,7 @@ def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         require_event_scope(WRITE_SCOPE)
         # Idempotent by contract: unknown or already-removed subscriptions return an empty result.
         try:
-            with runtime.maintenance.admission():
+            async with runtime.maintenance.async_admission():
                 return await runtime.events.unsubscribe(
                     name=params.name,
                     arguments=params.arguments,

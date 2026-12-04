@@ -7,11 +7,13 @@ new task creation have a single serialization point across processes.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import os
 import sqlite3
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from .timeutil import isoformat, utcnow
@@ -50,10 +52,10 @@ class MaintenanceGate:
                     probe.close()
                 if table is None:
                     raise MaintenanceError("maintenance state invalid")
-            conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None, check_same_thread=False)
+            conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None, check_same_thread=False)
             os.chmod(self.path, 0o600)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA busy_timeout=30000")
             table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_state'"
             ).fetchone()
@@ -67,7 +69,7 @@ class MaintenanceGate:
                 conn.execute("INSERT OR IGNORE INTO maintenance_state VALUES(1,'normal',0,?)", (isoformat(utcnow()),))
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS maintenance_workers ("
-                    "token TEXT PRIMARY KEY, task_id TEXT NOT NULL, started_at TEXT NOT NULL)"
+                    "token TEXT PRIMARY KEY, task_id TEXT NOT NULL, started_at TEXT NOT NULL, owner_pid INTEGER NOT NULL)"
                 )
                 conn.execute("COMMIT")
             workers = conn.execute(
@@ -76,8 +78,11 @@ class MaintenanceGate:
             if workers is None:
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS maintenance_workers ("
-                    "token TEXT PRIMARY KEY, task_id TEXT NOT NULL, started_at TEXT NOT NULL)"
+                    "token TEXT PRIMARY KEY, task_id TEXT NOT NULL, started_at TEXT NOT NULL, owner_pid INTEGER NOT NULL)"
                 )
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(maintenance_workers)")}
+            if "owner_pid" not in columns:
+                conn.execute("ALTER TABLE maintenance_workers ADD COLUMN owner_pid INTEGER")
             try:
                 descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
@@ -109,18 +114,46 @@ class MaintenanceGate:
     @contextmanager
     def admission(self) -> Iterator[None]:
         """Serialize the gate check with a caller's task-row insertion."""
+        conn = self._begin_admission()
+        try:
+            yield
+        except Exception:
+            self._end_admission(conn, commit=False)
+            raise
+        else:
+            self._end_admission(conn, commit=True)
+
+    @asynccontextmanager
+    async def async_admission(self):
+        """Async variant so SQLite lock waits never block the MCP event loop."""
+        conn = await asyncio.to_thread(self._begin_admission)
+        try:
+            yield
+        except BaseException:
+            await asyncio.to_thread(self._end_admission, conn, commit=False)
+            raise
+        else:
+            await asyncio.to_thread(self._end_admission, conn, commit=True)
+
+    def _begin_admission(self) -> sqlite3.Connection:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             state = self._row(conn)
             if state["mode"] != "normal":
                 raise MaintenanceFenced(f"maintenance mode is {state['mode']}")
-            yield
-            conn.execute("COMMIT")
+            return conn
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
+            conn.close()
             raise
+
+    @staticmethod
+    def _end_admission(conn: sqlite3.Connection, *, commit: bool) -> None:
+        try:
+            if conn.in_transaction:
+                conn.execute("COMMIT" if commit else "ROLLBACK")
         finally:
             conn.close()
 
@@ -192,17 +225,18 @@ class MaintenanceGate:
         finally:
             conn.close()
 
-    def start_worker_activity(self, task_id: str) -> str:
+    def start_worker_activity(self, task_id: str, *, allow_draining: bool = True) -> str:
         token = uuid.uuid4().hex
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             state = self._row(conn)
-            if state["mode"] not in {"normal", "draining"}:
+            allowed = {"normal", "draining"} if allow_draining else {"normal"}
+            if state["mode"] not in allowed:
                 raise MaintenanceFenced("maintenance fence prevents worker activity")
             conn.execute(
-                "INSERT INTO maintenance_workers(token,task_id,started_at) VALUES(?,?,?)",
-                (token, task_id, isoformat(utcnow())),
+                "INSERT INTO maintenance_workers(token,task_id,started_at,owner_pid) VALUES(?,?,?,?)",
+                (token, task_id, isoformat(utcnow()), os.getpid()),
             )
             conn.execute("COMMIT")
             return token
@@ -212,6 +246,11 @@ class MaintenanceGate:
             raise
         finally:
             conn.close()
+
+    def start_background_activity(self, name: str, *, allow_draining: bool = False) -> str:
+        if not name or not name.replace("_", "").isalnum():
+            raise MaintenanceFenced("invalid background activity")
+        return self.start_worker_activity("@" + name, allow_draining=allow_draining)
 
     def finish_worker_activity(self, token: str) -> None:
         conn = self._connect()
@@ -223,10 +262,36 @@ class MaintenanceGate:
             conn.close()
 
     def clear_worker_activity(self) -> None:
-        """Clear leases only after the singleton supervisor process lock is owned."""
+        """Clear supervisor leases only after the singleton supervisor lock is owned."""
         conn = self._connect()
         try:
-            conn.execute("DELETE FROM maintenance_workers")
+            conn.execute("DELETE FROM maintenance_workers WHERE task_id<>'@event_delivery'")
+        except sqlite3.Error as exc:
+            raise MaintenanceError("maintenance activity recovery failed") from exc
+        finally:
+            conn.close()
+
+    def clear_stale_worker_activity(self) -> None:
+        """Clear only leases whose owner process is provably absent."""
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT token,owner_pid FROM maintenance_workers").fetchall()
+            stale = []
+            for row in rows:
+                pid = row["owner_pid"]
+                if not isinstance(pid, int) or pid <= 0:
+                    continue
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    stale.append((row["token"],))
+                except PermissionError:
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.ESRCH:
+                        stale.append((row["token"],))
+            if stale:
+                conn.executemany("DELETE FROM maintenance_workers WHERE token=?", stale)
         except sqlite3.Error as exc:
             raise MaintenanceError("maintenance activity recovery failed") from exc
         finally:

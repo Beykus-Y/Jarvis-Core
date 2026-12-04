@@ -22,7 +22,7 @@ from typing import Any
 from ..config import Settings
 from ..db import Database
 from ..events import EventService
-from ..maintenance import MaintenanceError, MaintenanceGate
+from ..maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from ..secrets import SecretBox
 from ..timeutil import isoformat, parse_iso, utcnow
 from ..webhooks import WebhookPolicy, WebhookSender
@@ -64,7 +64,7 @@ class AgentSupervisor:
         self.secret_box = SecretBox(settings.secret_key_path)
         policy = WebhookPolicy(allow_loopback_http=settings.allow_loopback_http_webhooks)
         sender = WebhookSender(policy, timeout_seconds=settings.webhook_timeout_seconds)
-        self.events = EventService(self.db, self.secret_box, sender, settings)
+        self.events = EventService(self.db, self.secret_box, sender, settings, maintenance=self.maintenance)
         self.repository = AgentRepository(self.db)
         self.publisher = AgentEventPublisher(self.db, self.events, self.repository)
         self.adapter = OpenCodeAdapter(settings)
@@ -106,14 +106,23 @@ class AgentSupervisor:
                 if mode in {"normal", "draining"} and not database_open:
                     self.db.open()
                     database_open = True
-                    self.maintenance.clear_worker_activity()
+                    await asyncio.to_thread(self.maintenance.clear_worker_activity)
                 if mode in {"normal", "draining"} and not background_started:
                     self.secret_box.load()
-                    await self.events.start_worker()
                     await self._recover()
                     self._monitor_task = asyncio.create_task(self._monitor_loop(), name="jarvis-agent-monitor")
-                    self._state_task = asyncio.create_task(self._state_loop(), name="jarvis-agent-state")
                     background_started = True
+                if mode == "normal" and background_started:
+                    if self.events._worker is None:
+                        await self.events.start_worker()
+                    if self._state_task is None:
+                        self._state_task = asyncio.create_task(self._state_loop(), name="jarvis-agent-state")
+                elif mode == "draining" and background_started:
+                    if self.events._worker is not None:
+                        await self.events.stop_worker()
+                    if self._state_task is not None:
+                        await asyncio.gather(self._state_task, return_exceptions=True)
+                        self._state_task = None
                 if mode in {"health_only", "error"}:
                     if self._active:
                         self._reap_finished()
@@ -128,12 +137,12 @@ class AgentSupervisor:
                     if queued_id is None:
                         break
                     try:
-                        activity_token = self.maintenance.start_worker_activity(queued_id)
+                        activity_token = await asyncio.to_thread(self.maintenance.start_worker_activity, queued_id)
                     except Exception:
                         break
                     task = self.repository.claim_next()
                     if task is None:
-                        self.maintenance.finish_worker_activity(activity_token)
+                        await asyncio.to_thread(self.maintenance.finish_worker_activity, activity_token)
                         break
                     worker = asyncio.create_task(
                         self._run_task_with_activity(task, activity_token), name=f"agent-task-{task['id']}"
@@ -153,7 +162,7 @@ class AgentSupervisor:
         try:
             await self._run_task(task)
         finally:
-            self.maintenance.finish_worker_activity(token)
+            await asyncio.to_thread(self.maintenance.finish_worker_activity, token)
 
     async def _stop_background(self) -> None:
         for task in (self._monitor_task, self._state_task):
@@ -418,7 +427,14 @@ class AgentSupervisor:
 
     async def _monitor_loop(self) -> None:
         while not self._stop.is_set():
+            activity = None
             try:
+                mode = self.maintenance.status()["mode"]
+                if mode in {"health_only", "error"} or (mode == "draining" and not self._active):
+                    return
+                activity = await asyncio.to_thread(
+                    self.maintenance.start_background_activity, "monitor", allow_draining=True
+                )
                 total_rss = 0
                 for tracker in list(self._trackers.values()):
                     sample = tracker.observe()
@@ -434,15 +450,25 @@ class AgentSupervisor:
                     self._memory_violation = False
             except Exception:  # noqa: BLE001 - monitoring must keep running
                 logger.exception("Agent resource monitor failed")
+            finally:
+                if activity is not None:
+                    await asyncio.to_thread(self.maintenance.finish_worker_activity, activity)
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=1.0)
 
     async def _state_loop(self) -> None:
         while not self._stop.is_set():
+            activity = None
             try:
+                activity = await asyncio.to_thread(self.maintenance.start_background_activity, "executor_state")
                 await self._update_executor_state()
+            except (MaintenanceError, MaintenanceFenced):
+                return
             except Exception:  # noqa: BLE001 - catalog refresh must not kill the supervisor
                 logger.exception("Unable to refresh executor state")
+            finally:
+                if activity is not None:
+                    await asyncio.to_thread(self.maintenance.finish_worker_activity, activity)
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=10.0)
 

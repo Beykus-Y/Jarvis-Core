@@ -37,10 +37,14 @@ and MCP write scopes still apply; a valid write scope does not bypass the fence.
 }
 ```
 
-`mode` is one of `normal`, `draining`, `health_only`, or `error`. `active_tasks`
-counts distinct queued/running tasks and outstanding supervisor task-finalizer
-leases. `active_tasks_known=false` means the application DB could not be read;
-that state cannot satisfy the updater's drain check. Generation increases when
+`mode` is one of `normal`, `draining`, `health_only`, or `error`. `active_tasks` counts distinct queued/running tasks plus outstanding task-finalizer
+leases and short supervisor effect leases (model-state probe, monitor pass, and
+event delivery). Drain may return `health_only` only when this unified count is
+zero. Each lease records its owning process; only the singleton supervisor may
+clear supervisor leases after owning its process lock, while other stale leases
+are cleared only after their process is proven absent. `active_tasks_known=false`
+means the application DB could not be read; that state cannot satisfy the
+updater's drain check. Generation increases when
 normal transitions to draining and again when a matching resume succeeds.
 Malformed or unavailable fence state reports `error` and rejects writes.
 
@@ -56,9 +60,9 @@ stale lease cleanup safe after a confirmed supervisor restart.
 
 While `draining`, new simulated/agent tasks, cancellation requests, event
 subscription changes, and OAuth mutation endpoints are rejected. Already
-accepted simulation/agent work may complete; event delivery needed by current
-work may finish. A drain timeout returns the current active count and keeps
-admission closed. It does not cancel or signal workers.
+accepted simulation/agent work may complete. Event delivery stops admitting new
+attempts and any in-flight attempt is tracked and must finish or cancel before
+health-only can be reached. A drain timeout returns the current active count and keeps admission closed. It does not cancel or signal workers.
 
 In `health_only`, the MCP runtime reads the application SQLite in read-only
 `query_only` mode. It does not load the webhook secret key, clean OAuth rows,

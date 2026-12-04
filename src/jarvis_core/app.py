@@ -52,7 +52,7 @@ class OAuthMaintenanceFence:
             await self.app(scope, receive, send)
             return
         try:
-            with self.runtime.maintenance.admission():
+            async with self.runtime.maintenance.async_admission():
                 await self.app(scope, receive, send)
         except (MaintenanceFenced, MaintenanceError):
             response = JSONResponse({"error": "maintenance_fenced"}, status_code=503)

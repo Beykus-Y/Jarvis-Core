@@ -10,7 +10,7 @@ import pytest
 
 from jarvis_core.auth import hash_password
 from jarvis_core.db import Database
-from jarvis_core.maintenance import MaintenanceFenced, MaintenanceGate
+from jarvis_core.maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from jarvis_core.runtime import JarvisRuntime
 
 
@@ -132,6 +132,52 @@ async def test_oauth_middleware_rejects_writes_while_health_only(settings):
     await middleware({"type": "http", "path": "/token", "method": "POST", "headers": []}, receive, send)
     assert not called
     assert next(msg["status"] for msg in messages if msg["type"] == "http.response.start") == 503
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_unknown_or_active_database_without_opening_writes(settings):
+    from dataclasses import replace
+
+    missing_settings = replace(settings, db_path=settings.data_dir / "missing.sqlite3")
+    gate = MaintenanceGate(missing_settings.data_dir / "maintenance.sqlite3")
+    draining = gate.begin_drain()
+    gate.enter_health_only_if_idle(draining["generation"], lambda: 0)
+    runtime = JarvisRuntime(missing_settings)
+    await runtime.start()
+    try:
+        status = await runtime.maintenance_status()
+        assert status["mode"] == "health_only"
+        assert status["active_tasks_known"] is False
+        with pytest.raises(MaintenanceError):
+            await runtime.resume_maintenance(draining["generation"])
+        assert gate.status()["mode"] == "health_only"
+        assert not missing_settings.database_path.exists()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_restored_active_task(settings):
+    db = Database(settings.database_path)
+    db.open()
+    db.execute(
+        "INSERT INTO tasks(id,kind,label,status,created_at,complete_at) VALUES(?,?,?,?,?,?)",
+        ("restored_pending", "simulation", None, "scheduled", "2020-01-01T00:00:00Z", "2020-01-01T00:01:00Z"),
+    )
+    db.close()
+    gate = MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
+    draining = gate.begin_drain()
+    gate.enter_health_only_if_idle(draining["generation"], lambda: 0)
+    runtime = JarvisRuntime(settings)
+    await runtime.start()
+    try:
+        with pytest.raises(MaintenanceFenced):
+            await runtime.resume_maintenance(draining["generation"])
+        status = await runtime.maintenance_status()
+        assert status["mode"] == "health_only"
+        assert status["active_tasks"] == 1
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

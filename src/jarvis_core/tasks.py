@@ -65,7 +65,7 @@ class TaskService:
         now = utcnow()
         complete_at = now + timedelta(seconds=delay)
         task_id = "task_" + uuid.uuid4().hex[:20]
-        with self.maintenance.admission():
+        async with self.maintenance.async_admission():
             self.db.execute(
                 "INSERT INTO tasks(id, kind, label, status, created_at, complete_at) VALUES(?,?,?,?,?,?)",
                 (task_id, self.executor.name, label, "scheduled", isoformat(now), isoformat(complete_at)),
