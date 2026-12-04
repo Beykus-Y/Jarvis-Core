@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import secrets as random_secrets
+import sqlite3
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
@@ -26,6 +27,13 @@ from .errors import (
 from .maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from .secrets import SecretBox
 from .timeutil import canonical_json, iso_in, isoformat, parse_iso, utcnow
+from .update_events import (
+    UPDATE_EVENT_NAME,
+    UpdateDeliveryLedger,
+    UpdateOutcomeError,
+    stable_update_event_id,
+    validate_update_outcome,
+)
 from .webhooks import WebhookSender, decode_webhook_secret
 
 logger = logging.getLogger(__name__)
@@ -322,12 +330,55 @@ TASK_INTERRUPTED = EventDefinition(
     },
 )
 
+UPDATE_TERMINAL = EventDefinition(
+    name=UPDATE_EVENT_NAME,
+    description=(
+        "A locally verified updater outcome. The payload contains only the terminal status, commit, timestamps, "
+        "health booleans, and rollback result."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "update_id": {"type": "string", "minLength": 8, "maxLength": 96},
+            "status": {"type": "string", "enum": ["succeeded", "rolled_back", "manual_recovery"]},
+        },
+        "additionalProperties": False,
+    },
+    payload_schema={
+        "type": "object",
+        "properties": {
+            "update_id": {"type": "string", "minLength": 8, "maxLength": 96},
+            "commit": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+            "status": {"type": "string", "enum": ["succeeded", "rolled_back", "manual_recovery"]},
+            "timestamps": {
+                "type": "object",
+                "properties": {
+                    "started_at": {"type": "string", "format": "date-time"},
+                    "completed_at": {"type": "string", "format": "date-time"},
+                },
+                "required": ["started_at", "completed_at"],
+                "additionalProperties": False,
+            },
+            "health": {
+                "type": "object",
+                "properties": {key: {"type": "boolean"} for key in ("database", "api", "mcp", "supervisor", "worker")},
+                "required": ["database", "api", "mcp", "supervisor", "worker"],
+                "additionalProperties": False,
+            },
+            "rollback": {"type": "string", "enum": ["not_needed", "completed", "failed", "not_attempted"]},
+        },
+        "required": ["update_id", "commit", "status", "timestamps", "health", "rollback"],
+        "additionalProperties": False,
+    },
+)
+
 EVENTS: tuple[EventDefinition, ...] = (
     TASK_COMPLETED,
     TASK_STARTED,
     TASK_FAILED,
     TASK_CANCELLED,
     TASK_INTERRUPTED,
+    UPDATE_TERMINAL,
 )
 _EVENTS_BY_NAME = {event.name: event for event in EVENTS}
 
@@ -371,6 +422,7 @@ class EventService:
         *,
         principal: str = PRINCIPAL_LOCAL,
         maintenance: MaintenanceGate | None = None,
+        update_delivery_ledger: UpdateDeliveryLedger | None = None,
     ) -> None:
         self.db = db
         self.secret_box = secret_box
@@ -378,6 +430,7 @@ class EventService:
         self.settings = settings
         self.principal = principal
         self.maintenance = maintenance
+        self.update_delivery_ledger = update_delivery_ledger
         self._wake = asyncio.Event()
         self._worker: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
@@ -665,6 +718,44 @@ class EventService:
             ("events.emitted", 1, json.dumps({"event": name, "queued": queued}), now),
         )
 
+    def import_update_event(self, *, event_id: str, data: dict[str, Any], occurred_at: str) -> bool:
+        """Idempotently persist a validated local update outcome under normal admission."""
+        if self.maintenance is None:
+            raise UpdateOutcomeError("update event import requires the maintenance admission gate")
+        try:
+            checked = validate_update_outcome({"schema_version": 1, **data})
+            expected_id = stable_update_event_id(checked["update_id"])
+            jsonschema.validate(data, UPDATE_TERMINAL.payload_schema)
+        except (UpdateOutcomeError, jsonschema.ValidationError) as exc:
+            raise UpdateOutcomeError("update event payload is invalid") from exc
+        if event_id != expected_id or occurred_at != checked["timestamps"]["completed_at"]:
+            raise UpdateOutcomeError("update event identifier or timestamp is inconsistent")
+        canonical_data = canonical_json(data)
+        with self.maintenance.admission():
+            if self.update_delivery_ledger is not None and self.update_delivery_ledger.was_delivered(event_id):
+                return False
+            with self.db.transaction() as conn:
+                existing = conn.execute(
+                    "SELECT name, occurred_at, data_json FROM event_occurrences WHERE event_id=?", (event_id,)
+                ).fetchone()
+                if existing is not None:
+                    if (
+                        existing["name"] != UPDATE_EVENT_NAME
+                        or existing["occurred_at"] != occurred_at
+                        or canonical_json(json.loads(existing["data_json"])) != canonical_data
+                    ):
+                        raise UpdateOutcomeError("update event id conflicts with an existing occurrence")
+                    return False
+                self.emit_in_transaction(
+                    conn,
+                    event_id=event_id,
+                    name=UPDATE_EVENT_NAME,
+                    data=data,
+                    occurred_at=occurred_at,
+                )
+        self.wake()
+        return True
+
     def wake(self) -> None:
         self._wake.set()
 
@@ -765,6 +856,18 @@ class EventService:
             self._finish_delivery(delivery["delivery_id"], "cancelled", now, "subscription_expired")
             return
 
+        if delivery["name"] == UPDATE_EVENT_NAME and self.update_delivery_ledger is not None:
+            try:
+                already_delivered = await asyncio.to_thread(
+                    self.update_delivery_ledger.was_delivered, delivery["event_identifier"]
+                )
+            except UpdateOutcomeError:
+                self._retry_delivery(delivery, now, "update_delivery_journal_unavailable")
+                return
+            if already_delivered:
+                self._finish_delivery(delivery["delivery_id"], "delivered", now, "deduplicated_after_restore")
+                return
+
         event = {
             "eventId": delivery["event_identifier"],
             "name": delivery["name"],
@@ -805,6 +908,11 @@ class EventService:
             return
 
         if outcome.accepted:
+            if delivery["name"] == UPDATE_EVENT_NAME and self.update_delivery_ledger is not None:
+                try:
+                    await asyncio.to_thread(self.update_delivery_ledger.mark_delivered, delivery["event_identifier"])
+                except (OSError, sqlite3.Error, UpdateOutcomeError):
+                    logger.warning("Could not persist update event delivery dedupe state")
             self._finish_delivery(delivery["delivery_id"], "delivered", now, None)
             self.db.execute(
                 "UPDATE subscriptions SET last_delivery_status=? WHERE id=?",

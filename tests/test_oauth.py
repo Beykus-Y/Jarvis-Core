@@ -188,7 +188,7 @@ async def test_oauth_discovery_and_authentication_challenge(oauth_settings, serv
 
 
 @pytest.mark.asyncio
-async def test_full_oauth_flow_scopes_refresh_and_revocation(oauth_settings, server_factory):
+async def test_full_oauth_flow_scopes_refresh_and_revocation(oauth_settings, server_factory, callback_receiver):
     server = server_factory(oauth_settings, public_url_from_bind=True)
     async with httpx2.AsyncClient() as http:
         client = await register_client(http, server.base_url)
@@ -197,6 +197,7 @@ async def test_full_oauth_flow_scopes_refresh_and_revocation(oauth_settings, ser
         assert tokens["token_type"] == "Bearer"
         assert tokens["refresh_token"]
         assert set(tokens["scope"].split()) == {"jarvis.read", "jarvis.write"}
+        assert MAINTENANCE_SCOPE not in tokens["scope"].split()
 
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
         listed = await rpc(
@@ -219,6 +220,25 @@ async def test_full_oauth_flow_scopes_refresh_and_revocation(oauth_settings, ser
             "jarvis.read",
             MAINTENANCE_SCOPE,
         ]
+
+        terminal_subscription = await rpc(
+            http,
+            server.url,
+            "events/subscribe",
+            modern_params(
+                {
+                    "name": "update.terminal",
+                    "arguments": {},
+                    "delivery": {
+                        "mode": "webhook",
+                        "url": callback_receiver.url,
+                        "secret": TEST_SECRET,
+                    },
+                }
+            ),
+            extra_headers=headers,
+        )
+        assert terminal_subscription.status_code == 200, terminal_subscription.text
 
         ordinary_info = await rpc(
             http,

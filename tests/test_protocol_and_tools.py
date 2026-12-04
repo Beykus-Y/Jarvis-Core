@@ -210,11 +210,29 @@ async def test_events_list_contract(server):
     assert response.status_code == 200
     result = read_json(response)["result"]
     names = {event["name"] for event in result["events"]}
-    assert names == {"task.completed", "task.started", "task.failed", "task.cancelled", "task.interrupted"}
+    assert names == {
+        "task.completed",
+        "task.started",
+        "task.failed",
+        "task.cancelled",
+        "task.interrupted",
+        "update.terminal",
+    }
     completed = next(event for event in result["events"] if event["name"] == "task.completed")
     assert completed["delivery"] == ["webhook"]
     assert completed["inputSchema"]["additionalProperties"] is False
     assert "task_id" in completed["payloadSchema"]["properties"]
+    update = next(event for event in result["events"] if event["name"] == "update.terminal")
+    assert update["inputSchema"]["additionalProperties"] is False
+    assert set(update["payloadSchema"]["properties"]) == {
+        "update_id",
+        "commit",
+        "status",
+        "timestamps",
+        "health",
+        "rollback",
+    }
+    assert update["payloadSchema"]["additionalProperties"] is False
 
 
 @pytest.mark.asyncio

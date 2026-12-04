@@ -16,6 +16,15 @@ from .events import PRINCIPAL_LOCAL, EventService
 from .maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from .secrets import SecretBox
 from .tasks import TaskService
+from .update_events import (
+    UPDATE_DELIVERY_LEDGER_NAME,
+    UPDATE_OUTBOX_ROOT,
+    UpdateDeliveryLedger,
+    UpdateOutcomeError,
+    read_update_outbox,
+    stable_update_event_id,
+    update_event_data,
+)
 from .webhooks import WebhookPolicy, WebhookSender
 
 logger = logging.getLogger(__name__)
@@ -39,6 +48,7 @@ class JarvisRuntime:
             settings,
             principal=PRINCIPAL_LOCAL,
             maintenance=self.maintenance,
+            update_delivery_ledger=UpdateDeliveryLedger(settings.data_dir / UPDATE_DELIVERY_LEDGER_NAME),
         )
         self.tasks = TaskService(self.db, self.events, settings, maintenance=self.maintenance)
         self.agents = AgentControlService(settings, self.db, self.events, self.maintenance)
@@ -96,11 +106,41 @@ class JarvisRuntime:
         if cleanup_oauth and self.oauth_provider is not None:
             self.oauth_provider.cleanup_expired()
         if start_delivery_worker:
+            await self.import_update_outbox()
             await self.events.start_worker()
             self._delivery_worker_started = True
         if resume_tasks:
             await self.tasks.resume_pending()
         self._maintenance_background_started = True
+
+    async def import_update_outbox(self) -> int:
+        """Import fixed-root updater outcomes only while ordinary writes are admitted."""
+        try:
+            state = self.maintenance.status()
+        except MaintenanceError:
+            return 0
+        if state["mode"] != "normal" or not self._db_open or self.db._read_only:
+            return 0
+        try:
+            outcomes = await asyncio.to_thread(read_update_outbox, UPDATE_OUTBOX_ROOT)
+        except (OSError, UpdateOutcomeError):
+            logger.warning("Local update outcome outbox is unavailable or invalid")
+            return 0
+        imported = 0
+        for outcome in outcomes:
+            try:
+                inserted = self.events.import_update_event(
+                    event_id=stable_update_event_id(outcome["update_id"]),
+                    data=update_event_data(outcome),
+                    occurred_at=outcome["timestamps"]["completed_at"],
+                )
+            except (MaintenanceError, MaintenanceFenced):
+                break
+            except Exception:  # noqa: BLE001 - never block runtime start on notices
+                logger.warning("A local update outcome could not be imported")
+                break
+            imported += int(inserted)
+        return imported
 
     async def maintenance_status(self) -> dict[str, Any]:
         try:
@@ -237,6 +277,7 @@ class JarvisRuntime:
                     )
                     state = complete()
                     committed = True
+                await self.import_update_outbox()
                 await self.tasks.resume_pending()
                 self._maintenance_state = state
             except BaseException as exc:
