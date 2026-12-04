@@ -88,8 +88,14 @@ def _require_isolated_runner() -> str:
         raise RuntimeError("systemd fixture requires root only inside its disposable hosted VM")
     if not Path("/run/systemd/system").is_dir() or not Path(SYSTEMCTL).is_file():
         raise RuntimeError("GitHub-hosted VM has no systemd manager; no fixture was installed")
-    manager = _command([SYSTEMCTL, "is-system-running"], timeout=10, check=False)
-    manager_state = manager.stdout.strip()
+    deadline = time.monotonic() + 30
+    manager_state = "unknown"
+    while time.monotonic() < deadline:
+        manager = _command([SYSTEMCTL, "is-system-running"], timeout=10, check=False)
+        manager_state = manager.stdout.strip()
+        if manager_state != "starting":
+            break
+        time.sleep(0.5)
     if manager_state not in {"running", "degraded"}:
         safe_state = manager_state if manager_state in {"offline", "starting", "maintenance", "stopping"} else "unknown"
         raise RuntimeError(f"GitHub-hosted systemd manager is unavailable (state={safe_state})")
