@@ -179,8 +179,55 @@ Write:
 
 Terminal payloads include stable `task_id`, `run_id`, `executor`, `provider`,
 `subscription`, `model`, `reasoning`, `session_id`, `started_at`, `finished_at`,
-`duration_ms`, `exit_code`, `result_available`, `stop_reason`, `usage`, and
-`resource_usage`. Large logs/results are not included.
+`duration_ms`, `exit_code`, `result_available`, `stop_reason`, `usage`,
+`resource_usage`, and `quota`. Large logs/results are not included.
+
+`quota` is a versioned, additive payload extension:
+
+```json
+{
+  "schema_version": 1,
+  "scope": "workspace",
+  "source": "opencode_usage_limits",
+  "before": {
+    "measured_at": "2026-12-04T12:00:00.000Z",
+    "status": "observed",
+    "provider": "opencode-go",
+    "subscription": "OpenCode Go",
+    "scope": "workspace",
+    "windows": {
+      "rolling_5h": {"status": "observed", "percent": 10, "percent_semantics": "unknown", "limited": false, "resets_at": "2026-12-04T15:36:54.000Z", "source_window": "rolling"},
+      "weekly": {"status": "unknown", "percent": null, "percent_semantics": "unknown", "limited": null, "resets_at": null, "source_window": "weekly"},
+      "monthly": {"status": "unknown", "percent": null, "percent_semantics": "unknown", "limited": null, "resets_at": null, "source_window": "monthly"}
+    }
+  },
+  "after": null,
+  "attribution": {
+    "scope": "workspace",
+    "shared": true,
+    "personal": false,
+    "status": "not_attributable",
+    "reasons": ["workspace_shared_quota", "shared_delta_not_personal"]
+  }
+}
+```
+
+- `task.started` carries `before` (and `after: null`); every terminal event
+  carries `before` and `after`, even when the after observation is unknown.
+- `measured_at` is UTC and is recorded when the worker receives each existing
+  usage response. No additional provider calls are made for events.
+- `percent` is the raw value. Its meaning is not confirmed by the provider, so
+  `percent_semantics` is `unknown`; values are never converted to used/remaining.
+- Missing windows, failed/timeout observations and interrupted runs use `null`
+  plus an explicit status, never `0`.
+- The three windows are `rolling_5h`, `weekly`, and `monthly`. `resets_at` is a
+  UTC ISO-8601 timestamp.
+- Snapshots are workspace-shared. A before/after delta is never attributed to
+  an agent: overlaps, window resets or unknown observations are called out in
+  `attribution.reasons`, and even a serial run is not proof of individual usage.
+- Raw responses, workspace IDs/URLs, tokens, budgets, CLI errors and webhook
+  subscription secrets are kept out of event payloads. The raw usage response
+  remains only in local `metrics_json` for diagnostics.
 
 Delivery remains the existing MCP Events webhook outbox: idempotent event IDs,
 retry/backoff, restart recovery, subscription TTL, and no polling fallback.

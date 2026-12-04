@@ -319,7 +319,12 @@ if len(sys.argv) > 1 and sys.argv[1] == "session":
     print(json.dumps({"id": sid}))
     raise SystemExit(0)
 if len(sys.argv) > 1 and sys.argv[1] == "api":
-    print(json.dumps({"data": control.get("limits_before", {
+    counter_path = control_path.with_name("fake-api-calls.txt")
+    calls = int(counter_path.read_text()) if counter_path.exists() else 0
+    calls += 1
+    counter_path.write_text(str(calls))
+    key = "limits_after" if calls % 2 == 0 and "limits_after" in control else "limits_before"
+    print(json.dumps({"data": control.get(key, {
         "workspace": {"id": "org_test", "name": "Test"},
         "go": {"rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000}},
         "budgets": [],
