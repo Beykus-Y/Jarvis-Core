@@ -181,6 +181,24 @@ async def test_resume_rejects_restored_active_task(settings):
 
 
 @pytest.mark.asyncio
+async def test_status_separates_task_and_transient_effect_evidence(settings):
+    runtime = JarvisRuntime(settings)
+    await runtime.start()
+    task_token = runtime.maintenance.start_worker_activity("task-finalizer")
+    effect_token = runtime.maintenance.start_background_activity("monitor_pass")
+    try:
+        status = await runtime.maintenance_status()
+        assert status["active_tasks"] == 1
+        assert status["active_effects"] == 1
+        assert status["active"] == 2
+        assert status["active_tasks_known"] is True
+    finally:
+        runtime.maintenance.finish_worker_activity(task_token)
+        runtime.maintenance.finish_worker_activity(effect_token)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_supervisor_health_only_start_has_no_background_workers(settings):
     from jarvis_core.agents.supervisor import AgentSupervisor
 

@@ -216,6 +216,15 @@ class MaintenanceGate:
         finally:
             conn.close()
 
+    def worker_effect_count(self) -> int:
+        conn = self._connect()
+        try:
+            return int(conn.execute("SELECT COUNT(*) FROM maintenance_workers WHERE task_id LIKE '@%'").fetchone()[0])
+        except sqlite3.Error as exc:
+            raise MaintenanceError("maintenance activity state unreadable") from exc
+        finally:
+            conn.close()
+
     def worker_activity_task_ids(self) -> set[str]:
         conn = self._connect()
         try:

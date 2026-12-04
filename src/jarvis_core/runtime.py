@@ -101,14 +101,16 @@ class JarvisRuntime:
     async def maintenance_status(self) -> dict[str, Any]:
         try:
             state = self.maintenance.status()
-            active = self._active_task_count() if self._db_open else None
+            counts = self._active_counts() if self._db_open else None
         except Exception:  # fail closed; do not expose DB/path details
             with suppress(Exception):
                 state = self.maintenance.fail_closed()
             return {
                 "mode": "error",
                 "accepting_work": False,
+                "active": None,
                 "active_tasks": None,
+                "active_effects": None,
                 "generation": None,
                 "state": "unavailable",
             }
@@ -116,17 +118,23 @@ class JarvisRuntime:
         return {
             **state,
             "accepting_work": state["mode"] == "normal",
-            "active_tasks": active,
-            "active_tasks_known": active is not None,
+            **(counts or {"active": None, "active_tasks": None, "active_effects": None}),
+            "active_tasks_known": counts is not None,
             "state": "observed",
         }
 
-    def _active_task_count(self) -> int:
+    def _active_counts(self) -> dict[str, int]:
         sim = self.db.scalar("SELECT COUNT(*) FROM tasks WHERE status IN ('scheduled','running')")
         agents = self.db.fetchall("SELECT id FROM agent_tasks WHERE status IN ('queued','starting','running')")
         live_ids = {str(row["id"]) for row in agents}
-        live_ids.update(self.maintenance.worker_activity_task_ids())
-        return int(sim or 0) + len(live_ids)
+        activity_ids = self.maintenance.worker_activity_task_ids()
+        live_ids.update(task_id for task_id in activity_ids if not task_id.startswith("@"))
+        active_tasks = int(sim or 0) + len(live_ids)
+        active_effects = self.maintenance.worker_effect_count()
+        return {"active_tasks": active_tasks, "active_effects": active_effects, "active": active_tasks + active_effects}
+
+    def _active_task_count(self) -> int:
+        return self._active_counts()["active"]
 
     async def begin_maintenance(self, timeout_seconds: float) -> dict[str, Any]:
         timeout = max(0.0, min(float(timeout_seconds), 3600.0))
@@ -155,16 +163,19 @@ class JarvisRuntime:
                     return {
                         **state,
                         "accepting_work": False,
+                        "active": 0,
                         "active_tasks": 0,
+                        "active_effects": 0,
                         "active_tasks_known": True,
                         "state": "health_only",
                     }
                 if time.monotonic() >= deadline:
                     self._maintenance_state = state
+                    counts = self._active_counts()
                     return {
                         **state,
                         "accepting_work": False,
-                        "active_tasks": active,
+                        **counts,
                         "active_tasks_known": True,
                         "state": "drain_timeout",
                     }
@@ -182,8 +193,8 @@ class JarvisRuntime:
             await asyncio.to_thread(self.maintenance.clear_stale_worker_activity)
             if not self._db_open:
                 raise MaintenanceError("application database is unavailable; resume remains fenced")
-            active = self._active_task_count()
-            if active != 0:
+            active = self._active_counts()
+            if active["active"] != 0:
                 raise MaintenanceFenced("active work must be zero before resuming")
             if self.db._read_only:
                 self.db.close()
@@ -202,10 +213,12 @@ class JarvisRuntime:
                 self._maintenance_background_started = False
                 self._delivery_worker_started = False
                 raise
+        counts = self._active_counts()
         return {
             **state,
             "accepting_work": True,
-            "active_tasks": self._active_task_count(),
+            **counts,
+            "active_tasks_known": True,
             "state": "normal",
         }
 

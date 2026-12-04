@@ -31,16 +31,18 @@ and MCP write scopes still apply; a valid write scope does not bypass the fence.
   "generation": 17,
   "updated_at": "2026-12-04T18:00:00.000Z",
   "accepting_work": false,
+  "active": 0,
   "active_tasks": 0,
+  "active_effects": 0,
   "active_tasks_known": true,
   "state": "observed"
 }
 ```
 
-`mode` is one of `normal`, `draining`, `health_only`, or `error`. `active_tasks` counts distinct queued/running tasks plus outstanding task-finalizer
-leases and short supervisor effect leases (model-state probe, monitor pass, and
-event delivery). Drain may return `health_only` only when this unified count is
-zero. Each lease records its owning process; only the singleton supervisor may
+`mode` is one of `normal`, `draining`, `health_only`, or `error`. `active_tasks` counts distinct queued/running tasks and task-finalizer leases.
+`active_effects` counts transient supervisor and event-delivery leases;
+`active` is their sum and is the drain/resume gate. Drain may return
+`health_only` only when `active` is zero. Each lease records its owning process; only the singleton supervisor may
 clear supervisor leases after owning its process lock, while other stale leases
 are cleared only after their process is proven absent. `active_tasks_known=false`
 means the application DB could not be read; that state cannot satisfy the
