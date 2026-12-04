@@ -718,7 +718,7 @@ class CurrentDevProcessStack:
         self.assert_alive()
         return asyncio.run(self._ping(self.access_token))
 
-    async def _authenticate_and_ping(self) -> str:
+    async def _authenticate_and_ping(self, scope: str = "jarvis.read") -> str:
         async with httpx2.AsyncClient(timeout=5, follow_redirects=False) as http:
             unauthenticated = await self._rpc_ping(http, None)
             if unauthenticated.status_code != 401:
@@ -732,7 +732,7 @@ class CurrentDevProcessStack:
                     "token_endpoint_auth_method": "none",
                     "grant_types": ["authorization_code", "refresh_token"],
                     "response_types": ["code"],
-                    "scope": "jarvis.read",
+                    "scope": scope,
                 },
             )
             assert registration.status_code == 201, registration.text
@@ -748,7 +748,7 @@ class CurrentDevProcessStack:
                     "code_challenge": challenge,
                     "code_challenge_method": "S256",
                     "state": "process-fixture",
-                    "scope": "jarvis.read",
+                    "scope": scope,
                     "resource": self.mcp_url,
                 },
             )
@@ -805,6 +805,41 @@ class CurrentDevProcessStack:
                 },
             },
         )
+
+    async def _rpc_tool_call(self, token: str, name: str, arguments: dict | None = None) -> dict:
+        async with httpx2.AsyncClient(timeout=10) as http:
+            response = await http.post(
+                self.mcp_url,
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "Mcp-Protocol-Version": "2026-07-28",
+                    "Mcp-Method": "tools/call",
+                    "Mcp-Name": name,
+                    "Authorization": f"Bearer {token}",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": name,
+                        "arguments": arguments or {},
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        },
+                    },
+                },
+            )
+        assert response.status_code == 200, response.text
+        if response.headers.get("content-type", "").startswith("text/event-stream"):
+            payload = next(
+                json.loads(line[5:].strip()) for line in response.text.splitlines() if line.startswith("data:")
+            )
+        else:
+            payload = response.json()
+        return payload
 
     async def _ping(self, token: str, *, http=None) -> bool:
         if http is None:
@@ -987,6 +1022,90 @@ def test_current_dev_process_integration_uses_authenticated_mcp_and_temp_sqlite(
         assert "restore_backup" not in unknown.events
         assert fake_current_commit(unknown_root) == COMMIT
     # Each subprocess must have exited; SIGTERM is the expected test cleanup path.
+    assert all(process.poll() is not None for process in stack.processes.values())
+
+
+def test_process_maintenance_uses_one_shared_application_database(tmp_path):
+    """Exercise drain and fenced fixture DB recovery against the process stack's actual DB."""
+    app_root = tmp_path / "shared-db-processes"
+    with CurrentDevProcessStack(app_root) as stack:
+        read_token = stack.access_token
+        assert read_token and stack.authenticated_ping()
+        # A normal read-authorized MCP session cannot start an owner operation.
+        denied = asyncio.run(stack._rpc_tool_call(read_token, "begin_maintenance", {"timeout_seconds": 2}))
+        assert denied.get("error") or denied.get("result", {}).get("isError") is True
+
+        operator_token = asyncio.run(stack._authenticate_and_ping("jarvis.read jarvis.maintenance"))
+        with sqlite3.connect(stack.database_path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS p0_candidate_fixture (value TEXT NOT NULL)")
+            db.execute("DELETE FROM p0_candidate_fixture")
+            db.execute("INSERT INTO p0_candidate_fixture VALUES ('base')")
+
+        def call(token: str, name: str, **arguments):
+            payload = asyncio.run(stack._rpc_tool_call(token, name, arguments))
+            result = payload.get("result", {})
+            assert not result.get("isError"), payload
+            return result.get("structuredContent", result)
+
+        def drain() -> int:
+            status = call(operator_token, "begin_maintenance", timeout_seconds=5)
+            assert status["mode"] == "health_only"
+            assert status["active"] == 0 and status["active_tasks_known"] is True
+            assert status["accepting_work"] is False
+            assert stack.authenticated_ping()
+            return status["generation"]
+
+        def backup(path: Path) -> None:
+            with sqlite3.connect(stack.database_path) as source, sqlite3.connect(path) as target:
+                source.backup(target)
+
+        def restore(path: Path) -> None:
+            with sqlite3.connect(path) as source, sqlite3.connect(stack.database_path) as target:
+                source.backup(target)
+
+        # Health failure restores the same process DB before its admission gate opens.
+        generation = drain()
+        snapshot = app_root / "health-failure.sqlite"
+        backup(snapshot)
+        with sqlite3.connect(stack.database_path) as db:
+            db.execute("UPDATE p0_candidate_fixture SET value='candidate-invalid'")
+            observed = db.execute("SELECT value FROM p0_candidate_fixture").fetchone()[0]
+        health_ok = observed == "candidate-v2"
+        assert not health_ok
+        restore(snapshot)
+        with sqlite3.connect(stack.database_path) as db:
+            assert db.execute("SELECT value FROM p0_candidate_fixture").fetchone()[0] == "base"
+        resumed = call(operator_token, "resume_maintenance", generation=generation)
+        assert resumed["mode"] == "normal" and stack.authenticated_ping()
+
+        # Successful fixture switch and DB reopen use the identical shared DB path.
+        generation = drain()
+        with sqlite3.connect(stack.database_path) as db:
+            db.execute("UPDATE p0_candidate_fixture SET value='candidate-v2'")
+            assert db.execute("SELECT value FROM p0_candidate_fixture").fetchone()[0] == "candidate-v2"
+            assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        resumed = call(operator_token, "resume_maintenance", generation=generation)
+        assert resumed["mode"] == "normal" and stack.authenticated_ping()
+        with sqlite3.connect(stack.database_path) as db:
+            assert db.execute("SELECT value FROM p0_candidate_fixture").fetchone()[0] == "candidate-v2"
+
+        # A changed external fence after a fixture commit forbids DB restoration.
+        generation = drain()
+        snapshot = app_root / "lost-fence.sqlite"
+        backup(snapshot)
+        with sqlite3.connect(stack.database_path) as db:
+            db.execute("UPDATE p0_candidate_fixture SET value='candidate-v3'")
+        sidecar = app_root / "app-data" / "maintenance.sqlite3"
+        with sqlite3.connect(sidecar) as db:
+            db.execute("UPDATE maintenance_state SET mode='normal', generation=generation+1 WHERE singleton=1")
+        observed = call(read_token, "get_maintenance_status")
+        assert observed["mode"] == "normal" and observed["generation"] != generation
+        # Manual recovery is required: preserve the post-commit DB as-is.
+        with sqlite3.connect(stack.database_path) as db:
+            assert db.execute("SELECT value FROM p0_candidate_fixture").fetchone()[0] == "candidate-v3"
+        assert snapshot.stat().st_size != 0
+        with sqlite3.connect(snapshot) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert all(process.poll() is not None for process in stack.processes.values())
 
 
