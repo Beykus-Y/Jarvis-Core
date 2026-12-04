@@ -84,6 +84,8 @@ events/list, events/subscribe, events/unsubscribe
 - `jarvis.read` — глобально требуется для `/mcp`;
 - `jarvis.write` — дополнительно требуется для `register_test_task`,
   `events/subscribe`, `events/unsubscribe`.
+- `jarvis.maintenance` — отдельная операторская capability для drain/resume,
+  отсутствующая в OAuth defaults; в `auth_mode=none` таких MCP tools нет.
 
 Principal берётся из OAuth subject (`owner`) или `local`, если auth выключен.
 Этот principal входит в ключ подписки.

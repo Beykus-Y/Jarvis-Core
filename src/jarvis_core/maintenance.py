@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import os
 import sqlite3
 import uuid
@@ -33,71 +34,102 @@ class MaintenanceGate:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
 
-    def _connect(self) -> sqlite3.Connection:
+    @property
+    def _marker(self) -> Path:
+        return self.path.with_suffix(self.path.suffix + ".initialized")
+
+    def initialize(self) -> dict:
+        """Explicitly create the initial fence during process startup only."""
         try:
+            if self.path.exists() and self._marker.exists():
+                return self.status()
+            if self.path.exists() or self._marker.exists():
+                raise MaintenanceError("maintenance state is incomplete")
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            marker = self.path.with_suffix(self.path.suffix + ".initialized")
-            path_exists = self.path.exists()
-            if not path_exists and marker.exists():
-                raise MaintenanceError("maintenance state missing after initialization")
-            if path_exists and self.path.stat().st_size > 0 and not marker.exists():
-                # Only the first creator may initialize an unmarked database.
-                # Existing sidecar state without its durable marker is ambiguous.
-                probe = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
-                try:
-                    table = probe.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_state'"
-                    ).fetchone()
-                finally:
-                    probe.close()
-                if table is None:
-                    raise MaintenanceError("maintenance state invalid")
-            conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None, check_same_thread=False)
-            os.chmod(self.path, 0o600)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=30000")
-            table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_state'"
-            ).fetchone()
-            if table is None:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS maintenance_state ("
-                    "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
-                    "mode TEXT NOT NULL, generation INTEGER NOT NULL, updated_at TEXT NOT NULL)"
-                )
-                conn.execute("INSERT OR IGNORE INTO maintenance_state VALUES(1,'normal',0,?)", (isoformat(utcnow()),))
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS maintenance_workers ("
-                    "token TEXT PRIMARY KEY, task_id TEXT NOT NULL, started_at TEXT NOT NULL, owner_pid INTEGER NOT NULL)"
-                )
-                conn.execute("COMMIT")
-            workers = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_workers'"
-            ).fetchone()
-            if workers is None:
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS maintenance_workers ("
-                    "token TEXT PRIMARY KEY, task_id TEXT NOT NULL, started_at TEXT NOT NULL, owner_pid INTEGER NOT NULL)"
-                )
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(maintenance_workers)")}
-            if "owner_pid" not in columns:
-                conn.execute("ALTER TABLE maintenance_workers ADD COLUMN owner_pid INTEGER")
+            lock_path = self.path.with_suffix(self.path.suffix + ".init-lock")
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                pass
-            else:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                path_exists = self.path.exists()
+                marker_exists = self._marker.exists()
+                if path_exists or marker_exists:
+                    if path_exists and marker_exists:
+                        return self.status()
+                    raise MaintenanceError("maintenance state is incomplete")
+                conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
+                try:
+                    conn.execute("PRAGMA busy_timeout=30000")
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "CREATE TABLE maintenance_state ("
+                        "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                        "mode TEXT NOT NULL, generation INTEGER NOT NULL, updated_at TEXT NOT NULL)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE maintenance_workers ("
+                        "token TEXT PRIMARY KEY, task_id TEXT NOT NULL, started_at TEXT NOT NULL, "
+                        "owner_pid INTEGER NOT NULL)"
+                    )
+                    conn.execute("INSERT INTO maintenance_state VALUES(1,'normal',0,?)", (isoformat(utcnow()),))
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.close()
+                os.chmod(self.path, 0o600)
+                descriptor = os.open(self._marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 with os.fdopen(descriptor, "w", encoding="ascii") as handle:
                     handle.write("1\n")
-            return conn
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            return self.status()
+        except MaintenanceError:
+            raise
         except (OSError, sqlite3.Error) as exc:
+            raise MaintenanceError("maintenance state unavailable") from exc
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = None
+        try:
+            if not self.path.exists() or not self._marker.exists():
+                raise MaintenanceError("maintenance state unavailable")
+            conn = sqlite3.connect(
+                self.path.as_uri() + "?mode=rw", uri=True, timeout=30.0, isolation_level=None, check_same_thread=False
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000")
+            self._row(conn)
+            return conn
+        except MaintenanceError:
+            if conn is not None:
+                conn.close()
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            if conn is not None:
+                conn.close()
             raise MaintenanceError("maintenance state unavailable") from exc
 
     @staticmethod
     def _row(conn: sqlite3.Connection) -> dict:
         try:
+            tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                    "('maintenance_state','maintenance_workers')"
+                )
+            }
+            if tables != {"maintenance_state", "maintenance_workers"}:
+                raise MaintenanceError("maintenance schema incomplete")
+            columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(maintenance_workers)")}
+            if not {"token", "task_id", "started_at", "owner_pid"}.issubset(columns):
+                raise MaintenanceError("maintenance schema incomplete")
             row = conn.execute("SELECT mode,generation,updated_at FROM maintenance_state WHERE singleton=1").fetchone()
+        except MaintenanceError:
+            raise
         except sqlite3.Error as exc:
             raise MaintenanceError("maintenance state unreadable") from exc
         if row is None or row["mode"] not in MODES or not isinstance(row["generation"], int):
@@ -105,9 +137,24 @@ class MaintenanceGate:
         return dict(row)
 
     def status(self) -> dict:
-        conn = self._connect()
+        """Read existing state without creating files, directories, or schema."""
+        if not self.path.exists() or not self._marker.exists():
+            raise MaintenanceError("maintenance state unavailable")
+        conn = None
+        try:
+            conn = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+        except (OSError, sqlite3.Error) as exc:
+            if conn is not None:
+                conn.close()
+            raise MaintenanceError("maintenance state unavailable") from exc
         try:
             return self._row(conn)
+        except MaintenanceError:
+            raise
+        except sqlite3.Error as exc:
+            raise MaintenanceError("maintenance state unreadable") from exc
         finally:
             conn.close()
 
@@ -126,14 +173,32 @@ class MaintenanceGate:
     @asynccontextmanager
     async def async_admission(self):
         """Async variant so SQLite lock waits never block the MCP event loop."""
-        conn = await asyncio.to_thread(self._begin_admission)
+        acquire = asyncio.create_task(asyncio.to_thread(self._begin_admission))
+        try:
+            conn = await asyncio.shield(acquire)
+        except asyncio.CancelledError:
+            try:
+                conn = await asyncio.shield(acquire)
+            except BaseException:
+                raise
+            await self._end_admission_async(conn, commit=False)
+            raise
         try:
             yield
         except BaseException:
-            await asyncio.to_thread(self._end_admission, conn, commit=False)
+            await self._end_admission_async(conn, commit=False)
             raise
         else:
-            await asyncio.to_thread(self._end_admission, conn, commit=True)
+            await self._end_admission_async(conn, commit=True)
+
+    @staticmethod
+    async def _end_admission_async(conn: sqlite3.Connection, *, commit: bool) -> None:
+        finish = asyncio.create_task(asyncio.to_thread(MaintenanceGate._end_admission, conn, commit=commit))
+        try:
+            await asyncio.shield(finish)
+        except asyncio.CancelledError:
+            await asyncio.shield(finish)
+            raise
 
     def _begin_admission(self) -> sqlite3.Connection:
         conn = self._connect()

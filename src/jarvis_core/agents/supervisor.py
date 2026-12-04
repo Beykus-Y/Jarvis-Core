@@ -98,6 +98,10 @@ class AgentSupervisor:
         background_started = False
         logger.info("Agent supervisor waiting on maintenance fence")
         try:
+            try:
+                self.maintenance.initialize()
+            except MaintenanceError:
+                logger.exception("Maintenance state unavailable during supervisor startup")
             while not self._stop.is_set():
                 try:
                     mode = self.maintenance.status()["mode"]
@@ -129,6 +133,9 @@ class AgentSupervisor:
                     if background_started and not self._active:
                         await self._stop_background()
                         background_started = False
+                    if database_open and not self._active and not background_started:
+                        self.db.close()
+                        database_open = False
                     await asyncio.sleep(self.settings.supervisor_poll_seconds)
                     continue
                 self._reap_finished()

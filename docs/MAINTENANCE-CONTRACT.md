@@ -10,18 +10,26 @@ fail-closed.
 
 ## MCP surface
 
-- `get_maintenance_status` (read scope): read current state.
-- `begin_maintenance(timeout_seconds=300)` (write scope): close new admissions,
+- `get_maintenance_status` (read scope): read current state without creating or
+  repairing the sidecar. Missing or corrupt state is reported as `unknown`.
+- `begin_maintenance(timeout_seconds=300)` (`jarvis.maintenance` scope only): close new admissions,
   allow accepted tasks and their supervisor finalizers to finish, then enter
   `health_only` only after active work reaches zero. Timeout leaves the fence in
   `draining`; it never cancels work. Call again with the same generation to
   continue draining.
-- `resume_maintenance(generation)` (write scope): initialize normal background
+- `resume_maintenance(generation)` (`jarvis.maintenance` scope only): initialize normal background
   services while still fenced, then atomically reopen admissions only if startup
-  succeeds and the generation still matches. Failure leaves the fence closed.
+  succeeds and the generation still matches. Pending simulated work is scheduled
+  only after the matching generation commits. Failure/cancellation before commit
+  leaves the fence closed.
 
-No API accepts paths, commands, URLs, service names, or secrets. Existing OAuth
-and MCP write scopes still apply; a valid write scope does not bypass the fence.
+The separate `jarvis.maintenance` OAuth scope is omitted from OAuth defaults.
+The normal `jarvis.read` / `jarvis.write` scopes cannot drain or resume, and the
+unauthenticated local MCP mode cannot call these operator methods. Only an
+explicitly authorized operator client may request the separate scope. The
+independent local updater integration should use the same status / begin / resume
+semantics through a trusted local adapter; it must not borrow an ordinary MCP
+session. No API accepts paths, commands, URLs, service names, or secrets.
 
 ## State schema
 
@@ -39,7 +47,9 @@ and MCP write scopes still apply; a valid write scope does not bypass the fence.
 }
 ```
 
-`mode` is one of `normal`, `draining`, `health_only`, or `error`. `active_tasks` counts distinct queued/running tasks and task-finalizer leases.
+`mode` is one of `normal`, `draining`, `health_only`, `error`, or `unknown`.
+`unknown` is an observation result only; it never initializes or mutates the
+fence. `active_tasks` counts distinct queued/running tasks and task-finalizer leases.
 `active_effects` counts transient supervisor and event-delivery leases;
 `active` is their sum and is the drain/resume gate. Drain may return
 `health_only` only when `active` is zero. Each lease records its owning process; only the singleton supervisor may
@@ -57,8 +67,11 @@ transaction, so a task is either inserted before drain closes or rejected after
 it. The sidecar is separate from the application DB and its snapshot. The
 supervisor records an activity lease from claim through terminal event
 publication and cleanup. Health-only transition checks the application task
-rows and leases under the fence transaction; the supervisor process lock makes
-stale lease cleanup safe after a confirmed supervisor restart.
+rows and leases under the fence transaction; once idle, the control runtime and
+supervisor stop their workers and close their read-write application DB
+connections. The MCP runtime then reopens its connection in read-only mode. The
+supervisor process lock makes stale lease cleanup safe after a confirmed
+supervisor restart.
 
 While `draining`, new simulated/agent tasks, cancellation requests, event
 subscription changes, and OAuth mutation endpoints are rejected. Already
@@ -74,8 +87,11 @@ without opening the application database. MCP health/info and database checks
 are read-only; task, OAuth, and event mutations are denied until a matching
 resume completes.
 
-If the fence state, application DB, or active-task evidence is unavailable,
-treat readiness as unknown and block update/resume as appropriate. A restored
+Read-only inspection of absent, partial, or corrupt fence state returns unknown
+and creates no files. Mutations fail closed until an explicit startup
+initialization has established a valid sidecar and marker. If the application DB
+or active-task evidence is unavailable, treat readiness as unknown and block
+update/resume as appropriate. A restored
 application DB must never reset `health_only` to `normal`; preserve the separate
 sidecar and marker across backup restore. The independent updater owns CI
 verification, backup, switching, post-switch health checks, durable update

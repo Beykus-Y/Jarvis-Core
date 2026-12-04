@@ -13,7 +13,7 @@ from mcp_types import INVALID_PARAMS, ToolAnnotations
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 
 from . import __version__
-from .auth import READ_SCOPE, WRITE_SCOPE
+from .auth import MAINTENANCE_SCOPE, READ_SCOPE, WRITE_SCOPE
 from .errors import (
     CallbackVerificationError,
     InvalidEventArguments,
@@ -71,6 +71,13 @@ def require_event_scope(scope: str) -> None:
         raise MCPError(FORBIDDEN, "Forbidden", {"required_scope": scope})
 
 
+def require_explicit_maintenance_scope(auth_mode: str) -> None:
+    """Maintenance changes require a separately granted OAuth capability."""
+    token = get_access_token()
+    if auth_mode != "oauth" or token is None or MAINTENANCE_SCOPE not in token.scopes:
+        raise ToolError(f"Insufficient scope: {MAINTENANCE_SCOPE} is required")
+
+
 def _tool_meta(auth_mode: str, scopes: list[str]) -> dict[str, Any]:
     if auth_mode == "oauth":
         return {"securitySchemes": [{"type": "oauth2", "scopes": scopes}]}
@@ -80,6 +87,7 @@ def _tool_meta(auth_mode: str, scopes: list[str]) -> dict[str, Any]:
 def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     read_meta = _tool_meta(runtime.settings.auth_mode, [READ_SCOPE])
     write_meta = _tool_meta(runtime.settings.auth_mode, [READ_SCOPE, WRITE_SCOPE])
+    maintenance_meta = _tool_meta(runtime.settings.auth_mode, [READ_SCOPE, MAINTENANCE_SCOPE])
 
     @mcp.tool(
         title="Ping Jarvis Core",
@@ -109,6 +117,31 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     async def get_server_info() -> dict[str, Any]:
         """Describe the server and its current capabilities."""
 
+        tool_names = [
+            "ping",
+            "get_server_info",
+            "register_test_task",
+            "get_task_status",
+            "get_task_result",
+            "get_task_event_delivery",
+            "list_agent_executors",
+            "list_agent_models",
+            "start_agent_task",
+            "get_agent_task_status",
+            "get_agent_task_result",
+            "get_agent_task_log",
+            "cancel_agent_task",
+            "list_active_agent_tasks",
+            "get_agent_limits",
+            "get_agent_preflight",
+            "get_maintenance_status",
+        ]
+        token = get_access_token()
+        has_maintenance_scope = (
+            runtime.settings.auth_mode == "oauth" and token is not None and MAINTENANCE_SCOPE in token.scopes
+        )
+        if has_maintenance_scope:
+            tool_names.extend(["begin_maintenance", "resume_maintenance"])
         counts: dict[str, Any] = {}
         try:
             counts = runtime.counts()
@@ -124,27 +157,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                 "legacy_handshake": list(HANDSHAKE_PROTOCOL_VERSIONS),
             },
             "capabilities": {
-                "tools": [
-                    "ping",
-                    "get_server_info",
-                    "register_test_task",
-                    "get_task_status",
-                    "get_task_result",
-                    "get_task_event_delivery",
-                    "list_agent_executors",
-                    "list_agent_models",
-                    "start_agent_task",
-                    "get_agent_task_status",
-                    "get_agent_task_result",
-                    "get_agent_task_log",
-                    "cancel_agent_task",
-                    "list_active_agent_tasks",
-                    "get_agent_limits",
-                    "get_agent_preflight",
-                    "get_maintenance_status",
-                    "begin_maintenance",
-                    "resume_maintenance",
-                ],
+                "tools": tool_names,
                 "events": {
                     "supported": True,
                     "delivery": ["webhook"],
@@ -172,6 +185,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                 "oauth_discovery": runtime.settings.auth_mode == "oauth",
                 "required_read_scope": READ_SCOPE if runtime.settings.auth_mode == "oauth" else None,
                 "write_scope": WRITE_SCOPE if runtime.settings.auth_mode == "oauth" else None,
+                "maintenance_scope": MAINTENANCE_SCOPE if runtime.settings.auth_mode == "oauth" else None,
                 "callback_https_required": not runtime.settings.allow_loopback_http_webhooks,
             },
             "uptime_seconds": round(runtime.uptime_seconds, 3),
@@ -270,38 +284,42 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         meta=read_meta,
     )
     async def get_maintenance_status() -> dict[str, Any]:
+        require_tool_scope(READ_SCOPE)
         return await runtime.maintenance_status()
 
-    @mcp.tool(
-        title="Begin maintenance drain",
-        description=(
-            "Fence new task and OAuth write admissions, allow accepted tasks to finish, and enter health-only "
-            "mode only after active_tasks reaches zero. A timeout leaves the fence draining."
-        ),
-        annotations=WRITE_SAFE,
-        meta=write_meta,
-    )
-    async def begin_maintenance(timeout_seconds: float = 300.0) -> dict[str, Any]:
-        require_tool_scope(WRITE_SCOPE)
-        try:
-            return await runtime.begin_maintenance(timeout_seconds)
-        except Exception:  # do not leak local state paths or SQLite details
-            logger.exception("Maintenance drain failed")
-            raise ToolError("Maintenance drain failed closed; inspect maintenance status") from None
+    if runtime.settings.auth_mode == "oauth":
 
-    @mcp.tool(
-        title="Resume normal runtime",
-        description="Resume background processing only for the matching maintenance generation.",
-        annotations=WRITE_SAFE,
-        meta=write_meta,
-    )
-    async def resume_maintenance(generation: int) -> dict[str, Any]:
-        require_tool_scope(WRITE_SCOPE)
-        try:
-            return await runtime.resume_maintenance(generation)
-        except Exception:
-            logger.exception("Maintenance resume failed")
-            raise ToolError("Maintenance resume failed closed; inspect maintenance status") from None
+        @mcp.tool(
+            title="Begin maintenance drain (operator)",
+            description=(
+                "Fence new task and OAuth write admissions, allow accepted tasks to finish, and enter health-only "
+                "mode only after active work reaches zero. Requires the explicit jarvis.maintenance scope. "
+                "A timeout leaves the fence draining."
+            ),
+            annotations=WRITE_SAFE,
+            meta=maintenance_meta,
+        )
+        async def begin_maintenance(timeout_seconds: float = 300.0) -> dict[str, Any]:
+            require_explicit_maintenance_scope(runtime.settings.auth_mode)
+            try:
+                return await runtime.begin_maintenance(timeout_seconds)
+            except Exception:  # do not leak local state paths or SQLite details
+                logger.exception("Maintenance drain failed")
+                raise ToolError("Maintenance drain failed closed; inspect maintenance status") from None
+
+        @mcp.tool(
+            title="Resume normal runtime (operator)",
+            description="Requires the explicit jarvis.maintenance operator scope and matching generation.",
+            annotations=WRITE_SAFE,
+            meta=maintenance_meta,
+        )
+        async def resume_maintenance(generation: int) -> dict[str, Any]:
+            require_explicit_maintenance_scope(runtime.settings.auth_mode)
+            try:
+                return await runtime.resume_maintenance(generation)
+            except Exception:
+                logger.exception("Maintenance resume failed")
+                raise ToolError("Maintenance resume failed closed; inspect maintenance status") from None
 
 
 def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:

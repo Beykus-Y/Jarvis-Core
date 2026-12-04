@@ -45,9 +45,12 @@ Jarvis Core — локальный процесс, который публику
 | --- | --- |
 | `jarvis.read` | discovery, ping, server info, task status/result, events/list |
 | `jarvis.write` | register_test_task, events/subscribe, events/unsubscribe |
+| `jarvis.maintenance` | operator-only drain and resume; omitted from OAuth defaults |
 
 `jarvis.read` требуется глобально для `/mcp`. Write-проверки выполняются в
-каждом обработчике. Read-only токен не может создать задачу или подписку.
+каждом обработчике. `jarvis.write` не даёт права на drain/resume; для этого
+нужно явно выданное `jarvis.maintenance`. При `auth_mode=none` эти MCP tools
+не регистрируются.
 
 ### Owner login
 

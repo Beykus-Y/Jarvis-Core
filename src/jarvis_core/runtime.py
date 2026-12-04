@@ -47,16 +47,18 @@ class JarvisRuntime:
         self._started_monotonic: float | None = None
         self._maintenance_background_started = False
         self._delivery_worker_started = False
-        self._maintenance_state = {"mode": "error", "generation": 0, "updated_at": None}
-        self._resume_lock = asyncio.Lock()
+        self._maintenance_state = {"mode": "unknown", "generation": None, "updated_at": None}
+        self._maintenance_lock = asyncio.Lock()
+        self._resume_lock = self._maintenance_lock
 
     async def start(self) -> None:
         if self._started:
             return
         try:
+            self.maintenance.initialize()
             self._maintenance_state = self.maintenance.status()
         except MaintenanceError:
-            self._maintenance_state = {"mode": "error", "generation": 0, "updated_at": None}
+            self._maintenance_state = {"mode": "unknown", "generation": None, "updated_at": None}
         if self._maintenance_state["mode"] in {"normal", "draining"}:
             await asyncio.to_thread(self.maintenance.clear_stale_worker_activity)
             self.db.open()
@@ -88,25 +90,25 @@ class JarvisRuntime:
         self._started_monotonic = None
         logger.info("Jarvis Core runtime stopped")
 
-    async def _start_maintenance_background(self, *, cleanup_oauth: bool, start_delivery_worker: bool) -> None:
+    async def _start_maintenance_background(
+        self, *, cleanup_oauth: bool, start_delivery_worker: bool, resume_tasks: bool = True
+    ) -> None:
         self.secret_box.load()
         if cleanup_oauth and self.oauth_provider is not None:
             self.oauth_provider.cleanup_expired()
         if start_delivery_worker:
             await self.events.start_worker()
             self._delivery_worker_started = True
-        await self.tasks.resume_pending()
+        if resume_tasks:
+            await self.tasks.resume_pending()
         self._maintenance_background_started = True
 
     async def maintenance_status(self) -> dict[str, Any]:
         try:
             state = self.maintenance.status()
-            counts = self._active_counts() if self._db_open else None
         except Exception:  # fail closed; do not expose DB/path details
-            with suppress(Exception):
-                state = self.maintenance.fail_closed()
             return {
-                "mode": "error",
+                "mode": "unknown",
                 "accepting_work": False,
                 "active": None,
                 "active_tasks": None,
@@ -114,6 +116,10 @@ class JarvisRuntime:
                 "generation": None,
                 "state": "unavailable",
             }
+        try:
+            counts = self._active_counts() if self._db_open else None
+        except Exception:
+            counts = None
         self._maintenance_state = state
         return {
             **state,
@@ -137,10 +143,24 @@ class JarvisRuntime:
         return self._active_counts()["active"]
 
     async def begin_maintenance(self, timeout_seconds: float) -> dict[str, Any]:
+        async with self._maintenance_lock:
+            return await self._begin_maintenance(timeout_seconds)
+
+    async def _begin_maintenance(self, timeout_seconds: float) -> dict[str, Any]:
         timeout = max(0.0, min(float(timeout_seconds), 3600.0))
         try:
             state = await asyncio.to_thread(self.maintenance.begin_drain)
             if state["mode"] == "health_only":
+                if self._maintenance_background_started:
+                    await self.tasks.shutdown()
+                    await self.events.stop_worker()
+                    self._maintenance_background_started = False
+                    self._delivery_worker_started = False
+                if self._db_open and not self.db._read_only:
+                    self.db.close()
+                    self._db_open = False
+                    self.db.open(read_only=True)
+                    self._db_open = True
                 return await self.maintenance_status()
             if not self._db_open:
                 raise MaintenanceError("runtime database is not open while fenced")
@@ -159,6 +179,11 @@ class JarvisRuntime:
                     if self._delivery_worker_started:
                         await self.events.stop_worker()
                         self._delivery_worker_started = False
+                    if self._db_open:
+                        self.db.close()
+                        self._db_open = False
+                    self.db.open(read_only=True)
+                    self._db_open = True
                     self._maintenance_state = state
                     return {
                         **state,
@@ -182,7 +207,10 @@ class JarvisRuntime:
                 await asyncio.sleep(0.05)
         except Exception:
             with suppress(Exception):
-                self._maintenance_state = self.maintenance.fail_closed()
+                state = self.maintenance.status()
+                self._maintenance_state = state
+                if state["mode"] != "health_only":
+                    self._maintenance_state = self.maintenance.fail_closed()
             raise
 
     async def resume_maintenance(self, generation: int) -> dict[str, Any]:
@@ -204,14 +232,23 @@ class JarvisRuntime:
                 self._db_open = True
             try:
                 with self.maintenance.resume_guard(generation) as complete:
-                    await self._start_maintenance_background(cleanup_oauth=True, start_delivery_worker=True)
+                    await self._start_maintenance_background(
+                        cleanup_oauth=True, start_delivery_worker=True, resume_tasks=False
+                    )
                     state = complete()
+                await self.tasks.resume_pending()
                 self._maintenance_state = state
-            except Exception:
+            except BaseException:
                 await self.tasks.shutdown()
                 await self.events.stop_worker()
                 self._maintenance_background_started = False
                 self._delivery_worker_started = False
+                if self._db_open:
+                    self.db.close()
+                    self._db_open = False
+                    with suppress(Exception):
+                        self.db.open(read_only=True)
+                        self._db_open = True
                 raise
         counts = self._active_counts()
         return {

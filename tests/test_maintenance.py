@@ -21,6 +21,7 @@ def _begin_in_child(path: str, result) -> None:
 
 def test_gate_serializes_admission_with_a_second_process(tmp_path):
     gate = MaintenanceGate(tmp_path / "maintenance.sqlite3")
+    gate.initialize()
     ctx = multiprocessing.get_context("spawn")
     result = ctx.Queue()
     with gate.admission():
@@ -33,6 +34,63 @@ def test_gate_serializes_admission_with_a_second_process(tmp_path):
     assert result.get(timeout=1) == "draining"
     with pytest.raises(MaintenanceFenced), gate.admission():
         pass
+
+
+def test_read_status_and_mutations_do_not_initialize_missing_fence(tmp_path):
+    gate = MaintenanceGate(tmp_path / "not-created" / "maintenance.sqlite3")
+    with pytest.raises(MaintenanceError):
+        gate.status()
+    with pytest.raises(MaintenanceError):
+        gate.begin_drain()
+    assert not gate.path.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_is_unknown_without_initializing_fence(settings):
+    runtime = JarvisRuntime(settings)
+    status = await runtime.maintenance_status()
+    assert status["mode"] == "unknown"
+    assert status["state"] == "unavailable"
+    assert not runtime.maintenance.path.exists()
+    assert not runtime.maintenance._marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_async_admission_releases_fence_for_drain(tmp_path):
+    gate = MaintenanceGate(tmp_path / "maintenance.sqlite3")
+    gate.initialize()
+    entered = asyncio.Event()
+
+    async def hold_admission():
+        async with gate.async_admission():
+            entered.set()
+            await asyncio.Event().wait()
+
+    admitted = asyncio.create_task(hold_admission())
+    await entered.wait()
+    drain = asyncio.create_task(asyncio.to_thread(gate.begin_drain))
+    await asyncio.sleep(0.05)
+    assert not drain.done()
+    admitted.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await admitted
+    assert (await asyncio.wait_for(drain, timeout=2))["mode"] == "draining"
+
+
+@pytest.mark.asyncio
+async def test_status_reports_corrupt_fence_without_repairing_it(settings):
+    runtime = JarvisRuntime(settings)
+    runtime.maintenance.initialize()
+    conn = sqlite3.connect(runtime.maintenance.path)
+    conn.execute("UPDATE maintenance_state SET mode='corrupt' WHERE singleton=1")
+    conn.commit()
+    conn.close()
+
+    status = await runtime.maintenance_status()
+    assert status["mode"] == "unknown"
+    check = sqlite3.connect(runtime.maintenance.path)
+    assert check.execute("SELECT mode FROM maintenance_state WHERE singleton=1").fetchone()[0] == "corrupt"
+    check.close()
 
 
 @pytest.mark.asyncio
@@ -50,6 +108,9 @@ async def test_drain_timeout_keeps_running_task_and_resume_reopens_gate(settings
         completed = await runtime.begin_maintenance(2.0)
         assert completed["mode"] == "health_only"
         assert completed["active_tasks"] == 0
+        assert runtime.db._read_only is True
+        with pytest.raises(sqlite3.OperationalError):
+            runtime.db.execute("DELETE FROM tasks WHERE id=?", (task["task_id"],))
         with pytest.raises(MaintenanceFenced):
             await runtime.tasks.register_test_task(delay_seconds=0.1, label="must remain fenced")
 
@@ -81,6 +142,7 @@ async def test_health_only_start_skips_oauth_cleanup_and_task_recovery(settings)
     )
     db.close()
     gate = MaintenanceGate(oauth_settings.data_dir / "maintenance.sqlite3")
+    gate.initialize()
     draining = gate.begin_drain()
     gate.enter_health_only_if_idle(draining["generation"], lambda: 0)
 
@@ -108,6 +170,7 @@ async def test_oauth_middleware_rejects_writes_while_health_only(settings):
     from jarvis_core.app import OAuthMaintenanceFence
 
     gate = MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
+    gate.initialize()
     draining = gate.begin_drain()
     gate.enter_health_only_if_idle(draining["generation"], lambda: 0)
 
@@ -140,6 +203,7 @@ async def test_resume_rejects_unknown_or_active_database_without_opening_writes(
 
     missing_settings = replace(settings, db_path=settings.data_dir / "missing.sqlite3")
     gate = MaintenanceGate(missing_settings.data_dir / "maintenance.sqlite3")
+    gate.initialize()
     draining = gate.begin_drain()
     gate.enter_health_only_if_idle(draining["generation"], lambda: 0)
     runtime = JarvisRuntime(missing_settings)
@@ -166,6 +230,7 @@ async def test_resume_rejects_restored_active_task(settings):
     )
     db.close()
     gate = MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
+    gate.initialize()
     draining = gate.begin_drain()
     gate.enter_health_only_if_idle(draining["generation"], lambda: 0)
     runtime = JarvisRuntime(settings)
@@ -176,6 +241,52 @@ async def test_resume_rejects_restored_active_task(settings):
         status = await runtime.maintenance_status()
         assert status["mode"] == "health_only"
         assert status["active_tasks"] == 1
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_resume_cancellation_rolls_back_generation_and_keeps_db_read_only(settings):
+    runtime = JarvisRuntime(settings)
+    await runtime.start()
+    try:
+        fenced = await runtime.begin_maintenance(2)
+        entered = asyncio.Event()
+
+        async def wait_during_resume(*_args, **_kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        runtime._start_maintenance_background = wait_during_resume
+        resume = asyncio.create_task(runtime.resume_maintenance(fenced["generation"]))
+        await entered.wait()
+        resume.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resume
+
+        state = runtime.maintenance.status()
+        assert state["mode"] == "health_only"
+        assert state["generation"] == fenced["generation"]
+        assert runtime.db._read_only is True
+        with pytest.raises(MaintenanceFenced):
+            await runtime.tasks.register_test_task(delay_seconds=0.1, label="still fenced")
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_resume_allows_only_one_matching_generation(settings):
+    runtime = JarvisRuntime(settings)
+    await runtime.start()
+    try:
+        fenced = await runtime.begin_maintenance(2)
+        results = await asyncio.gather(
+            runtime.resume_maintenance(fenced["generation"]),
+            runtime.resume_maintenance(fenced["generation"]),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(result, dict) and result["mode"] == "normal" for result in results) == 1
+        assert sum(isinstance(result, MaintenanceFenced) for result in results) == 1
     finally:
         await runtime.stop()
 
@@ -203,6 +314,7 @@ async def test_supervisor_health_only_start_has_no_background_workers(settings):
     from jarvis_core.agents.supervisor import AgentSupervisor
 
     gate = MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
+    gate.initialize()
     draining = gate.begin_drain()
     gate.enter_health_only_if_idle(draining["generation"], lambda: 0)
     supervisor = AgentSupervisor(settings)
@@ -216,3 +328,31 @@ async def test_supervisor_health_only_start_has_no_background_workers(settings):
     finally:
         supervisor._stop.set()
         await asyncio.wait_for(process, timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_running_supervisor_closes_database_writer_after_health_only(settings):
+    from jarvis_core.agents.supervisor import AgentSupervisor
+
+    runtime = JarvisRuntime(settings)
+    await runtime.start()
+    supervisor = AgentSupervisor(settings)
+    process = asyncio.create_task(supervisor.run())
+    try:
+        deadline = asyncio.get_running_loop().time() + 5
+        while supervisor.db._connection is None and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert supervisor.db._connection is not None
+
+        result = await runtime.begin_maintenance(5)
+        assert result["mode"] == "health_only"
+        assert runtime.db._read_only is True
+
+        deadline = asyncio.get_running_loop().time() + 5
+        while supervisor.db._connection is not None and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert supervisor.db._connection is None
+    finally:
+        supervisor._stop.set()
+        await asyncio.wait_for(process, timeout=5)
+        await runtime.stop()
