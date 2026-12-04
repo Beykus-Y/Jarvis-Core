@@ -56,6 +56,43 @@ different because the current DEV process stack is not in health-only mode.
 Consequently the fixture rollback test is not evidence of rollback safety for
 the service database.
 
+## Durable terminal event bridge contract
+
+`update_event_bridge.py` defines a portable testable adapter, not native
+production delivery. The only accepted outcome fields are `schema_version`,
+`update_id`, `commit`, `status`, `timestamps`, `health`, and `rollback`; unknown
+fields and nested fields fail closed. Health is restricted to boolean values
+for `database`, `api`, `mcp`, `supervisor`, and `worker`. The terminal status and
+rollback result must agree. No credentials, logs, arbitrary metadata, paths, or
+callback URLs can enter the event payload.
+
+The updater writes one immutable `<update_id>.json` record to the fixed
+operator-owned update outbox, outside the application SQLite rollback
+snapshot. A stable event ID is derived from `update_id`. Import is repeatable:
+the MCP event adapter must atomically insert-or-ignore by that ID, reject an
+ID reused with different data, and queue only matching active authorized
+subscriptions in the same transaction. The outcome remains in the external
+outbox, so a crash after event persistence but before importer completion is
+recovered by re-importing the same ID after MCP restart, including after a
+release/database rollback.
+
+The importer must hold the maintenance gate's cross-process event-admission
+lease across event insertion and delivery-queue creation. It must refuse
+missing, malformed, draining, or `health_only` state. The event delivery worker
+must separately acquire the maintenance gate before dispatching. This prevents
+health-only checks from writing the application DB or starting outbound
+effects. The fixture models this admission boundary and a SQLite-backed fake
+EventService, including an injected crash after event commit and retry after
+bridge recreation. The existing MCP event catalog does not yet define
+`update.terminal`, and the real `EventService` is not connected to this bridge.
+Therefore no native event delivery or production idempotency is claimed.
+
+Integrating with the shared maintenance PR requires a trusted local operator
+capability for update orchestration, plus the runtime owner's agreed event
+admission lease and stable-ID idempotent import API. Ordinary public
+`jarvis.write` authorization is not owner approval. No health-only or
+production apply is exposed by this bridge.
+
 The systemd manager is absent in the isolated CI container, so this harness
 makes no systemd stop-timeout or cgroup claim. No production endpoint, process,
 database, OAuth client, key, or service configuration is used. Operational

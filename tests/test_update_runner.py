@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -23,7 +24,10 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-_runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy/updater/update_runner.py"))
+_updater_dir = Path(__file__).resolve().parents[1] / "deploy/updater"
+sys.path.insert(0, str(_updater_dir))
+_runner = runpy.run_path(str(_updater_dir / "update_runner.py"))
+_bridge = runpy.run_path(str(_updater_dir / "update_event_bridge.py"))
 APPROVAL_NAME = _runner["APPROVAL_NAME"]
 APPROVAL_SIGNATURE_NAME = _runner["APPROVAL_SIGNATURE_NAME"]
 MANIFEST_NAME = _runner["MANIFEST_NAME"]
@@ -34,10 +38,17 @@ ReplayLedger = _runner["ReplayLedger"]
 RunnerPaths = _runner["RunnerPaths"]
 UpdateCoordinator = _runner["UpdateCoordinator"]
 UpdateVerificationError = _runner["UpdateVerificationError"]
+BridgeVerificationError = _bridge["UpdateVerificationError"]
 CIRun = _runner["CIRun"]
 CIJob = _runner["CIJob"]
 GitHubActionsClient = _runner["GitHubActionsClient"]
 fake_current_commit = _runner["_fake_current_commit"]
+OUTCOME_EVENT_NAME = _bridge["OUTCOME_EVENT_NAME"]
+DurableOutcomeOutbox = _bridge["DurableOutcomeOutbox"]
+TerminalOutcome = _bridge["TerminalOutcome"]
+UpdateEventBridge = _bridge["UpdateEventBridge"]
+stable_update_event_id = _bridge["stable_update_event_id"]
+validate_outcome = _bridge["validate_outcome"]
 
 NOW = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
 COMMIT = "a" * 40
@@ -1022,3 +1033,188 @@ def test_fence_lost_after_health_does_not_claim_success_or_rollback(signed_stage
     assert result.status == "manual_recovery"
     assert "outbox:succeeded" not in target.events
     assert "restore_backup" not in target.events
+
+
+def _terminal_outcome(update_id="update-test-0001", *, status="succeeded", rollback="not_needed"):
+    return TerminalOutcome.from_mapping(
+        {
+            "schema_version": 1,
+            "update_id": update_id,
+            "commit": COMMIT,
+            "status": status,
+            "timestamps": {
+                "started_at": "2026-12-04T12:00:00.000000Z",
+                "completed_at": "2026-12-04T12:03:00.000000Z",
+            },
+            "health": {"database": True, "api": True, "mcp": True, "supervisor": True, "worker": True},
+            "rollback": rollback,
+        }
+    )
+
+
+class FixtureMaintenanceAdmission:
+    def __init__(self, mode="normal"):
+        self.mode = mode
+        self.active_event_imports = 0
+
+    @contextmanager
+    def event_admission(self):
+        if self.mode != "normal":
+            raise RuntimeError("maintenance fence blocks event import")
+        self.active_event_imports += 1
+        try:
+            yield
+        finally:
+            self.active_event_imports -= 1
+
+
+class FixtureUpdateEventService:
+    """SQLite-backed import fixture; dispatch remains separately fenced."""
+
+    def __init__(self, path: Path, *, crash_after_first_commit=False):
+        self.path = path
+        self.crash_after_first_commit = crash_after_first_commit
+        self.crash_pending = crash_after_first_commit
+        self.dispatches = 0
+        with sqlite3.connect(self.path) as db:
+            db.executescript(
+                "CREATE TABLE event_occurrences (event_id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+                "occurred_at TEXT NOT NULL, data_json TEXT NOT NULL);"
+                "CREATE TABLE subscriptions (id TEXT PRIMARY KEY, active INTEGER NOT NULL, "
+                "authorized INTEGER NOT NULL);"
+                "CREATE TABLE webhook_deliveries (event_id TEXT NOT NULL, subscription_id TEXT NOT NULL, "
+                "PRIMARY KEY(event_id, subscription_id));"
+                "INSERT INTO subscriptions VALUES('active-authorized',1,1);"
+                "INSERT INTO subscriptions VALUES('inactive-authorized',0,1);"
+                "INSERT INTO subscriptions VALUES('active-unauthorized',1,0);"
+            )
+
+    def import_update_event(self, *, event_id, name, data, occurred_at):
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT name,occurred_at,data_json FROM event_occurrences WHERE event_id=?", (event_id,)
+            ).fetchone()
+            data_json = canonical(data).decode()
+            if existing is not None:
+                if existing != (name, occurred_at, data_json):
+                    raise AssertionError("stable event id was reused with different payload")
+                return False
+            db.execute("INSERT INTO event_occurrences VALUES(?,?,?,?)", (event_id, name, occurred_at, data_json))
+            db.execute(
+                "INSERT INTO webhook_deliveries SELECT ?,id FROM subscriptions WHERE active=1 AND authorized=1",
+                (event_id,),
+            )
+            db.commit()
+        if self.crash_pending:
+            self.crash_pending = False
+            raise RuntimeError("simulated crash after durable event import")
+        return True
+
+    def dispatch_once(self, maintenance):
+        # Dispatch is a separate effect and cannot run while health-only/draining.
+        with maintenance.event_admission():
+            self.dispatches += 1
+
+
+def test_terminal_outbox_crash_restart_duplicate_is_stable_and_authorized(tmp_path):
+    outbox_root = tmp_path / "update-outbox"
+    outbox_root.mkdir(mode=0o700)
+    outbox = DurableOutcomeOutbox(outbox_root, owner_uid=os.getuid())
+    outcome = _terminal_outcome(status="rolled_back", rollback="completed")
+    outbox.record(outcome)
+
+    event_db = tmp_path / "mcp-events.sqlite"
+    service = FixtureUpdateEventService(event_db, crash_after_first_commit=True)
+    maintenance = FixtureMaintenanceAdmission()
+    # The first MCP process exits after the outbox record exists but before its
+    # event import has been acknowledged. Its DB transaction commits and then
+    # the fixture injects a crash to exercise the uncertain-ack retry path.
+    bridge = UpdateEventBridge(DurableOutcomeOutbox(outbox_root, owner_uid=os.getuid()))
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        bridge.import_pending(service, maintenance)
+    stable_id = stable_update_event_id(outcome.update_id)
+    assert maintenance.active_event_imports == 0
+
+    # A fresh bridge instance models MCP restart: the durable terminal record is
+    # reread and the exact same event id makes the second import idempotent.
+    restarted_bridge = UpdateEventBridge(DurableOutcomeOutbox(outbox_root, owner_uid=os.getuid()))
+    assert restarted_bridge.import_pending(service, maintenance) == [stable_id]
+    assert restarted_bridge.import_pending(service, maintenance) == [stable_id]
+    with sqlite3.connect(event_db) as db:
+        occurrences = db.execute("SELECT event_id,name,data_json FROM event_occurrences").fetchall()
+        deliveries = db.execute("SELECT subscription_id FROM webhook_deliveries").fetchall()
+    assert len(occurrences) == 1
+    assert occurrences[0][0] == stable_id
+    assert occurrences[0][1] == OUTCOME_EVENT_NAME
+    payload = json.loads(occurrences[0][2])
+    assert set(payload) == {"update_id", "commit", "status", "timestamps", "health", "rollback"}
+    assert payload["status"] == "rolled_back" and payload["rollback"] == "completed"
+    assert deliveries == [("active-authorized",)]
+    assert service.dispatches == 0
+
+    # If application DB rollback removes an already-imported occurrence, the
+    # durable external outcome replays the same ID once into the restored DB.
+    restored_db = tmp_path / "mcp-events-restored.sqlite"
+    restored_service = FixtureUpdateEventService(restored_db)
+    assert UpdateEventBridge(outbox).import_pending(restored_service, maintenance) == [stable_id]
+    with sqlite3.connect(restored_db) as db:
+        assert db.execute("SELECT COUNT(*) FROM event_occurrences").fetchone()[0] == 1
+        assert db.execute("SELECT event_id FROM event_occurrences").fetchone()[0] == stable_id
+
+
+def test_terminal_outbox_never_imports_or_dispatches_under_fence(tmp_path):
+    outbox_root = tmp_path / "update-outbox"
+    outbox_root.mkdir(mode=0o700)
+    outbox = DurableOutcomeOutbox(outbox_root, owner_uid=os.getuid())
+    outbox.record(_terminal_outcome())
+    service = FixtureUpdateEventService(tmp_path / "mcp-events.sqlite")
+    maintenance = FixtureMaintenanceAdmission(mode="health_only")
+
+    with pytest.raises(RuntimeError, match="maintenance fence"):
+        UpdateEventBridge(outbox).import_pending(service, maintenance)
+    with pytest.raises(RuntimeError, match="maintenance fence"):
+        service.dispatch_once(maintenance)
+    with sqlite3.connect(service.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM event_occurrences").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM webhook_deliveries").fetchone()[0] == 0
+    assert service.dispatches == 0
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda item: item.update(secret="must-not-leak"), "unknown fields"),
+        (lambda item: item["health"].update(password=True), "unknown fields"),
+        (lambda item: item["timestamps"].update(completed_at="not-a-date"), "UTC timestamp"),
+        (lambda item: item["health"].update(mcp=1), "must be booleans"),
+        (lambda item: item.update(status="pending"), "not terminal"),
+        (lambda item: item.update(status={"secret": "ignored"}), "not terminal"),
+        (lambda item: item.update(rollback=["not_needed"]), "rollback status is invalid"),
+        (lambda item: item.update(rollback="completed"), "conflicts"),
+    ],
+)
+def test_terminal_outcome_schema_fails_closed(mutate, message):
+    item = _terminal_outcome().as_mapping()
+    mutate(item)
+    with pytest.raises(BridgeVerificationError, match=message):
+        validate_outcome(item)
+
+
+def test_terminal_outbox_rejects_symlink_and_conflicting_update_id(tmp_path):
+    outbox_root = tmp_path / "update-outbox"
+    outbox_root.mkdir(mode=0o700)
+    outbox = DurableOutcomeOutbox(outbox_root, owner_uid=os.getuid())
+    outcome = _terminal_outcome()
+    outbox.record(outcome)
+    with pytest.raises(BridgeVerificationError, match="different terminal record"):
+        outbox.record(_terminal_outcome(status="manual_recovery", rollback="not_attempted"))
+
+    symlink_root = tmp_path / "symlink-outbox"
+    symlink_root.mkdir(mode=0o700)
+    target = tmp_path / "outside.json"
+    target.write_text(json.dumps(outcome.as_mapping()))
+    (symlink_root / f"{outcome.update_id}.json").symlink_to(target)
+    symlink_outbox = DurableOutcomeOutbox(symlink_root, owner_uid=os.getuid())
+    with pytest.raises(BridgeVerificationError, match="non-symlink"):
+        symlink_outbox.read(outcome.update_id)

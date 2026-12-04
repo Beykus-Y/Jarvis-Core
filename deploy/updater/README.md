@@ -38,8 +38,8 @@ HTTP endpoint и загрузчик по произвольному URL не н�
 ## Fence и durable status: ожидаемый контракт
 
 Будущий coordinator должен использовать shared maintenance fence из основного
-приложения, а не реализовывать второй fence в updater. Ожидаемая
-ность: durable drain event и атомарный запрет новых write effects; подтверждённое
+приложения, а не реализовывать второй fence в updater. Ожидаемый порядок:
+durable drain event и атомарный запрет новых write effects; подтверждённое
 `active=0` без отмены задач; остановка всех writers; согласованный backup SQLite,
 keys и config; миграция и атомарный switch; restart и health под fence; внешний
 durable update status/outbox с точным commit и этапами request, drain, backup,
@@ -69,13 +69,17 @@ API fixture, включая неправильный SHA, pending, failed и ski
 проверяется на фиксированные host,
 repo и run endpoints. Это не означает, что в этой среде были запущены отдельные
 test services или применена реальная systemd fence. Fixture проверяет формат и
-границу outbox, но его доставка в MCP не подключена. Реальный event outbox и его
-последующая доставка после запуска MCP не интегрированы. При timeout drain
-модель оставляет активные jobs нетронутыми.
+границу outbox. Новый `update_event_bridge.py` задаёт тестовый протокол импорта
+терминального результата: строгий allowlist, стабильный event ID по `update_id`,
+idempotent retry после crash/restart и admission lease вне `health_only`. Его
+SQLite EventService — fixture; каталог и production `EventService` не подключены,
+поэтому нативная доставка MCP Events не заявляется. При timeout drain модель
+оставляет активные jobs нетронутыми.
 Автоматический возврат БД допустим только если fence всё ещё подтверждён; при
 неизвестном или открытом write boundary результат — manual recovery.
 
 До включения operational apply отдельно нужны интеграция fence со всеми
 писателями, drain API, backup SQLite/keys/config без раскрытия, ограниченный
-restart/health путь и durable update-event outbox вне восстанавливаемого
-snapshot. Не применять этот пример на production host.
+restart/health путь, trusted local operator capability и подключение
+idempotent update-event import к runtime. Не применять этот пример на
+production host.
