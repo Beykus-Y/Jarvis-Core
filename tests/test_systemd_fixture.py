@@ -44,6 +44,27 @@ def test_fixture_unit_wait_requires_every_owned_unit_to_be_active():
     assert not fixture._wait_for_fixture_units({}, lambda _unit: True, timeout=0)
 
 
+def test_systemd_unit_health_requires_loaded_active_running_success_with_pid():
+    healthy = {
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "SubState": "running",
+        "Result": "success",
+        "ExecMainCode": "0",
+        "ExecMainStatus": "0",
+        "MainPID": "4321",
+    }
+    assert fixture._fixture_unit_state_is_healthy(healthy)
+    assert fixture._systemd_properties("LoadState=loaded\nActiveState=active\n") == {
+        "LoadState": "loaded",
+        "ActiveState": "active",
+    }
+    for key, value in (("ActiveState", "failed"), ("Result", "exit-code"), ("MainPID", "0")):
+        bad = {**healthy, key: value}
+        assert not fixture._fixture_unit_state_is_healthy(bad)
+    assert not fixture._fixture_unit_state_is_healthy({**healthy, "MainPID": "invalid"})
+
+
 def test_fixture_import_requires_its_exact_checkout_root(monkeypatch, tmp_path):
     assert fixture._require_checkout_working_directory() == fixture.Path(__file__).resolve().parents[1]
     monkeypatch.chdir(tmp_path)

@@ -9,7 +9,9 @@ root inside that VM.
 
 The run verifies `/proc/1/comm` and `/proc/1/exe` are systemd and confirms the
 manager API answers, separately from checking system state (`running`,
-`degraded`, or `starting`). It only issues unit operations for the exact three
+`degraded`, or `starting`). A `starting` state is accepted only if the explicit
+manager API version probe succeeds; it does not imply any service is healthy.
+The run only issues unit operations for the exact three
 unique `jarvis-updater-fixture-<run>-<attempt>-<nonce>-*` names it generated;
 it refuses a pre-existing unit file or manager entry. Manager-wide operations
 are limited to read-only readiness probes and `daemon-reload`. It then waits at
@@ -40,18 +42,17 @@ all sockets to `127.0.0.1`, and use the same synthetic test inputs; do not use
 panel credentials or production paths. If those conditions cannot be
 established, leave the systemd cutover unverified and apply disabled.
 
-Observed before this readiness split: hosted run `47417107215` reported
-`starting` for the manager and exited before creating units. An earlier attempt
-reached the unauthenticated loopback check, which failed with
-`ConnectionRefusedError`; it had no per-unit state or journal diagnostics. The
-old fixture created a venv without the workflow's `cryptography` dependency,
-which could make the fixture process exit before binding the API. The venv now
-inherits the setup-python environment where the workflow installs `cryptography`
-and the synthetic wheel. The bounded retry also records state and recent journal
-output for only the exact fixture units, and it checks that the CI workflow
-contains the mandatory `package-candidate` job before it can report PASS. Do not
-claim either cutover or rollback acceptance unless the exact run reports all
-gates passed.
+The PR #15 run `47420777988` on `312d0eb7df90ce03d3a958400b6c0d44a32e935a`
+demonstrated manager `starting` plus successful unit health and both switch
+assertions; it was blocked only at the final required `package-candidate` gate.
+In contrast, PR #17 runs `47419635942` (`cd97abd`) and `47421784553`
+(`2be417c`) stopped after waiting 30 seconds for global manager state to change
+from `starting`; they never probed the manager API version or started fixture
+units. The bounded retry adds explicit per-unit `LoadState`, `ActiveState`,
+`SubState`, `Result`, `ExecMainStatus`, and `MainPID` evidence at initial,
+successful switch, and rollback checkpoints. It still requires every unit to be
+loaded, active/running, successful, and have a live PID. Do not claim acceptance
+unless the exact run also has the mandatory package job.
 
 This harness proves the adapter's ordering against synthetic systemd services
 and a fixture fence. It does not exercise the application maintenance sidecar

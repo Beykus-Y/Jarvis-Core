@@ -67,6 +67,7 @@ UNIT_START_TIMEOUT_SECONDS = 30
 UNIT_SHOW_PROPERTIES = "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID"
 _OWNED_FIXTURE_UNITS: set[str] = set()
 SYSTEMD_MANAGER_STATE = "unknown"
+SYSTEMD_MANAGER_VERSION = "unknown"
 
 
 def _validate_systemd_readiness(
@@ -80,6 +81,31 @@ def _validate_systemd_readiness(
     if manager_state not in {"running", "degraded", "starting"} or not manager_api_available:
         safe_state = manager_state if manager_state in {"offline", "maintenance", "stopping", "starting"} else "unknown"
         raise RuntimeError(f"GitHub-hosted systemd manager is unavailable (state={safe_state})")
+
+
+def _systemd_properties(raw: str) -> dict[str, str]:
+    properties: dict[str, str] = {}
+    for line in raw.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            properties[key] = value
+    return properties
+
+
+def _fixture_unit_state_is_healthy(properties: dict[str, str]) -> bool:
+    try:
+        main_pid = int(properties.get("MainPID", "0"))
+    except ValueError:
+        return False
+    return (
+        properties.get("LoadState") == "loaded"
+        and properties.get("ActiveState") == "active"
+        and properties.get("SubState") == "running"
+        and properties.get("Result") == "success"
+        and properties.get("ExecMainCode") == "0"
+        and properties.get("ExecMainStatus") == "0"
+        and main_pid > 0
+    )
 
 
 def _has_package_candidate_job(workflow_text: str) -> bool:
@@ -133,6 +159,7 @@ def _command(argv: list[str], *, timeout: int = 30, check: bool = True) -> subpr
 
 def _require_isolated_runner() -> str:
     global SYSTEMD_MANAGER_STATE
+    global SYSTEMD_MANAGER_VERSION
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("systemd fixture only runs on a GitHub-hosted Actions VM")
     if os.geteuid() != 0:
@@ -159,6 +186,7 @@ def _require_isolated_runner() -> str:
         manager_probe.returncode == 0 and bool(manager_probe.stdout.strip()),
     )
     SYSTEMD_MANAGER_STATE = manager_state
+    SYSTEMD_MANAGER_VERSION = manager_probe.stdout.strip()[:128]
     owner_name = os.environ.get("SUDO_USER", "")
     try:
         owner = pwd.getpwnam(owner_name)
@@ -209,6 +237,25 @@ def _fixture_diagnostics(units: dict[str, str], root: Path, token: str) -> dict[
         safe_logs = "\n".join(line[:300] for line in safe_logs.splitlines()[-20:])[:4000]
         diagnostics[role] = {"unit": unit, "state": state[:1200], "recent_fixture_logs": safe_logs}
     return diagnostics
+
+
+def _fixture_unit_states(units: dict[str, str]) -> dict[str, dict[str, str]]:
+    states: dict[str, dict[str, str]] = {}
+    for role, unit in units.items():
+        if unit not in _OWNED_FIXTURE_UNITS:
+            raise RuntimeError("fixture state query refused a unit it does not own")
+        result = _command(
+            [SYSTEMCTL, "show", f"--property={UNIT_SHOW_PROPERTIES}", unit],
+            timeout=10,
+            check=False,
+        )
+        properties = _systemd_properties(result.stdout)
+        states[role] = properties
+    return states
+
+
+def _unhealthy_fixture_unit_states(states: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    return {role: state for role, state in states.items() if not _fixture_unit_state_is_healthy(state)}
 
 
 def _require_candidate_ci_job() -> None:
@@ -1044,6 +1091,10 @@ def _main() -> None:
             raise RuntimeError(
                 f"initial synthetic systemd service health failed: {json.dumps(details, sort_keys=True)}"
             )
+        initial_unit_states = _fixture_unit_states(units)
+        if _unhealthy_fixture_unit_states(initial_unit_states):
+            details = _fixture_diagnostics(units, root, token)
+            raise RuntimeError(f"initial fixture unit states are not healthy: {json.dumps(details, sort_keys=True)}")
         _test_unauthenticated_ping_is_rejected(port)
 
         ledger = ReplayLedger(root / "approval-state", owner_uid=0)
@@ -1066,6 +1117,10 @@ def _main() -> None:
             raise AssertionError("successful cutover did not preserve the migrated fixture value")
         if not all(target.active(unit) for unit in units.values()):
             raise AssertionError("successful cutover left a fixture service inactive")
+        successful_unit_states = _fixture_unit_states(units)
+        if _unhealthy_fixture_unit_states(successful_unit_states):
+            details = _fixture_diagnostics(units, root, token)
+            raise AssertionError(f"successful cutover unit states failed: {json.dumps(details, sort_keys=True)}")
 
         before_failed_apply = target.current_release
         before_value = _read_fixture_value(target.paths.database)
@@ -1088,6 +1143,10 @@ def _main() -> None:
             raise AssertionError("failed health gate did not restore fixture key/config bytes")
         if not all(target.active(unit) for unit in units.values()):
             raise AssertionError("rollback left a fixture service inactive")
+        rollback_unit_states = _fixture_unit_states(units)
+        if _unhealthy_fixture_unit_states(rollback_unit_states):
+            details = _fixture_diagnostics(units, root, token)
+            raise AssertionError(f"rollback unit states failed: {json.dumps(details, sort_keys=True)}")
         if not any(event.startswith(f"switch:{bad_release.commit}") for event in target.events):
             raise AssertionError("failure scenario never cut over to the bad candidate")
         _verify_outbox_access(target, reader_group)
@@ -1096,8 +1155,15 @@ def _main() -> None:
             "runner_environment": os.environ["RUNNER_ENVIRONMENT"],
             "pid1": "systemd",
             "systemd_manager_state": SYSTEMD_MANAGER_STATE,
+            "systemd_manager_version": SYSTEMD_MANAGER_VERSION,
+            "systemd_manager_api_responded": True,
             "unit_operations_scoped_to_fixture": True,
             "units": sorted(units.values()),
+            "unit_states": {
+                "initial": initial_unit_states,
+                "after_success": successful_unit_states,
+                "after_rollback": rollback_unit_states,
+            },
             "loopback_only": True,
             "authenticated_mcp": True,
             "offline_wheel_install": True,
