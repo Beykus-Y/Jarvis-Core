@@ -1,0 +1,175 @@
+"""Local and reverse-proxy configuration.
+
+Stage 0.1 binds only to 127.0.0.1. A public deployment is expected behind a
+TLS reverse proxy and must use OAuth; public URLs without OAuth are rejected.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .errors import ConfigurationError
+
+LOOPBACK_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+LOOPBACK_NAMES = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _validate_public_base_url(value: str) -> str:
+    value = value.strip().rstrip("/")
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise ConfigurationError("public_base_url is not a valid URL") from exc
+    if parsed.scheme not in {"http", "https"}:
+        raise ConfigurationError("public_base_url must use http or https")
+    if not parsed.hostname:
+        raise ConfigurationError("public_base_url must include a hostname")
+    if parsed.username or parsed.password:
+        raise ConfigurationError("public_base_url must not contain credentials")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ConfigurationError("public_base_url must be an origin only (no path, query, or fragment)")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigurationError("public_base_url has an invalid port") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ConfigurationError("public_base_url has an invalid port")
+    if parsed.hostname not in LOOPBACK_NAMES and parsed.scheme != "https":
+        raise ConfigurationError("public_base_url must use HTTPS outside loopback")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Immutable runtime settings.
+
+    ``allow_loopback_http_webhooks`` exists only for local development and
+    automated tests. Production callbacks must use HTTPS.
+    """
+
+    host: str = LOOPBACK_HOST
+    port: int = DEFAULT_PORT
+    data_dir: Path = field(default_factory=lambda: Path.home() / ".local" / "share" / "jarvis-core")
+    db_path: Path | None = None
+    public_base_url: str = f"http://{LOOPBACK_HOST}:{DEFAULT_PORT}"
+    auth_mode: str = "none"
+    oauth_password_hash: str | None = None
+    oauth_subject: str = "owner"
+    oauth_access_token_ttl_seconds: int = 3600
+    oauth_refresh_token_ttl_seconds: int = 30 * 86_400
+    oauth_code_ttl_seconds: int = 300
+    oauth_pending_ttl_seconds: int = 600
+    oauth_max_clients: int = 100
+    oauth_login_max_failures: int = 10
+    oauth_login_window_seconds: int = 300
+    trust_proxy_headers: bool = False
+    allow_loopback_http_webhooks: bool = False
+    callback_verification_ttl_seconds: int = 600
+    callback_challenge_ttl_seconds: int = 300
+    subscription_default_ttl_seconds: int = 3600
+    subscription_min_ttl_seconds: int = 60
+    subscription_max_ttl_seconds: int = 86_400
+    max_subscriptions: int = 100
+    webhook_timeout_seconds: float = 10.0
+    webhook_max_attempts: int = 5
+    webhook_retry_base_seconds: float = 2.0
+    webhook_retry_max_seconds: float = 60.0
+    webhook_max_payload_bytes: int = 256 * 1024
+    webhook_secret_rotation_grace_seconds: int = 900
+    event_worker_poll_seconds: float = 0.25
+    task_min_delay_seconds: float = 0.1
+    task_max_delay_seconds: float = 60.0
+    log_level: str = "INFO"
+    max_request_body_bytes: int = 1024 * 1024
+    max_http_sessions: int = 100
+
+    def __post_init__(self) -> None:
+        if self.host != LOOPBACK_HOST:
+            raise ConfigurationError(
+                "Jarvis Core may bind only to 127.0.0.1; public exposure is provided by the reverse proxy."
+            )
+        if not 1 <= self.port <= 65535:
+            raise ConfigurationError(f"Invalid port: {self.port}")
+        if self.auth_mode not in {"none", "oauth"}:
+            raise ConfigurationError("auth_mode must be 'none' or 'oauth'")
+        public_base_url = _validate_public_base_url(self.public_base_url)
+        public_host = urlsplit(public_base_url).hostname or ""
+        if public_host not in LOOPBACK_NAMES and self.auth_mode != "oauth":
+            raise ConfigurationError("A non-loopback public URL requires OAuth authorization")
+        if self.auth_mode == "oauth" and not self.oauth_password_hash:
+            raise ConfigurationError("OAuth mode requires JARVIS_OAUTH_PASSWORD_HASH")
+        if self.oauth_access_token_ttl_seconds <= 0 or self.oauth_refresh_token_ttl_seconds <= 0:
+            raise ConfigurationError("OAuth token lifetimes must be positive")
+        if self.max_subscriptions <= 0:
+            raise ConfigurationError("max_subscriptions must be positive")
+        if self.webhook_max_attempts < 1:
+            raise ConfigurationError("webhook_max_attempts must be at least 1")
+        if self.webhook_max_payload_bytes > 256 * 1024:
+            raise ConfigurationError("Webhook payloads above the MCP Events limit (256 KiB) are not supported")
+        if self.task_min_delay_seconds > self.task_max_delay_seconds:
+            raise ConfigurationError("task delay bounds are inverted")
+        object.__setattr__(self, "public_base_url", public_base_url)
+        object.__setattr__(self, "data_dir", Path(self.data_dir).expanduser().resolve())
+        if self.db_path is None:
+            object.__setattr__(self, "db_path", self.data_dir / "jarvis.db")
+        else:
+            object.__setattr__(self, "db_path", Path(self.db_path).expanduser().resolve())
+
+    @property
+    def database_path(self) -> Path:
+        assert self.db_path is not None
+        return self.db_path
+
+    @property
+    def secret_key_path(self) -> Path:
+        return self.data_dir / "secrets.key"
+
+    @property
+    def public_mcp_url(self) -> str:
+        return self.public_base_url + "/mcp"
+
+    @property
+    def public_host(self) -> str:
+        return urlsplit(self.public_base_url).netloc
+
+    @property
+    def public_origin(self) -> str:
+        parsed = urlsplit(self.public_base_url)
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    @property
+    def is_loopback_public(self) -> bool:
+        return (urlsplit(self.public_base_url).hostname or "") in LOOPBACK_NAMES
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        data_dir = Path(os.environ.get("JARVIS_DATA_DIR", Path.home() / ".local" / "share" / "jarvis-core"))
+        db_raw = os.environ.get("JARVIS_DB_PATH")
+        port = int(os.environ.get("JARVIS_PORT", DEFAULT_PORT))
+        allow_http = _env_bool("JARVIS_ALLOW_LOOPBACK_HTTP_WEBHOOKS", False)
+        return cls(
+            host=os.environ.get("JARVIS_HOST", LOOPBACK_HOST),
+            port=port,
+            data_dir=data_dir,
+            db_path=Path(db_raw) if db_raw else None,
+            public_base_url=os.environ.get("JARVIS_PUBLIC_BASE_URL", f"http://{LOOPBACK_HOST}:{port}"),
+            auth_mode=os.environ.get("JARVIS_AUTH_MODE", "none"),
+            oauth_password_hash=os.environ.get("JARVIS_OAUTH_PASSWORD_HASH"),
+            oauth_subject=os.environ.get("JARVIS_OAUTH_SUBJECT", "owner"),
+            oauth_access_token_ttl_seconds=int(os.environ.get("JARVIS_OAUTH_ACCESS_TOKEN_TTL_SECONDS", 3600)),
+            oauth_refresh_token_ttl_seconds=int(os.environ.get("JARVIS_OAUTH_REFRESH_TOKEN_TTL_SECONDS", 30 * 86_400)),
+            trust_proxy_headers=_env_bool("JARVIS_TRUST_PROXY_HEADERS", False),
+            allow_loopback_http_webhooks=allow_http,
+            log_level=os.environ.get("JARVIS_LOG_LEVEL", "INFO").upper(),
+        )

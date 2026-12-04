@@ -1,0 +1,272 @@
+"""MCP tool and MCP Events method registration."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from mcp import MCPError
+from mcp.server import MCPServer
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import INVALID_PARAMS, ToolAnnotations
+from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
+
+from . import __version__
+from .auth import READ_SCOPE, WRITE_SCOPE
+from .errors import (
+    CallbackVerificationError,
+    InvalidEventArguments,
+    InvalidSubscriptionUrl,
+    SubscriptionLimitReached,
+    TaskNotFoundError,
+)
+from .protocol import (
+    EventsListParams,
+    EventsSubscribeParams,
+    EventsUnsubscribeParams,
+)
+from .runtime import JarvisRuntime
+from .timeutil import isoformat, parse_iso, utcnow
+
+logger = logging.getLogger(__name__)
+
+CALLBACK_ENDPOINT_ERROR = -32015
+RESOURCE_EXHAUSTED = -32025
+FORBIDDEN = -32024
+
+READ_ONLY = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+WRITE_SAFE = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
+
+
+def current_principal() -> str:
+    """Return the authenticated subject, or the local principal when auth is off."""
+
+    token = get_access_token()
+    if token is None:
+        return "local"
+    return token.subject or token.client_id
+
+
+def require_tool_scope(scope: str) -> None:
+    token = get_access_token()
+    if token is not None and scope not in token.scopes:
+        raise ToolError(f"Insufficient scope: {scope} is required")
+
+
+def require_event_scope(scope: str) -> None:
+    token = get_access_token()
+    if token is not None and scope not in token.scopes:
+        raise MCPError(FORBIDDEN, "Forbidden", {"required_scope": scope})
+
+
+def _tool_meta(auth_mode: str, scopes: list[str]) -> dict[str, Any]:
+    if auth_mode == "oauth":
+        return {"securitySchemes": [{"type": "oauth2", "scopes": scopes}]}
+    return {"securitySchemes": [{"type": "noauth"}]}
+
+
+def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
+    read_meta = _tool_meta(runtime.settings.auth_mode, [READ_SCOPE])
+    write_meta = _tool_meta(runtime.settings.auth_mode, [READ_SCOPE, WRITE_SCOPE])
+
+    @mcp.tool(
+        title="Ping Jarvis Core",
+        description="Check that the local Jarvis Core MCP server is reachable. Read-only and side-effect free.",
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def ping() -> dict[str, Any]:
+        """Return a simple availability response with the server time."""
+
+        return {
+            "status": "ok",
+            "server": "jarvis-core",
+            "version": __version__,
+            "server_time": isoformat(utcnow()),
+        }
+
+    @mcp.tool(
+        title="Get Jarvis Core server information",
+        description=(
+            "Return the server version, supported MCP protocol versions, advertised capabilities, "
+            "and non-sensitive runtime counters. Read-only."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_server_info() -> dict[str, Any]:
+        """Describe the server and its current capabilities."""
+
+        counts: dict[str, Any] = {}
+        try:
+            counts = runtime.counts()
+        except Exception:  # noqa: BLE001 - status tool must remain available
+            logger.warning("Runtime counters unavailable", exc_info=True)
+        return {
+            "name": "jarvis-core",
+            "version": __version__,
+            "description": "Local MCP server for safe agent orchestration and MCP Events.",
+            "protocol_versions": {
+                "latest": MODERN_PROTOCOL_VERSIONS[-1],
+                "modern": list(MODERN_PROTOCOL_VERSIONS),
+                "legacy_handshake": list(HANDSHAKE_PROTOCOL_VERSIONS),
+            },
+            "capabilities": {
+                "tools": [
+                    "ping",
+                    "get_server_info",
+                    "register_test_task",
+                    "get_task_status",
+                    "get_task_result",
+                ],
+                "events": {
+                    "supported": True,
+                    "delivery": ["webhook"],
+                    "names": [event["name"] for event in runtime.events.catalog()],
+                },
+            },
+            "execution": {
+                "mode": "safe-simulation",
+                "real_ai_models": False,
+                "arbitrary_shell": False,
+                "arbitrary_file_access": False,
+                "executor_adapters": [
+                    {
+                        "name": runtime.tasks.executor.name,
+                        "capabilities": runtime.tasks.executor.capabilities.as_dict(),
+                        "simulation_only": True,
+                    }
+                ],
+            },
+            "security": {
+                "bind": "127.0.0.1",
+                "public_url": runtime.settings.public_mcp_url,
+                "authorization": runtime.settings.auth_mode,
+                "oauth_discovery": runtime.settings.auth_mode == "oauth",
+                "required_read_scope": READ_SCOPE if runtime.settings.auth_mode == "oauth" else None,
+                "write_scope": WRITE_SCOPE if runtime.settings.auth_mode == "oauth" else None,
+                "callback_https_required": not runtime.settings.allow_loopback_http_webhooks,
+            },
+            "uptime_seconds": round(runtime.uptime_seconds, 3),
+            "counts": counts,
+        }
+
+    @mcp.tool(
+        title="Register a safe simulated test task",
+        description=(
+            "Register a safe simulated task that completes after a short delay and emits a "
+            "task.completed MCP event. No AI model, shell, file, or network action is executed. "
+            "This is the only write operation exposed in stage 0.1."
+        ),
+        annotations=WRITE_SAFE,
+        meta=write_meta,
+    )
+    async def register_test_task(delay_seconds: float = 2.0, label: str | None = None) -> dict[str, Any]:
+        """Create a simulated task; completion is persisted and recoverable after restart."""
+
+        require_tool_scope(WRITE_SCOPE)
+        try:
+            task = await runtime.tasks.register_test_task(delay_seconds=delay_seconds, label=label)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        effective_delay = (parse_iso(task["complete_at"]) - parse_iso(task["created_at"])).total_seconds()
+        return {
+            **task,
+            "effective_delay_seconds": round(effective_delay, 3),
+            "hint": "Poll get_task_status; when completed, call get_task_result.",
+        }
+
+    @mcp.tool(
+        title="Get simulated task status",
+        description="Return the state and timestamps of a simulated Jarvis test task. Read-only.",
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_task_status(task_id: str) -> dict[str, Any]:
+        """Return task status, completion timestamps, and event emission state."""
+
+        try:
+            return runtime.tasks.get_task(task_id)
+        except TaskNotFoundError as exc:
+            raise ToolError(f"Task not found: {task_id}") from exc
+
+    @mcp.tool(
+        title="Get simulated task result",
+        description=(
+            "Return the stored result of a completed simulated test task. If the task is still "
+            "scheduled, available=false is returned with its current status. Read-only."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_task_result(task_id: str) -> dict[str, Any]:
+        """Return a task result only after completion; never executes anything."""
+
+        try:
+            return runtime.tasks.get_task_result(task_id)
+        except TaskNotFoundError as exc:
+            raise ToolError(f"Task not found: {task_id}") from exc
+
+
+def register_event_methods(mcp: MCPServer, runtime: JarvisRuntime) -> None:
+    """Register events/list, events/subscribe, events/unsubscribe as JSON-RPC methods."""
+
+    lowlevel = mcp._lowlevel_server  # pinned to mcp==2.3.0; custom methods are a documented low-level API
+
+    async def list_events(_ctx, _params: EventsListParams) -> dict[str, Any]:
+        return {"events": runtime.events.catalog()}
+
+    async def subscribe_events(_ctx, params: EventsSubscribeParams) -> dict[str, Any]:
+        require_event_scope(WRITE_SCOPE)
+        try:
+            return await runtime.events.subscribe(
+                name=params.name,
+                arguments=params.arguments,
+                callback_url=params.delivery.url,
+                secret=params.delivery.secret,
+                ttl_ms=params.ttl_ms,
+                principal=current_principal(),
+            )
+        except KeyError as exc:
+            raise MCPError(INVALID_PARAMS, f"Unknown event: {params.name}") from exc
+        except InvalidEventArguments as exc:
+            raise MCPError(INVALID_PARAMS, f"Invalid subscription arguments: {exc}") from exc
+        except InvalidSubscriptionUrl as exc:
+            raise MCPError(INVALID_PARAMS, f"Invalid subscription: {exc.reason}") from exc
+        except SubscriptionLimitReached as exc:
+            raise MCPError(
+                RESOURCE_EXHAUSTED,
+                "Subscription limit reached",
+                {"limit": "subscriptions", "max": exc.limit},
+            ) from exc
+        except CallbackVerificationError as exc:
+            raise MCPError(
+                CALLBACK_ENDPOINT_ERROR,
+                "Callback endpoint verification failed",
+                {"reason": exc.reason},
+            ) from exc
+
+    async def unsubscribe_events(_ctx, params: EventsUnsubscribeParams) -> dict[str, Any]:
+        require_event_scope(WRITE_SCOPE)
+        # Idempotent by contract: unknown or already-removed subscriptions return an empty result.
+        return await runtime.events.unsubscribe(
+            name=params.name,
+            arguments=params.arguments,
+            callback_url=params.delivery.url,
+            principal=current_principal(),
+        )
+
+    lowlevel.add_request_handler("events/list", EventsListParams, list_events)
+    lowlevel.add_request_handler("events/subscribe", EventsSubscribeParams, subscribe_events)
+    lowlevel.add_request_handler("events/unsubscribe", EventsUnsubscribeParams, unsubscribe_events)

@@ -1,0 +1,576 @@
+"""MCP Events catalog, subscriptions, outbox, and webhook delivery."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import secrets as random_secrets
+import uuid
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import Any
+
+import jsonschema
+
+from .config import Settings
+from .db import Database
+from .errors import (
+    CallbackVerificationError,
+    InvalidEventArguments,
+    InvalidSubscriptionUrl,
+    SubscriptionLimitReached,
+    WebhookError,
+)
+from .secrets import SecretBox
+from .timeutil import canonical_json, iso_in, isoformat, parse_iso, utcnow
+from .webhooks import WebhookSender, decode_webhook_secret
+
+logger = logging.getLogger(__name__)
+
+PRINCIPAL_LOCAL = "local"
+
+
+@dataclass(frozen=True)
+class EventDefinition:
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    payload_schema: dict[str, Any]
+    delivery: tuple[str, ...] = ("webhook",)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "delivery": list(self.delivery),
+            "inputSchema": self.input_schema,
+            "payloadSchema": self.payload_schema,
+        }
+
+
+TASK_COMPLETED = EventDefinition(
+    name="task.completed",
+    description=(
+        "A safe simulated Jarvis test task finished. Subscribe with an optional task_id "
+        "filter to receive only that task's completion."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "task_id": {
+                "type": "string",
+                "description": "Optional task identifier. Omit to receive every completed test task.",
+                "minLength": 1,
+                "maxLength": 128,
+            }
+        },
+        "additionalProperties": False,
+    },
+    payload_schema={
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "string"},
+            "status": {"type": "string", "enum": ["completed"]},
+            "label": {"type": ["string", "null"]},
+            "completed_at": {"type": "string", "format": "date-time"},
+            "result_available": {"type": "boolean"},
+            "message": {"type": "string"},
+        },
+        "required": ["task_id", "status", "label", "completed_at", "result_available", "message"],
+        "additionalProperties": False,
+    },
+)
+
+EVENTS: tuple[EventDefinition, ...] = (TASK_COMPLETED,)
+_EVENTS_BY_NAME = {event.name: event for event in EVENTS}
+
+
+def event_catalog() -> list[dict[str, Any]]:
+    return [event.as_dict() for event in EVENTS]
+
+
+def get_event_definition(name: str) -> EventDefinition | None:
+    return _EVENTS_BY_NAME.get(name)
+
+
+def validate_event_arguments(name: str, arguments: dict[str, Any]) -> None:
+    definition = get_event_definition(name)
+    if definition is None:
+        raise KeyError(name)
+    try:
+        jsonschema.Draft202012Validator(definition.input_schema).validate(arguments)
+    except jsonschema.ValidationError as exc:
+        raise InvalidEventArguments(exc.message) from exc
+
+
+def arguments_match(subscription_arguments: dict[str, Any], data: dict[str, Any]) -> bool:
+    """Subscription filters are an equality subset of the event payload."""
+
+    return all(key in data and data[key] == value for key, value in subscription_arguments.items())
+
+
+def deterministic_subscription_id(principal: str, callback_url: str, name: str, canonical_arguments: str) -> str:
+    material = "\x00".join((principal, callback_url, name, canonical_arguments)).encode("utf-8")
+    return "sub_" + hashlib.sha256(material).hexdigest()[:24]
+
+
+class EventService:
+    def __init__(
+        self,
+        db: Database,
+        secret_box: SecretBox,
+        sender: WebhookSender,
+        settings: Settings,
+        *,
+        principal: str = PRINCIPAL_LOCAL,
+    ) -> None:
+        self.db = db
+        self.secret_box = secret_box
+        self.sender = sender
+        self.settings = settings
+        self.principal = principal
+        self._wake = asyncio.Event()
+        self._worker: asyncio.Task[None] | None = None
+        self._stopping = asyncio.Event()
+
+    # ------------------------------------------------------------------ catalog
+
+    def catalog(self) -> list[dict[str, Any]]:
+        return event_catalog()
+
+    # -------------------------------------------------------------- subscriptions
+
+    async def subscribe(
+        self,
+        *,
+        name: str,
+        arguments: dict[str, Any],
+        callback_url: str,
+        secret: str,
+        ttl_ms: int | None,
+        principal: str | None = None,
+    ) -> dict[str, Any]:
+        principal = principal or self.principal
+        definition = get_event_definition(name)
+        if definition is None:
+            raise KeyError(name)
+        validate_event_arguments(name, arguments)
+        try:
+            decode_webhook_secret(secret)
+        except ValueError as exc:
+            raise InvalidSubscriptionUrl(f"invalid_secret: {exc}") from exc
+
+        if ttl_ms is not None:
+            if ttl_ms < 0:
+                raise InvalidSubscriptionUrl("ttlMs must be non-negative or null")
+            ttl_seconds = ttl_ms / 1000
+        else:
+            ttl_seconds = None
+
+        canonical_args = canonical_json(arguments)
+        subscription_id = deterministic_subscription_id(principal, callback_url, name, canonical_args)
+
+        existing = self.db.fetchone(
+            "SELECT * FROM subscriptions WHERE principal=? AND name=? AND callback_url=? AND arguments_json=?",
+            (principal, name, callback_url, canonical_args),
+        )
+        if existing is None:
+            active_count = int(
+                self.db.scalar(
+                    "SELECT COUNT(*) FROM subscriptions WHERE principal=? AND active=1",
+                    (principal,),
+                )
+                or 0
+            )
+            if active_count >= self.settings.max_subscriptions:
+                raise SubscriptionLimitReached(self.settings.max_subscriptions)
+
+        try:
+            self.sender.policy.validate(callback_url)
+        except WebhookError as exc:
+            if exc.reason in {"invalid_url", "https_required", "private_address"}:
+                raise InvalidSubscriptionUrl(exc.reason) from exc
+            raise CallbackVerificationError(exc.reason) from exc
+
+        now = utcnow()
+        if ttl_seconds is None:
+            expires_at = None
+        else:
+            granted = max(
+                self.settings.subscription_min_ttl_seconds, min(ttl_seconds, self.settings.subscription_max_ttl_seconds)
+            )
+            expires_at = iso_in(granted, now=now)
+
+        verified = self._verification_is_cached(principal, callback_url, now=now)
+        if not verified:
+            await self._verify_callback(principal, callback_url, subscription_id, secret, now=now)
+
+        encrypted = self.secret_box.encrypt(secret)
+        previous_encrypted: bytes | None = None
+        previous_valid_until: str | None = None
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM subscriptions WHERE principal=? AND name=? AND callback_url=? AND arguments_json=?",
+                (principal, name, callback_url, canonical_args),
+            ).fetchone()
+            if row is not None:
+                old_secret = self.secret_box.decrypt(row["secret_encrypted"])
+                if old_secret != secret:
+                    previous_encrypted = row["secret_encrypted"]
+                    previous_valid_until = iso_in(self.settings.webhook_secret_rotation_grace_seconds, now=now)
+                else:
+                    previous_encrypted = row["previous_secret_encrypted"]
+                    previous_valid_until = row["previous_secret_valid_until"]
+                conn.execute(
+                    """
+                    UPDATE subscriptions
+                    SET secret_encrypted=?, previous_secret_encrypted=?, previous_secret_valid_until=?,
+                        active=1, updated_at=?, expires_at=?, verified_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        encrypted,
+                        previous_encrypted,
+                        previous_valid_until,
+                        isoformat(now),
+                        expires_at,
+                        isoformat(now),
+                        row["id"],
+                    ),
+                )
+                subscription_id = row["id"]
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO subscriptions(
+                        id, principal, name, arguments_json, callback_url, secret_encrypted,
+                        previous_secret_encrypted, previous_secret_valid_until, active,
+                        created_at, updated_at, expires_at, verified_at
+                    ) VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?)
+                    """,
+                    (
+                        subscription_id,
+                        principal,
+                        name,
+                        canonical_args,
+                        callback_url,
+                        encrypted,
+                        None,
+                        None,
+                        isoformat(now),
+                        isoformat(now),
+                        expires_at,
+                        isoformat(now),
+                    ),
+                )
+            conn.execute(
+                "INSERT INTO callback_verifications(principal, callback_url, verified_at, expires_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(principal, callback_url) DO UPDATE SET "
+                "verified_at=excluded.verified_at, expires_at=excluded.expires_at",
+                (
+                    principal,
+                    callback_url,
+                    isoformat(now),
+                    iso_in(self.settings.callback_verification_ttl_seconds, now=now),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO metrics(name, value, labels_json, recorded_at) VALUES(?,?,?,?)",
+                ("events.subscriptions.created", 1, json.dumps({"event": name}), isoformat(now)),
+            )
+        return {
+            "id": subscription_id,
+            "refreshBefore": expires_at,
+            "cursor": None,
+            "truncated": False,
+        }
+
+    async def unsubscribe(
+        self, *, name: str, arguments: dict[str, Any], callback_url: str, principal: str | None = None
+    ) -> dict[str, Any]:
+        principal = principal or self.principal
+        canonical_args = canonical_json(arguments)
+        now = utcnow()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT id FROM subscriptions WHERE principal=? AND name=? AND callback_url=? AND arguments_json=?",
+                (principal, name, callback_url, canonical_args),
+            ).fetchone()
+            if row is not None:
+                conn.execute("UPDATE subscriptions SET active=0, updated_at=? WHERE id=?", (isoformat(now), row["id"]))
+                conn.execute(
+                    "UPDATE webhook_deliveries SET status='cancelled', updated_at=? "
+                    "WHERE subscription_id=? AND status IN ('pending','delivering')",
+                    (isoformat(now), row["id"]),
+                )
+                conn.execute(
+                    "INSERT INTO metrics(name, value, labels_json, recorded_at) VALUES(?,?,?,?)",
+                    ("events.subscriptions.deleted", 1, None, isoformat(now)),
+                )
+        return {}
+
+    def _verification_is_cached(self, principal: str, callback_url: str, *, now) -> bool:
+        row = self.db.fetchone(
+            "SELECT expires_at FROM callback_verifications WHERE principal=? AND callback_url=?",
+            (principal, callback_url),
+        )
+        return row is not None and parse_iso(row["expires_at"]) > now
+
+    async def _verify_callback(
+        self, principal: str, callback_url: str, subscription_id: str, secret: str, *, now
+    ) -> None:
+        challenge = random_secrets.token_urlsafe(32)
+        challenge_id = "ch_" + uuid.uuid4().hex
+        challenge_hash = hashlib.sha256(challenge.encode("utf-8")).hexdigest()
+        self.db.execute(
+            "INSERT INTO callback_challenges(id, principal, callback_url, subscription_id, challenge_hash, "
+            "created_at, expires_at) VALUES(?,?,?,?,?,?,?)",
+            (
+                challenge_id,
+                principal,
+                callback_url,
+                subscription_id,
+                challenge_hash,
+                isoformat(now),
+                iso_in(self.settings.callback_challenge_ttl_seconds, now=now),
+            ),
+        )
+        try:
+            await asyncio.to_thread(
+                self.sender.verify_callback,
+                url=callback_url,
+                subscription_id=subscription_id,
+                secret=secret,
+                challenge=challenge,
+            )
+        except WebhookError as exc:
+            raise CallbackVerificationError(exc.reason) from exc
+        finally:
+            # The challenge is single-use whether verification succeeded or failed.
+            self.db.execute("DELETE FROM callback_challenges WHERE id=?", (challenge_id,))
+        logger.info("Verified webhook callback for subscription %s", subscription_id)
+
+    # -------------------------------------------------------------------- outbox
+
+    def emit_event(self, name: str, data: dict[str, Any], *, occurred_at: str | None = None) -> str:
+        """Persist one event occurrence and enqueue its matching subscriptions."""
+
+        timestamp = occurred_at or isoformat(utcnow())
+        event_id = "evt_" + uuid.uuid4().hex
+        with self.db.transaction() as conn:
+            self.emit_in_transaction(conn, event_id=event_id, name=name, data=data, occurred_at=timestamp)
+        self.wake()
+        return event_id
+
+    def emit_in_transaction(
+        self,
+        conn,
+        *,
+        event_id: str,
+        name: str,
+        data: dict[str, Any],
+        occurred_at: str,
+    ) -> None:
+        now = isoformat(utcnow())
+        conn.execute(
+            "INSERT INTO event_occurrences(event_id, name, occurred_at, data_json, created_at) VALUES(?,?,?,?,?)",
+            (event_id, name, occurred_at, json.dumps(data, separators=(",", ":"), ensure_ascii=False), now),
+        )
+        rows = conn.execute(
+            "SELECT id, arguments_json FROM subscriptions "
+            "WHERE name=? AND active=1 AND (expires_at IS NULL OR expires_at > ?)",
+            (name, now),
+        ).fetchall()
+        queued = 0
+        for row in rows:
+            arguments = json.loads(row["arguments_json"])
+            if not arguments_match(arguments, data):
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO webhook_deliveries("
+                "event_id, subscription_id, status, attempts, next_attempt_at, created_at, updated_at"
+                ") VALUES(?,?,'pending',0,?,?,?)",
+                (event_id, row["id"], now, now, now),
+            )
+            queued += 1
+        conn.execute(
+            "INSERT INTO metrics(name, value, labels_json, recorded_at) VALUES(?,?,?,?)",
+            ("events.emitted", 1, json.dumps({"event": name, "queued": queued}), now),
+        )
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    # ------------------------------------------------------------------- worker
+
+    async def start_worker(self) -> None:
+        if self._worker is not None:
+            return
+        now = utcnow()
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE webhook_deliveries SET status='pending', updated_at=?, last_error='recovered_after_restart' "
+                "WHERE status='delivering'",
+                (isoformat(now),),
+            )
+            conn.execute(
+                "UPDATE subscriptions SET active=0, updated_at=? WHERE active=1 AND expires_at IS NOT NULL AND expires_at <= ?",
+                (isoformat(now), isoformat(now)),
+            )
+            conn.execute(
+                "UPDATE webhook_deliveries SET status='cancelled', updated_at=? "
+                "WHERE status IN ('pending','delivering') AND subscription_id IN "
+                "(SELECT id FROM subscriptions WHERE active=0)",
+                (isoformat(now),),
+            )
+        self._stopping.clear()
+        self._worker = asyncio.create_task(self._worker_loop(), name="jarvis-event-delivery")
+
+    async def stop_worker(self) -> None:
+        self._stopping.set()
+        self._wake.set()
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def _worker_loop(self) -> None:
+        while not self._stopping.is_set():
+            processed = await self.dispatch_once()
+            if processed:
+                continue
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=self.settings.event_worker_poll_seconds)
+            self._wake.clear()
+
+    async def dispatch_once(self) -> bool:
+        delivery = self._claim_next_delivery()
+        if delivery is None:
+            return False
+        await self._deliver(delivery)
+        return True
+
+    def _claim_next_delivery(self) -> dict[str, Any] | None:
+        now = isoformat(utcnow())
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT d.*, e.name, e.occurred_at, e.data_json, e.event_id AS event_identifier "
+                "FROM webhook_deliveries d JOIN event_occurrences e ON e.event_id=d.event_id "
+                "WHERE d.status='pending' AND d.next_attempt_at <= ? "
+                "ORDER BY d.next_attempt_at, d.delivery_id LIMIT 1",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            updated = conn.execute(
+                "UPDATE webhook_deliveries SET status='delivering', attempts=attempts+1, updated_at=? "
+                "WHERE delivery_id=? AND status='pending'",
+                (now, row["delivery_id"]),
+            )
+            if updated.rowcount != 1:
+                return None
+            result = dict(row)
+            result["attempts"] = int(row["attempts"]) + 1
+            return result
+
+    async def _deliver(self, delivery: dict[str, Any]) -> None:
+        now = utcnow()
+        subscription = self.db.fetchone("SELECT * FROM subscriptions WHERE id=?", (delivery["subscription_id"],))
+        if subscription is None or not subscription["active"]:
+            self._finish_delivery(delivery["delivery_id"], "cancelled", now, "subscription_inactive")
+            return
+        if subscription["expires_at"] is not None and parse_iso(subscription["expires_at"]) <= now:
+            self._finish_delivery(delivery["delivery_id"], "cancelled", now, "subscription_expired")
+            return
+
+        event = {
+            "eventId": delivery["event_identifier"],
+            "name": delivery["name"],
+            "timestamp": delivery["occurred_at"],
+            "data": json.loads(delivery["data_json"]),
+            "cursor": None,
+        }
+        secrets_to_use = [self.secret_box.decrypt(subscription["secret_encrypted"])]
+        if (
+            subscription["previous_secret_encrypted"]
+            and subscription["previous_secret_valid_until"]
+            and parse_iso(subscription["previous_secret_valid_until"]) > now
+        ):
+            secrets_to_use.append(self.secret_box.decrypt(subscription["previous_secret_encrypted"]))
+
+        try:
+            outcome = await asyncio.to_thread(
+                self.sender.send_event,
+                url=subscription["callback_url"],
+                subscription_id=subscription["id"],
+                secrets=secrets_to_use,
+                event=event,
+            )
+        except WebhookError as exc:
+            if exc.permanent:
+                self._abandon_delivery(delivery, now, exc.reason)
+                if exc.reason in {"private_address", "invalid_url", "https_required"}:
+                    self.db.execute(
+                        "UPDATE subscriptions SET active=0, updated_at=? WHERE id=?",
+                        (isoformat(now), subscription["id"]),
+                    )
+                return
+            self._retry_delivery(delivery, now, exc.reason)
+            return
+        except Exception:  # noqa: BLE001 - a delivery failure must never kill the worker
+            logger.exception("Unexpected webhook delivery failure")
+            self._retry_delivery(delivery, now, "unexpected_error")
+            return
+
+        if outcome.accepted:
+            self._finish_delivery(delivery["delivery_id"], "delivered", now, None)
+            self.db.execute(
+                "UPDATE subscriptions SET last_delivery_status=? WHERE id=?",
+                (f"delivered:{outcome.status}", subscription["id"]),
+            )
+            return
+
+        if outcome.status in {410, 413} or 300 <= outcome.status < 400:
+            self._finish_delivery(delivery["delivery_id"], "abandoned", now, f"http_{outcome.status}")
+            return
+        if outcome.status == 429 or 500 <= outcome.status < 600 or outcome.status in {408, 425}:
+            self._retry_delivery(delivery, now, f"http_{outcome.status}")
+            return
+        self._finish_delivery(delivery["delivery_id"], "abandoned", now, f"http_{outcome.status}")
+
+    def _finish_delivery(self, delivery_id: int, status: str, now, error: str | None) -> None:
+        self.db.execute(
+            "UPDATE webhook_deliveries SET status=?, updated_at=?, delivered_at=?, last_error=? WHERE delivery_id=?",
+            (
+                status,
+                isoformat(now),
+                isoformat(now) if status == "delivered" else None,
+                error,
+                delivery_id,
+            ),
+        )
+        self.db.record_metric(f"events.deliveries.{status}", at=isoformat(now))
+
+    def _abandon_delivery(self, delivery: dict[str, Any], now, reason: str) -> None:
+        self._finish_delivery(delivery["delivery_id"], "abandoned", now, reason)
+
+    def _retry_delivery(self, delivery: dict[str, Any], now, reason: str) -> None:
+        attempts = int(delivery["attempts"])
+        if attempts >= self.settings.webhook_max_attempts:
+            self._finish_delivery(delivery["delivery_id"], "abandoned", now, f"retries_exhausted:{reason}")
+            return
+        delay = min(
+            self.settings.webhook_retry_base_seconds * (2 ** max(0, attempts - 1)),
+            self.settings.webhook_retry_max_seconds,
+        )
+        next_attempt = iso_in(delay, now=now)
+        self.db.execute(
+            "UPDATE webhook_deliveries SET status='pending', updated_at=?, next_attempt_at=?, last_error=? "
+            "WHERE delivery_id=?",
+            (isoformat(now), next_attempt, reason, delivery["delivery_id"]),
+        )
+        self.db.record_metric("events.deliveries.retried", at=isoformat(now))
+        self._wake.set()

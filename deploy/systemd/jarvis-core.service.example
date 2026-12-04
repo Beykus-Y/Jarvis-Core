@@ -1,0 +1,69 @@
+# Example systemd unit for Jarvis Core. NOT installed by the project.
+# Target path after manual review: /etc/systemd/system/jarvis-core.service
+#
+# Prerequisites (manual):
+# - dedicated user/group: jarvis-core
+# - code and venv under /opt/jarvis-core
+# - environment file under /etc/jarvis-core/jarvis.env, mode 0600
+# - state directory /var/lib/jarvis-core owned by jarvis-core
+#
+# Do not run this as root. The service binds only 127.0.0.1; Nginx terminates TLS.
+
+[Unit]
+Description=Jarvis Core MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jarvis-core
+Group=jarvis-core
+WorkingDirectory=/opt/jarvis-core
+EnvironmentFile=/etc/jarvis-core/jarvis.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/jarvis-core/.venv/bin/jarvis-core serve --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# Resource limits
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=128
+LimitNOFILE=4096
+LimitCORE=0
+
+# Filesystem and privilege isolation
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Only the SQLite/state directory is writable.
+StateDirectory=jarvis-core
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/jarvis-core
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

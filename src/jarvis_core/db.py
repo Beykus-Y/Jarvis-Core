@@ -1,0 +1,282 @@
+"""SQLite persistence.
+
+One process owns one connection. Writes are serialized with an in-process
+lock and a SQLite ``BEGIN IMMEDIATE`` transaction. This is intentional for the
+single-instance Stage 0.1 server; horizontal scaling will require a shared
+database and a distributed delivery lease.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    label TEXT,
+    status TEXT NOT NULL CHECK (status IN ('scheduled','running','completed','failed','cancelled')),
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    complete_at TEXT NOT NULL,
+    completed_at TEXT,
+    result_json TEXT,
+    error TEXT,
+    event_emitted INTEGER NOT NULL DEFAULT 0 CHECK (event_emitted IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS ix_tasks_due ON tasks(status, complete_at);
+CREATE INDEX IF NOT EXISTS ix_tasks_event_backlog ON tasks(status, event_emitted);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id TEXT PRIMARY KEY,
+    principal TEXT NOT NULL,
+    name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL,
+    callback_url TEXT NOT NULL,
+    secret_encrypted BLOB NOT NULL,
+    previous_secret_encrypted BLOB,
+    previous_secret_valid_until TEXT,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT,
+    verified_at TEXT,
+    last_delivery_status TEXT,
+    UNIQUE (principal, name, callback_url, arguments_json)
+);
+CREATE INDEX IF NOT EXISTS ix_subscriptions_event ON subscriptions(name, active);
+CREATE INDEX IF NOT EXISTS ix_subscriptions_expiry ON subscriptions(active, expires_at);
+
+CREATE TABLE IF NOT EXISTS callback_verifications (
+    principal TEXT NOT NULL,
+    callback_url TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (principal, callback_url)
+);
+
+CREATE TABLE IF NOT EXISTS callback_challenges (
+    id TEXT PRIMARY KEY,
+    principal TEXT NOT NULL,
+    callback_url TEXT NOT NULL,
+    subscription_id TEXT NOT NULL,
+    challenge_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_callback_challenges_expiry ON callback_challenges(expires_at);
+
+CREATE TABLE IF NOT EXISTS event_occurrences (
+    event_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_event_occurrences_name ON event_occurrences(name, occurred_at);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL REFERENCES event_occurrences(event_id) ON DELETE CASCADE,
+    subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (status IN ('pending','delivering','delivered','abandoned','cancelled')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT NOT NULL,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    delivered_at TEXT,
+    UNIQUE (event_id, subscription_id)
+);
+CREATE INDEX IF NOT EXISTS ix_deliveries_due ON webhook_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS ix_deliveries_subscription ON webhook_deliveries(subscription_id, status);
+
+CREATE TABLE IF NOT EXISTS metrics (
+    metric_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    value REAL NOT NULL,
+    labels_json TEXT,
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_metrics_name_time ON metrics(name, recorded_at);
+"""
+
+AUTH_SCHEMA = """
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    client_json_encrypted BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_pending_authorizations (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    redirect_uri_provided_explicitly INTEGER NOT NULL CHECK (redirect_uri_provided_explicitly IN (0,1)),
+    resource TEXT,
+    state TEXT,
+    subject TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_oauth_pending_expiry ON oauth_pending_authorizations(expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_authorization_codes (
+    code_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    redirect_uri_provided_explicitly INTEGER NOT NULL CHECK (redirect_uri_provided_explicitly IN (0,1)),
+    resource TEXT,
+    subject TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_oauth_codes_expiry ON oauth_authorization_codes(expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_access_tokens (
+    token_hash TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    resource TEXT,
+    subject TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_oauth_access_grant ON oauth_access_tokens(grant_id);
+
+CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+    token_hash TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    resource TEXT,
+    subject TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    revoked_at TEXT,
+    replaced_by_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_oauth_refresh_grant ON oauth_refresh_tokens(grant_id);
+CREATE INDEX IF NOT EXISTS ix_oauth_refresh_expiry ON oauth_refresh_tokens(expires_at);
+"""
+
+
+class Database:
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._connection: sqlite3.Connection | None = None
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        if self._connection is None:
+            raise RuntimeError("Database is not open")
+        return self._connection
+
+    def open(self) -> None:
+        with self._lock:
+            if self._connection is not None:
+                return
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with suppress(OSError):
+                os.chmod(self.path.parent, 0o700)
+            connection = sqlite3.connect(
+                self.path,
+                isolation_level=None,
+                check_same_thread=False,
+                timeout=10.0,
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=10000")
+            self._connection = connection
+            self._migrate()
+            with suppress(OSError):
+                os.chmod(self.path, 0o600)
+
+    def _migrate(self) -> None:
+        version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+        if version == 0:
+            self.connection.executescript(SCHEMA)
+            self.connection.executescript(AUTH_SCHEMA)
+            self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        elif version == 1:
+            self.connection.executescript(AUTH_SCHEMA)
+            self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        elif version == 2:
+            self.connection.execute("ALTER TABLE oauth_access_tokens ADD COLUMN grant_id TEXT")
+            self.connection.execute("ALTER TABLE oauth_refresh_tokens ADD COLUMN grant_id TEXT")
+            self.connection.execute("CREATE INDEX IF NOT EXISTS ix_oauth_access_grant ON oauth_access_tokens(grant_id)")
+            self.connection.execute(
+                "CREATE INDEX IF NOT EXISTS ix_oauth_refresh_grant ON oauth_refresh_tokens(grant_id)"
+            )
+            self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        elif version != SCHEMA_VERSION:
+            raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            connection = self.connection
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            else:
+                connection.execute("COMMIT")
+
+    def execute(self, sql: str, parameters: Sequence[Any] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            return self.connection.execute(sql, parameters)
+
+    def executemany(self, sql: str, parameters: Sequence[Sequence[Any]]) -> sqlite3.Cursor:
+        with self._lock:
+            return self.connection.executemany(sql, parameters)
+
+    def fetchone(self, sql: str, parameters: Sequence[Any] = ()) -> sqlite3.Row | None:
+        with self._lock:
+            return self.connection.execute(sql, parameters).fetchone()
+
+    def fetchall(self, sql: str, parameters: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return list(self.connection.execute(sql, parameters).fetchall())
+
+    def scalar(self, sql: str, parameters: Sequence[Any] = ()) -> Any:
+        row = self.fetchone(sql, parameters)
+        return None if row is None else row[0]
+
+    def record_metric(self, name: str, value: float = 1.0, labels: Mapping[str, Any] | None = None, *, at: str) -> None:
+        self.execute(
+            "INSERT INTO metrics(name, value, labels_json, recorded_at) VALUES(?,?,?,?)",
+            (name, float(value), json.dumps(labels, sort_keys=True) if labels else None, at),
+        )
+
+
+def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return None if row is None else dict(row)
