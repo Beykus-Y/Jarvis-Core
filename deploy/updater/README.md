@@ -64,11 +64,13 @@ owner-approved подтверждение, успешная проверка exa
 работающего systemd и привилегированного disposable host, поэтому компонент
 прошёл только локальные fixture и временные файловые проверки; фактические
 службы не запускались. Отдельный GitHub-hosted workflow
-`updater-systemd-fixture.yml` проверяет manager и затем должен запускать только
-synthetic units, локальный тестовый ключ и временные пути; он не использует
-credentials из repository secrets и не обращается к panel. На exact head
-`61c741cf` manager оставался `starting` после 30 секунд, поэтому workflow
-остановился до установки units. Условие запуска и fallback-runbook:
+`updater-systemd-fixture.yml` подтверждает PID 1/systemd и доступность manager
+API раздельно от здоровья nonce-named fixture units. Он управляет только этими
+временными units, ждёт их активность и authenticated loopback MCP с bounded
+таймаутом и печатает отфильтрованные диагностики этих же units. Ранее manager
+оставался `starting`; retry разрешён только если manager API отвечает. PASS
+также требует реальный `package-candidate` job в CI workflow. Условие запуска и
+runbook:
 [`SYSTEMD-FIXTURE-RUNBOOK.md`](SYSTEMD-FIXTURE-RUNBOOK.md).
 
 Текущий runtime startup запускает OAuth cleanup и фоновые workers; блокировка

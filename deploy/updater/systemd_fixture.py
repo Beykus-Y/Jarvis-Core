@@ -58,15 +58,65 @@ from deploy.updater.update_runner import (
 )
 
 SYSTEMCTL = "/usr/bin/systemctl"
+JOURNALCTL = "/usr/bin/journalctl"
 GROUPADD = "/usr/sbin/groupadd"
 GROUPDEL = "/usr/sbin/groupdel"
 REQUIRED_JOBS = ("test (3.10)", "test (3.12)", "package-candidate")
 HEALTH_TIMEOUT_SECONDS = 20
+UNIT_START_TIMEOUT_SECONDS = 30
+UNIT_SHOW_PROPERTIES = "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID"
+_OWNED_FIXTURE_UNITS: set[str] = set()
+SYSTEMD_MANAGER_STATE = "unknown"
+
+
+def _validate_systemd_readiness(
+    pid1_comm: str,
+    pid1_executable: str,
+    manager_state: str,
+    manager_api_available: bool,
+) -> None:
+    if pid1_comm != "systemd" or pid1_executable != "systemd":
+        raise RuntimeError("GitHub-hosted VM PID 1 is not systemd; no fixture was installed")
+    if manager_state not in {"running", "degraded", "starting"} or not manager_api_available:
+        safe_state = manager_state if manager_state in {"offline", "maintenance", "stopping", "starting"} else "unknown"
+        raise RuntimeError(f"GitHub-hosted systemd manager is unavailable (state={safe_state})")
+
+
+def _has_package_candidate_job(workflow_text: str) -> bool:
+    in_jobs = False
+    for line in workflow_text.splitlines():
+        if line == "jobs:":
+            in_jobs = True
+            continue
+        if in_jobs and line and not line.startswith(" "):
+            break
+        if in_jobs and line == "  package-candidate:":
+            return True
+    return False
+
+
+def _validate_systemctl_argv(argv: list[str], owned_units: set[str]) -> None:
+    if not argv or argv[0] != SYSTEMCTL:
+        raise RuntimeError("fixture refused a non-systemctl command")
+    if argv == [SYSTEMCTL, "is-system-running"] or argv == [SYSTEMCTL, "daemon-reload"]:
+        return
+    if argv == [SYSTEMCTL, "show", "--property=Version", "--value"]:
+        return
+    if (
+        len(argv) == 4
+        and argv[:3] == [SYSTEMCTL, "show", f"--property={UNIT_SHOW_PROPERTIES}"]
+        and argv[3] in owned_units
+    ):
+        return
+    if len(argv) == 3 and argv[1] in {"start", "stop", "is-active", "reset-failed"} and argv[2] in owned_units:
+        return
+    if len(argv) == 4 and argv[1:3] == ["kill", "--signal=SIGKILL"] and argv[3] in owned_units:
+        return
+    raise RuntimeError("fixture refused a systemctl operation outside its manager checks and unique units")
 
 
 def _command(argv: list[str], *, timeout: int = 30, check: bool = True) -> subprocess.CompletedProcess[str]:
-    if not argv or argv[0] != SYSTEMCTL:
-        raise RuntimeError("fixture refused a non-systemctl command")
+    _validate_systemctl_argv(argv, _OWNED_FIXTURE_UNITS)
     result = subprocess.run(
         argv,
         stdin=subprocess.DEVNULL,
@@ -82,23 +132,29 @@ def _command(argv: list[str], *, timeout: int = 30, check: bool = True) -> subpr
 
 
 def _require_isolated_runner() -> str:
+    global SYSTEMD_MANAGER_STATE
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("systemd fixture only runs on a GitHub-hosted Actions VM")
     if os.geteuid() != 0:
         raise RuntimeError("systemd fixture requires root only inside its disposable hosted VM")
     if not Path("/run/systemd/system").is_dir() or not Path(SYSTEMCTL).is_file():
         raise RuntimeError("GitHub-hosted VM has no systemd manager; no fixture was installed")
-    deadline = time.monotonic() + 30
-    manager_state = "unknown"
-    while time.monotonic() < deadline:
-        manager = _command([SYSTEMCTL, "is-system-running"], timeout=10, check=False)
-        manager_state = manager.stdout.strip()
-        if manager_state != "starting":
-            break
-        time.sleep(0.5)
-    if manager_state not in {"running", "degraded"}:
-        safe_state = manager_state if manager_state in {"offline", "starting", "maintenance", "stopping"} else "unknown"
-        raise RuntimeError(f"GitHub-hosted systemd manager is unavailable (state={safe_state})")
+    try:
+        pid1_comm = Path("/proc/1/comm").read_text(encoding="ascii").strip()
+        pid1_executable = Path("/proc/1/exe").resolve(strict=True).name
+    except OSError as exc:
+        raise RuntimeError("GitHub-hosted VM PID 1 identity could not be verified") from exc
+
+    state_result = _command([SYSTEMCTL, "is-system-running"], timeout=10, check=False)
+    manager_state = state_result.stdout.strip()
+    manager_probe = _command([SYSTEMCTL, "show", "--property=Version", "--value"], timeout=10, check=False)
+    _validate_systemd_readiness(
+        pid1_comm,
+        pid1_executable,
+        manager_state,
+        manager_probe.returncode == 0 and bool(manager_probe.stdout.strip()),
+    )
+    SYSTEMD_MANAGER_STATE = manager_state
     owner_name = os.environ.get("SUDO_USER", "")
     try:
         owner = pwd.getpwnam(owner_name)
@@ -107,6 +163,57 @@ def _require_isolated_runner() -> str:
     if owner.pw_uid == 0:
         raise RuntimeError("fixture service user must be unprivileged")
     return owner.pw_name
+
+
+def _fixture_diagnostics(units: dict[str, str], root: Path, token: str) -> dict[str, dict[str, Any]]:
+    """Read state and bounded logs only for this run's randomly named units."""
+    diagnostics: dict[str, dict[str, Any]] = {}
+    for role, unit in units.items():
+        if unit not in _OWNED_FIXTURE_UNITS:
+            raise RuntimeError("fixture diagnostics refused a unit it does not own")
+        state = _command(
+            [SYSTEMCTL, "show", f"--property={UNIT_SHOW_PROPERTIES}", unit],
+            timeout=10,
+            check=False,
+        ).stdout.strip()
+        logs = ""
+        if Path(JOURNALCTL).is_file():
+            result = subprocess.run(
+                [JOURNALCTL, "--no-pager", "--output=cat", "--lines=20", "--unit", f"{unit}.service"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                close_fds=True,
+            )
+            logs = result.stdout
+        safe_logs = logs.replace(token, "[REDACTED]").replace(str(root), "<FIXTURE_ROOT>")
+        safe_logs = "\n".join(line[:300] for line in safe_logs.splitlines()[-20:])[:4000]
+        diagnostics[role] = {"unit": unit, "state": state[:1200], "recent_fixture_logs": safe_logs}
+    return diagnostics
+
+
+def _require_candidate_ci_job() -> None:
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+    try:
+        text = workflow.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError("fixed repository CI workflow could not be checked for package-candidate") from exc
+    if not _has_package_candidate_job(text):
+        raise RuntimeError("acceptance blocked: fixed CI workflow is missing the required package-candidate job")
+
+
+def _wait_for_fixture_units(units: dict[str, str], is_active, timeout: float) -> bool:
+    if not units:
+        return False
+    deadline = time.monotonic() + timeout
+    while True:
+        if all(is_active(unit) for unit in units.values()):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(0.25, max(deadline - time.monotonic(), 0)))
 
 
 def _write_atomic(path: Path, payload: bytes, *, mode: int = 0o600) -> None:
@@ -423,9 +530,10 @@ class _SystemdFixtureTarget:
 
     def _service(self, action: str, role: str) -> None:
         unit = self.units[role]
-        result = _command([SYSTEMCTL, action, unit], timeout=30, check=action != "stop")
+        result = _command([SYSTEMCTL, action, unit], timeout=30, check=False)
         if action == "start" and result.returncode:
-            raise RuntimeError(f"fixture unit failed to start: {role}")
+            details = _fixture_diagnostics(self.units, self.root, self.token)
+            raise RuntimeError(f"fixture unit start command failed: {json.dumps(details, sort_keys=True)}")
         self.events.append(f"{action}:{role}")
 
     def stop_services(self) -> None:
@@ -512,7 +620,10 @@ class _SystemdFixtureTarget:
     def start_services(self) -> None:
         for role in ("worker", "supervisor", "api"):
             self._service("start", role)
-        self._wait_authenticated_health()
+        if _wait_for_fixture_units(self.units, self.active, UNIT_START_TIMEOUT_SECONDS):
+            return
+        details = _fixture_diagnostics(self.units, self.root, self.token)
+        raise RuntimeError(f"fixture units did not all become active: {json.dumps(details, sort_keys=True)}")
 
     def _wait_authenticated_health(self) -> tuple[bool, bool]:
         deadline = time.monotonic() + HEALTH_TIMEOUT_SECONDS
@@ -618,6 +729,17 @@ def _install_units(
         unit_path = Path("/run/systemd/system") / f"{unit}.service"
         if unit_path.exists() or unit_path.is_symlink():
             raise RuntimeError("unique fixture unit unexpectedly already exists")
+        loaded = _command(
+            [SYSTEMCTL, "show", f"--property={UNIT_SHOW_PROPERTIES}", unit],
+            timeout=10,
+            check=False,
+        )
+        load_state = next(
+            (line.partition("=")[2] for line in loaded.stdout.splitlines() if line.startswith("LoadState=")),
+            "unknown",
+        )
+        if loaded.returncode != 0 or load_state != "not-found":
+            raise RuntimeError("generated fixture unit name is already present in the system manager")
         if role == "api":
             exec_args = f"{current}/.venv/bin/python {script} --fixture-role api --state {root}/state --current {current} --port {port}"
         else:
@@ -828,6 +950,8 @@ def _main() -> None:
     run_suffix = f"{run_id}-{run_attempt}-{uuid.uuid4().hex[:8]}"
     unit_prefix = f"jarvis-updater-fixture-{run_suffix}"
     units = {role: f"{unit_prefix}-{role}" for role in ("api", "supervisor", "worker")}
+    global _OWNED_FIXTURE_UNITS
+    _OWNED_FIXTURE_UNITS = set(units.values())
     root = Path(tempfile.mkdtemp(prefix="jarvis-updater-systemd-fixture-"))
     root.chmod(0o755)
     reader_group: str | None = None
@@ -893,15 +1017,10 @@ def _main() -> None:
         target.start_services()
         api_ok, mcp_ok = target._wait_authenticated_health()
         if not (api_ok and mcp_ok and all(target.active(unit) for unit in units.values())):
-            states = {
-                role: _command(
-                    [SYSTEMCTL, "show", "--property=ActiveState,SubState,Result,ExecMainStatus", unit],
-                    timeout=10,
-                    check=False,
-                ).stdout.strip()
-                for role, unit in units.items()
-            }
-            raise RuntimeError(f"initial synthetic systemd service health failed: {states}")
+            details = _fixture_diagnostics(units, root, token)
+            raise RuntimeError(
+                f"initial synthetic systemd service health failed: {json.dumps(details, sort_keys=True)}"
+            )
         _test_unauthenticated_ping_is_rejected(port)
 
         ledger = ReplayLedger(root / "approval-state", owner_uid=0)
@@ -916,7 +1035,10 @@ def _main() -> None:
         good_release = verifier.verify(good_stage)
         good_result = adapter.apply(good_stage)
         if good_result.status != "succeeded" or target.current_release != good_release.commit:
-            raise AssertionError(f"healthy systemd fixture cutover failed: {good_result.status}")
+            details = _fixture_diagnostics(units, root, token)
+            raise AssertionError(
+                f"healthy systemd fixture cutover failed: {good_result.status}; {json.dumps(details, sort_keys=True)}"
+            )
         if _read_fixture_value(target.paths.database) != "good-candidate":
             raise AssertionError("successful cutover did not preserve the migrated fixture value")
         if not all(target.active(unit) for unit in units.values()):
@@ -929,7 +1051,11 @@ def _main() -> None:
         bad_release = verifier.verify(bad_stage)
         bad_result = adapter.apply(bad_stage)
         if bad_result.status != "rolled_back" or target.current_release != before_failed_apply:
-            raise AssertionError(f"failed health gate did not roll back fixture release: {bad_result.status}")
+            details = _fixture_diagnostics(units, root, token)
+            raise AssertionError(
+                f"failed health gate did not roll back fixture release: {bad_result.status}; "
+                f"{json.dumps(details, sort_keys=True)}"
+            )
         if _read_fixture_value(target.paths.database) != before_value:
             raise AssertionError("failed health gate did not restore the disposable SQLite snapshot")
         if (
@@ -942,28 +1068,34 @@ def _main() -> None:
         if not any(event.startswith(f"switch:{bad_release.commit}") for event in target.events):
             raise AssertionError("failure scenario never cut over to the bad candidate")
         _verify_outbox_access(target, reader_group)
-        print(
-            json.dumps(
-                {
-                    "result": "passed",
-                    "runner_environment": os.environ["RUNNER_ENVIRONMENT"],
-                    "systemd": "running",
-                    "units": sorted(units.values()),
-                    "loopback_only": True,
-                    "authenticated_mcp": True,
-                    "offline_wheel_install": True,
-                    "success_cutover": good_result.status,
-                    "failed_cutover": bad_result.status,
-                    "db_key_config_restored": True,
-                    "outbox_reader_group": reader_group,
-                    "outbox_read_allowed_to_group": True,
-                    "outbox_read_denied_to_worker": True,
-                    "native_runtime_fence": False,
-                    "production_apply": False,
-                },
-                sort_keys=True,
-            )
-        )
+        report = {
+            "result": "passed",
+            "runner_environment": os.environ["RUNNER_ENVIRONMENT"],
+            "pid1": "systemd",
+            "systemd_manager_state": SYSTEMD_MANAGER_STATE,
+            "unit_operations_scoped_to_fixture": True,
+            "units": sorted(units.values()),
+            "loopback_only": True,
+            "authenticated_mcp": True,
+            "offline_wheel_install": True,
+            "success_cutover": good_result.status,
+            "failed_cutover": bad_result.status,
+            "db_key_config_restored": True,
+            "outbox_reader_group": reader_group,
+            "outbox_read_allowed_to_group": True,
+            "outbox_read_denied_to_worker": True,
+            "native_runtime_fence": False,
+            "production_apply": False,
+        }
+        try:
+            _require_candidate_ci_job()
+        except RuntimeError:
+            report["result"] = "blocked"
+            report["ci_package_candidate"] = False
+            print(json.dumps(report, sort_keys=True))
+            raise
+        report["ci_package_candidate"] = True
+        print(json.dumps(report, sort_keys=True))
     finally:
         active_units: list[str] = []
         for unit_path in installed_units:

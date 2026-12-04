@@ -4,11 +4,22 @@ The separate `Updater disposable systemd fixture` Actions workflow uses
 `ubuntu-24.04`, a fresh GitHub-hosted VM, and read-only repository permissions.
 It does not inherit the checkout token, use repository secrets, or contact a
 private CI API. The script exits before setup unless `RUNNER_ENVIRONMENT` is
-`github-hosted`, the system manager is running, and the process is root inside
-that VM.
+`github-hosted`, PID 1 is systemd, the manager API answers, and the process is
+root inside that VM.
 
-The run creates three unique `jarvis-updater-fixture-<run>-<attempt>-<nonce>-*`
-units under `/run/systemd/system`, a disposable outbox-reader group, temporary
+The run verifies `/proc/1/comm` and `/proc/1/exe` are systemd and confirms the
+manager API answers, separately from checking system state (`running`,
+`degraded`, or `starting`). It only issues unit operations for the exact three
+unique `jarvis-updater-fixture-<run>-<attempt>-<nonce>-*` names it generated;
+it refuses a pre-existing unit file or manager entry. Manager-wide operations
+are limited to read-only readiness probes and `daemon-reload`. It then waits at
+most 30 seconds for those own units to become active and 20 seconds for the
+authenticated loopback MCP check. On timeout it records only state and bounded
+recent journal output for those fixture units, with the synthetic token and
+temporary root redacted. Unmanaged unit names are never passed to start, stop,
+kill, or reset-failed.
+
+After readiness, the run creates a disposable outbox-reader group, temporary
 release/staging/SQLite/key/config/outbox directories, one ephemeral Ed25519
 keypair, and a loopback-only HTTP/MCP fixture with an ephemeral bearer value.
 It installs synthetic wheels via `pip --no-index`, checks authenticated health,
@@ -29,13 +40,18 @@ all sockets to `127.0.0.1`, and use the same synthetic test inputs; do not use
 panel credentials or production paths. If those conditions cannot be
 established, leave the systemd cutover unverified and apply disabled.
 
-Observed at PR #15 head `61c741cf29ea55899f58830db65a37b8362c0643`, hosted run
-`47417107215`: `systemctl is-system-running` remained `starting` through the
-bounded 30-second readiness check. The fixture exited before creating units,
-groups, or target files. A previous attempt reached fixture startup but its
-loopback API did not become reachable, so the successful and rollback cutovers
-remain unverified on this runner. Do not treat this workflow as a passing
-systemd acceptance check until a later exact-head run proves both outcomes.
+Observed before this readiness split: hosted run `47417107215` reported
+`starting` for the manager and exited before creating units. An earlier attempt
+reached the unauthenticated loopback check, which failed with
+`ConnectionRefusedError`; it had no per-unit state or journal diagnostics. The
+old fixture created a venv without the workflow's `cryptography` dependency,
+which could make the fixture process exit before binding the API. The venv now
+inherits the setup-python environment where the workflow installs `cryptography`
+and the synthetic wheel. The bounded retry also records state and recent journal
+output for only the exact fixture units, and it checks that the CI workflow
+contains the mandatory `package-candidate` job before it can report PASS. Do not
+claim either cutover or rollback acceptance unless the exact run reports all
+gates passed.
 
 This harness proves the adapter's ordering against synthetic systemd services
 and a fixture fence. It does not exercise the application maintenance sidecar

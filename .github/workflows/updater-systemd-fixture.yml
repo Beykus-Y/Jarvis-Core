@@ -18,7 +18,8 @@ concurrency:
 jobs:
   systemd-fixture:
     # GitHub-hosted standard runners are fresh VMs; ubuntu-24.04 is not the
-    # shared-container ubuntu-slim runner. The script fails closed otherwise.
+    # shared-container ubuntu-slim runner. The script verifies PID 1 and a
+    # responding manager, then controls only its own nonce-named fixture units.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
