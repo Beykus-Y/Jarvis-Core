@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import shutil
 import socket
 import sqlite3
@@ -666,12 +667,26 @@ asyncio.run(main())
                 "TimeoutError:",
                 "ConnectionError:",
             )
-            diagnostic = next(
+            safe_line = next(
                 (line.strip() for line in result.stderr.splitlines() if line.strip().startswith(allowed_prefixes)),
-                "probe-child-failed-without-allowlisted-diagnostic",
+                None,
             )
-            if len(diagnostic) > 160:
-                diagnostic = diagnostic[:160]
+            if safe_line is not None:
+                diagnostic = safe_line[:160]
+            else:
+                exception_type = next(
+                    (
+                        match.group(1)
+                        for line in reversed(result.stderr.splitlines())
+                        if (match := re.match(r"^([A-Za-z_][A-Za-z0-9_.]*)(?::|$)", line.strip()))
+                    ),
+                    None,
+                )
+                diagnostic = (
+                    f"exception-class={exception_type}"
+                    if exception_type
+                    else "probe-child-failed-without-allowlisted-diagnostic"
+                )
             raise RuntimeError(
                 f"installed-release OAuth/MCP probe failed; exit={result.returncode}; diagnostic={diagnostic}"
             )
