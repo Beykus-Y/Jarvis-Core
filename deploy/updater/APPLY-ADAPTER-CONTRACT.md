@@ -1,95 +1,77 @@
 # Fixed-target apply adapter contract
 
-`apply_adapter.py` is an integrable operator component. It is not imported by
-the MCP server or worker, has no CLI, and is disabled unless both the adapter
-feature gate and a root-owned disposable-target marker pass. Its system target
-uses only the paths and three system units compiled into the module. It accepts
-only a locally staged ID; it has no caller-supplied command, URL, target path,
-service name, or shell string. The public verification path remains dry-run.
+`deploy/updater/update_runner.py` is the independent local CLI. Normal use only
+verifies a staged release; `--apply <stage-id>` requires root and a strict
+owner-managed config at `/etc/jarvis-core-updater/operator.json`. The config
+pins one SHA and artifact digest and must match compiled verification paths,
+target paths, and three service unit names. It is root-owned, regular, single
+link, mode `0400`, and is never written by MCP or the updater. A separate
+root-owned `0400` maintenance token file supplies only the pre-provisioned
+`jarvis.read` and `jarvis.maintenance` scopes. No token provisioning or OAuth
+change is performed by this code.
 
-## Required order
+The public MCP surface has read-only `get_maintenance_status` and the explicit
+operator scope for begin/resume; it has no apply, download, shell, unit, or
+arbitrary path tool. The local apply CLI accepts only a stage ID. It does not
+accept a URL, command, service name, target path, or GitHub run ID from caller.
 
-1. Acquire the persistent updater apply lock. Verify the owner-signed,
-   non-expired one-time ticket, exact release SHA and digest, and the exact
-   successful CI run/jobs through `ReleaseVerifier`; consume the ticket in the
-   external replay ledger.
-2. Read a known normal maintenance generation. Request the server-side drain
-   with a bounded timeout. Require a newer generation with `health_only`,
-   `active_tasks_known=true`, `active=0`, and `accepting_work=false`. A timeout
-   or unknown response does not signal or stop active tasks.
-3. Stop the fixed worker, supervisor, and MCP service units. Back up SQLite
-   through SQLite's backup API plus the encryption key and service config;
-   verify snapshot integrity, preserve owner/mode, hash every file, and write
-   metadata outside the database. Install only an offline signed `.tar.zst`
-   `release/` tree, rechecking the artifact digest at install time. Files and
-   directories become read-only before the atomic release symlink switch.
-4. Start the fixed units and check SQLite integrity, system manager state,
-   service activity, and authenticated loopback MCP `ping`/server-info while
-   the same fence generation remains closed. Commit is recorded only after a
-   confirmed fence resume with a newer normal generation.
-5. On a known, non-degraded health failure, re-read the exact closed fence
-   before switching back and again immediately before restoring the database.
-   Any unknown/lost/changed fence, any attempted resume, or degraded state
-   becomes `manual_recovery`; it never triggers automatic database restore.
-   Terminal outcome and progress are written outside the rollback database.
+## Required transaction order
 
-The terminal outbox is provisioned as `root:jarvis-control` mode `0750`; each
-immutable result is atomically published as `root:jarvis-control` mode `0440`.
-The writer resolves that group from the local system group database, rejects a
-missing group or any overlap with the isolated `jarvis-exec` account, and
-checks the outbox directory before draining. It never accepts a GID from MCP,
-the signed release, or a command-line caller. If the group or directory
-ownership/mode is unavailable, preflight fails closed. `jarvis-control` must
-contain only the approved local reader, never the worker UID.
+1. Load and revalidate the same owner config. Require root and the fixed system
+   target. Verify the owner-pinned commit and tar digest, owner signature,
+   non-expired one-time ticket, and live successful exact CI run/jobs through
+   `ReleaseVerifier`; consume the approval ID in the external replay ledger.
+2. Read a known normal maintenance generation, request bounded drain, and
+   require `health_only`, same observed generation, known `active=0`, and
+   `accepting_work=false`. Unknown evidence, timeout, or nonzero activity means
+   do not stop any service.
+3. Stop only the three fixed services in order and wait for each `inactive`
+   with PID zero. Back up SQLite via SQLite's backup API plus the key and
+   service config, validate snapshots and metadata, install the offline
+   `release/` tar.zst while rechecking its digest, then atomically switch the
+   fixed symlink.
+4. Restart only the fixed services. Require DB integrity, systemd/unit health,
+   authenticated loopback MCP ping/server info, and the same held fence.
+   Resume requires a newer normal generation; terminal outcome is written to
+   the fixed durable outbox and imported by runtime after it is live.
+5. On known health failure, confirm the same fence again before switching to
+   the previous release and immediately before restoring SQLite/key/config.
+   Any unknown/lost/changed fence or degraded state produces
+   `manual_recovery`; do not restore the database automatically.
 
-The terminal outcome can be imported by the separate idempotent Event bridge
-after MCP is back. This module does not perform that import or dispatch events.
+`FixedSystemdControl` accepts only compiled service names and verifies the
+reviewed `ExecStart`, `WorkingDirectory`, user, and `EnvironmentFile` against
+the installed `/opt/jarvis-core-current` release. It rejects systemd drop-ins
+and `Exec*` command hooks. The expected command lines match the examples in
+`deploy/systemd/*.service.example`; those files are examples, not auto-installed
+units.
 
-## Integration blockers
+## What is implemented and what remains unverified
 
-The current checkout does not contain the shared maintenance fence contract
-from the separate maintenance PR. Do not enable the adapter until it is
-integrated and reviewed with its separate `jarvis.maintenance` owner scope,
-health-only SQLite mode, generation sidecar, active-task count, and writer
-shutdown guarantees. The three fixed unit names, paths, installed bundle
-layout, key/config ownership, local token source, MCP protocol headers, and
-health checks also need confirmation against a disposable host.
+The runtime maintenance fence, explicit `jarvis.maintenance` scope,
+health-only transition, out-of-database generation state, native
+`update.terminal` import, and fixed updater apply state machine are present in
+this stack. The current official offline package candidate includes the
+application venv, runtime tree, and wheelhouse, but not a separate independent
+updater installation. An owner still needs to install the reviewed updater
+source and its pinned runtime manually before the first apply. That manual
+bootstrap has not been tested.
 
-The adapter does not run a separate migration executable. `Database` currently
-migrates when the application opens the database, so the future fence
-integration must prove that startup migrations are allowed and safely isolated
-under `health_only`, and that health checks cannot reopen writers. Until that
-is tested on the disposable target, a restart that encounters a schema change
-is an integration blocker; the adapter must not be enabled.
+The successful GitHub-hosted `Updater disposable systemd fixture` run is
+synthetic: it generates fixture wheels and signatures, uses a fixture CI
+client/fence, and launches `deploy.updater.systemd_fixture` roles from the
+checkout. It does not install the official candidate into the three fixed
+system services. The standard CI workflow downloads its artifact only within
+that same run; the separate systemd workflow has `contents: read` and no
+Actions-read permission for a previously completed run's artifact. This draft
+does not expand that permission. The Cloud workspace also has no systemd
+manager. Therefore no claim is made that all three real `ExecStart`s launched
+from the installed official release, or that the trusted operator entrypoint
+completed a hosted systemd happy-path/rollback with that artifact.
 
-This Cloud environment has no running system manager (`/run/systemd/system`
-is absent and `systemctl is-system-running` reports `offline`), and the process
-is not root. Therefore no actual service stop/start, privileged target
-preflight, trusted token use, or systemd-backed apply was run. Tests cover the
-transaction model and filesystem operations on temporary files only. Before
-any apply-capable integration can be considered, test on a disposable
-root-owned VM with actual systemd and exactly these three units; use temporary
-SQLite/key/config files, a loopback MCP server with a trusted ephemeral
-maintenance capability, and an explicit root-owned disposable marker. Prove
-drain timeout preserves running tasks, happy health/resume, known-health
-rollback, and lost-fence manual recovery. This is a test prerequisite, not a
-recommendation to run on the panel host.
-
-The `package-candidate` job now builds an unsigned `.tar.zst` application tree
-for its documented Ubuntu 24.04 x86_64 / CPython 3.12 fixture target and tests
-offline dependency installation from a hashed wheelhouse. The target has not
-been confirmed against the panel host; its runtime wrappers require CPython
-3.12 available as `python3.12` in `PATH`. This candidate bundle is not a signed
-release, and its `conclusion=unknown` evidence is not sufficient for
-`ReleaseVerifier`. Operational apply remains unexposed and disabled until an
-owner-signed final manifest/ticket and the actual host compatibility and
-systemd integration checks are complete.
-
-The independent workflow `Updater disposable systemd fixture` is a synthetic
-hosted-runner integration test. It creates uniquely named units in `/run`, a
-temporary local group, test-only Ed25519 approvals, offline wheels, and a
-loopback-only authenticated MCP fixture. It runs the existing `ApplyAdapter`
-state machine against those synthetic services; its fence is a temporary
-fixture sidecar, not the application maintenance service. It never addresses
-the three fixed production unit names or production paths. Passing this test
-does not verify the application runtime's fence or enable apply.
+Before calling bootstrap/apply ready, an owner-authorized disposable Ubuntu
+24.04 x86_64 / CPython 3.12 runner must run the owner-installed updater against
+one official completed CI artifact, confirm the actual unit source paths,
+exercise successful health/resume and forced health rollback against a
+temporary SQLite/key/config set, and prove unknown fence fails closed. No
+production or panel host changes are part of this draft.

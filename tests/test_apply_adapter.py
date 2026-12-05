@@ -176,6 +176,22 @@ def test_fixture_transaction_succeeds_only_after_health_and_resume():
     assert ledger.consumed[0][0] == FixtureRelease.approval_id
 
 
+def test_explicit_owner_authorization_uses_same_transaction_and_fence():
+    target = FixtureTarget()
+    adapter = apply.ApplyAdapter(
+        FixtureVerifier(),
+        FixtureLedger(),
+        target,
+        enabled=True,
+        operator_authorized=True,
+    )
+
+    result = adapter.apply("stage-1")
+
+    assert result.status == "succeeded"
+    assert target.calls.index("health") < target.calls.index("resume")
+
+
 def test_known_health_failure_rolls_back_only_while_fence_is_closed():
     target = FixtureTarget(fail_candidate_health=True)
     adapter = apply.ApplyAdapter(
@@ -280,6 +296,20 @@ def test_fixed_systemd_stop_times_out_while_main_process_is_alive(monkeypatch):
 
     assert calls[0] == ("stop", apply.STOP_ORDER[0])
     assert all(call[:2] != ("stop", apply.STOP_ORDER[1]) for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("unit", "path"),
+    [
+        ("jarvis-core.service", "deploy/systemd/jarvis-core.service.example"),
+        ("jarvis-core-supervisor.service", "deploy/systemd/jarvis-core-supervisor.service.example"),
+        ("jarvis-core-worker.service", "deploy/systemd/jarvis-core-worker.service.example"),
+    ],
+)
+def test_fixed_service_examples_execute_the_installed_release(unit, path):
+    text = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8")
+    assert apply.validate_fixed_unit_text(unit, text)
+    assert not apply.validate_fixed_unit_text(unit, text + "\nExecStartPre=/bin/true\n")
 
 
 def test_lost_fence_evidence_forbids_database_rollback():
@@ -399,6 +429,21 @@ def test_fixed_local_maintenance_pins_scopes_and_refuses_unapproved_tool():
         client._call("start_arbitrary_service")
     assert token_source.scopes is None
     assert client.timeout_seconds == 10
+
+
+def test_owner_token_file_is_scoped_root_owned_fixture_only(tmp_path):
+    token_path = tmp_path / "maintenance-token"
+    token_path.write_text("fixture-only-token\n", encoding="ascii")
+    token_path.chmod(0o400)
+    source = apply.FileMaintenanceTokenSource(token_path, owner_uid=os.getuid())
+
+    assert source.get_access_token(scopes=("jarvis.read", "jarvis.maintenance")) == "fixture-only-token"
+    with pytest.raises(apply.UpdateVerificationError, match="unapproved scope"):
+        source.get_access_token(scopes=("jarvis.read", "jarvis.write"))
+
+    token_path.chmod(0o600)
+    with pytest.raises(apply.UpdateVerificationError, match="read-only"):
+        source.get_access_token(scopes=("jarvis.read", "jarvis.maintenance"))
 
 
 def test_fixed_target_apply_lock_rejects_a_second_process_on_temp_root(tmp_path, monkeypatch):

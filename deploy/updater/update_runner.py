@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Offline verification for locally staged Jarvis Core releases.
+"""Offline verification and owner-invoked fixed-target update entry point.
 
-The shipped CLI deliberately has no apply, download, shell, or service-control
-operation. Apply coordination exists only as an injectable fake-target model for
-tests until the host's durable write fence and maintenance health contract exist.
+The normal invocation only verifies a local stage. ``--apply`` is a separate,
+root-only manual operation gated by a root-owned fixed-layout owner config,
+one-time signed approval, live Actions verification, and a confirmed maintenance
+fence. No MCP tool or arbitrary command/service/path is exposed.
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ class UpdateVerificationError(ValueError):
 
 
 class UpdateApplyDisabled(RuntimeError):
-    """Raised because no production maintenance fence is currently supported."""
+    """Raised when the fixed owner gates or observed maintenance fence fail."""
 
 
 @dataclass(frozen=True)
@@ -1007,46 +1008,105 @@ def _cli_paths() -> RunnerPaths:
     )
 
 
+class _PinnedReleaseVerifier:
+    """Bind every verification pass to the owner's exact SHA and bundle digest."""
+
+    def __init__(self, verifier: ReleaseVerifier, *, commit: str, artifact_sha256: str) -> None:
+        self.verifier = verifier
+        self.commit = commit
+        self.artifact_sha256 = artifact_sha256
+
+    def verify(self, stage_id: str) -> VerifiedRelease:
+        release = self.verifier.verify(stage_id)
+        if release.commit != self.commit or release.artifact_sha256 != self.artifact_sha256:
+            raise UpdateVerificationError("verified stage does not match the owner-pinned candidate")
+        return release
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify a locally staged, owner-signed Jarvis Core release.")
+    parser = argparse.ArgumentParser(description="Verify or owner-apply a locally staged Jarvis Core release.")
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="apply the one candidate pinned in the root-owned operator config (root only)",
+    )
     parser.add_argument("stage_id", help="local staged release identifier")
     args = parser.parse_args(argv)
     try:
-        verified = ReleaseVerifier(_cli_paths()).verify(args.stage_id)
-    except UpdateVerificationError as exc:
+        if not args.apply:
+            verified = ReleaseVerifier(_cli_paths()).verify(args.stage_id)
+            print(
+                json.dumps(
+                    {
+                        "status": "verified_dry_run",
+                        "apply_enabled": False,
+                        "commit": verified.commit,
+                        "artifact": verified.artifact_id,
+                        "artifact_sha256": verified.artifact_sha256,
+                        "approval_id": verified.approval_id,
+                        "approval_expires_at": verified.approval_expires_at,
+                        "ci": _ci_summary(verified.ci_run),
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 0
+        if os.geteuid() != 0:
+            raise UpdateApplyDisabled("owner apply entry point requires root")
+
+        from .apply_adapter import ApplyAdapter, FileMaintenanceTokenSource, FixedSystemApplyTarget
+        from .operator_config import load_owner_apply_config
+
+        config = load_owner_apply_config()
+        paths = _cli_paths()
+        verifier = _PinnedReleaseVerifier(
+            ReleaseVerifier(paths),
+            commit=config.commit,
+            artifact_sha256=config.artifact_sha256,
+        )
+        target = FixedSystemApplyTarget(FileMaintenanceTokenSource(), operator_config=config)
+        adapter = ApplyAdapter(
+            verifier,
+            ReplayLedger(paths.approval_state_root, owner_uid=0),
+            target,
+            enabled=config.enabled,
+            operator_authorized=True,
+        )
+        result = adapter.apply(args.stage_id)
+        print(
+            json.dumps(
+                {
+                    "status": result.status,
+                    "commit": result.commit,
+                    "rollback": result.rollback,
+                    "reason": result.reason,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0 if result.status in {"succeeded", "rolled_back"} else 3
+    except (UpdateVerificationError, UpdateApplyDisabled, OSError) as exc:
         print(json.dumps({"status": "rejected", "reason": str(exc)}), file=sys.stderr)
         return 2
-    print(
-        json.dumps(
+
+
+def _ci_summary(run: CIRun) -> dict[str, Any]:
+    return {
+        "repository": run.repository,
+        "workflow": run.workflow_name,
+        "run_id": run.run_id,
+        "attempt": run.attempt,
+        "head_sha": run.head_sha,
+        "conclusion": run.conclusion,
+        "required_jobs": [
             {
-                "status": "verified_dry_run",
-                "apply_enabled": False,
-                "commit": verified.commit,
-                "artifact": verified.artifact_id,
-                "artifact_sha256": verified.artifact_sha256,
-                "approval_id": verified.approval_id,
-                "approval_expires_at": verified.approval_expires_at,
-                "ci": {
-                    "repository": verified.ci_run.repository,
-                    "workflow": verified.ci_run.workflow_name,
-                    "run_id": verified.ci_run.run_id,
-                    "attempt": verified.ci_run.attempt,
-                    "head_sha": verified.ci_run.head_sha,
-                    "conclusion": verified.ci_run.conclusion,
-                    "required_jobs": [
-                        {
-                            "name": name,
-                            "status": next(job.status for job in verified.ci_run.jobs if job.name == name),
-                            "conclusion": next(job.conclusion for job in verified.ci_run.jobs if job.name == name),
-                        }
-                        for name in sorted(REQUIRED_CI_JOBS)
-                    ],
-                },
-            },
-            sort_keys=True,
-        )
-    )
-    return 0
+                "name": name,
+                "status": next(job.status for job in run.jobs if job.name == name),
+                "conclusion": next(job.conclusion for job in run.jobs if job.name == name),
+            }
+            for name in sorted(REQUIRED_CI_JOBS | {REQUIRED_BUNDLE_CI_JOB})
+        ],
+    }
 
 
 if __name__ == "__main__":

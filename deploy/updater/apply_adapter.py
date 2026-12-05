@@ -1,10 +1,10 @@
-"""Disabled-by-default, fixed-target operator apply adapter.
+"""Fixed-target local operator apply adapter.
 
-The adapter has no CLI and accepts only a staged release id. A caller must
-explicitly enable it, verify a disposable systemd target, and provide a trusted
-in-memory token source for the separate ``jarvis.maintenance`` scope. The
-production target is fixed in this module; tests inject only disposable paths
-and service-control doubles.
+The adapter accepts only a staged release id. The shipped MCP server does not
+expose it. The independent root-only CLI requires the owner-managed fixed
+configuration, a one-time signed ticket, live Actions verification, and a
+trusted local ``jarvis.maintenance`` token source. Tests inject disposable
+paths and service-control doubles.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
+from .operator_config import OPERATOR_CONFIG, OwnerApplyConfig, verify_current_owner_config
 from .update_event_bridge import DurableOutcomeOutbox, TerminalOutcome
 from .update_runner import (
     APPROVAL_ID_RE,
@@ -63,6 +64,49 @@ DEFAULT_DRAIN_SECONDS = 300
 STOP_WAIT_SECONDS = 20
 STOP_POLL_SECONDS = 0.05
 APPROVED_OUTBOX_GROUP = "jarvis-control"
+EXPECTED_UNIT_COMMANDS = {
+    "jarvis-core.service": (
+        "/opt/jarvis-core-current/.venv/bin/jarvis-core serve --host 127.0.0.1 --port 8765",
+        "/opt/jarvis-core-current",
+        "jarvis-core",
+        "/etc/jarvis-core/jarvis.env",
+    ),
+    "jarvis-core-supervisor.service": (
+        "/opt/jarvis-core-current/.venv/bin/jarvis-core supervisor --data-dir /var/lib/jarvis-core",
+        "/opt/jarvis-core-current",
+        "jarvis-core",
+        "/etc/jarvis-core/jarvis.env",
+    ),
+    "jarvis-core-worker.service": (
+        "/opt/jarvis-core-current/.venv/bin/jarvis-core agent-worker --worker-root /var/lib/jarvis-worker",
+        "/opt/jarvis-core-current",
+        "jarvis-exec",
+        "/etc/jarvis-worker/worker.env",
+    ),
+}
+UNIT_COMMAND_HOOKS = {"ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost"}
+
+
+def validate_fixed_unit_text(unit: str, text: str) -> bool:
+    """Accept only the reviewed installed-release command for a fixed service."""
+    expected = EXPECTED_UNIT_COMMANDS.get(unit)
+    if expected is None or len(text) > 64 * 1024:
+        return False
+    directives: dict[str, list[str]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")) or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        directives.setdefault(key, []).append(value.strip())
+    exec_start, working_directory, service_user, environment_file = expected
+    return (
+        all(key not in directives for key in UNIT_COMMAND_HOOKS)
+        and directives.get("ExecStart") == [exec_start]
+        and directives.get("WorkingDirectory") == [working_directory]
+        and directives.get("User") == [service_user]
+        and directives.get("EnvironmentFile") == [environment_file]
+    )
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -168,6 +212,39 @@ class ApplyHealth:
 
 class MaintenanceTokenSource(Protocol):
     def get_access_token(self, *, scopes: tuple[str, ...]) -> str: ...
+
+
+class FileMaintenanceTokenSource:
+    """Read an owner-provisioned loopback maintenance token without logging it."""
+
+    TOKEN_PATH = Path("/etc/jarvis-core-updater/maintenance-token")
+    REQUIRED_SCOPES = ("jarvis.read", "jarvis.maintenance")
+
+    def __init__(self, path: Path = TOKEN_PATH, *, owner_uid: int = 0) -> None:
+        self.path = path
+        self.owner_uid = owner_uid
+
+    def get_access_token(self, *, scopes: tuple[str, ...]) -> str:
+        from .update_runner import _check_directory_chain, _read_regular
+
+        if scopes != self.REQUIRED_SCOPES:
+            raise UpdateVerificationError("maintenance token requested with an unapproved scope set")
+        _check_directory_chain(self.path.parent, owner_uid=self.owner_uid)
+        raw = _read_regular(
+            self.path,
+            owner_uid=self.owner_uid,
+            max_bytes=8192,
+            required_mode=0o400,
+        )
+        try:
+            token = raw.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise UpdateVerificationError("maintenance token file is not valid ASCII") from exc
+        if token.endswith("\n"):
+            token = token[:-1]
+        if not token or "\n" in token or "\r" in token:
+            raise UpdateVerificationError("maintenance token file must contain one token")
+        return token
 
 
 class MaintenanceControl(Protocol):
@@ -394,15 +471,25 @@ class FixedSystemdControl:
             loaded = self._systemctl("show", unit, "--property=LoadState", "--value")
             if fragment != str(UNIT_DIRECTORY / unit) or loaded != "loaded":
                 raise UpdateApplyDisabled("a fixed Jarvis system service unit is not preconfigured")
+            drop_ins = self._systemctl("show", unit, "--property=DropInPaths", "--value")
+            if drop_ins:
+                raise UpdateApplyDisabled("fixed Jarvis services may not have unreviewed systemd drop-ins")
             unit_file = UNIT_DIRECTORY / unit
             info = unit_file.lstat()
             if (
                 stat.S_ISLNK(info.st_mode)
                 or not stat.S_ISREG(info.st_mode)
                 or info.st_uid != 0
+                or info.st_size > 64 * 1024
                 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
             ):
                 raise UpdateApplyDisabled("a fixed Jarvis unit file failed ownership checks")
+            try:
+                unit_text = unit_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise UpdateApplyDisabled("a fixed Jarvis unit file could not be inspected") from exc
+            if not validate_fixed_unit_text(unit, unit_text):
+                raise UpdateApplyDisabled("a fixed Jarvis unit does not launch the pinned installed release")
 
     def manager_running(self) -> bool:
         """Return a fresh system-manager health observation without side effects."""
@@ -839,14 +926,19 @@ class ApplyTarget(Protocol):
 
 
 class FixedSystemApplyTarget:
-    """Production-path target; construction alone never authorizes apply."""
+    """Owner-configured fixed-path target; construction alone never authorizes apply."""
 
     def __init__(
         self,
         token_source: MaintenanceTokenSource,
+        *,
+        operator_config: OwnerApplyConfig,
     ):
+        if operator_config.config_path != OPERATOR_CONFIG or operator_config.owner_uid != 0:
+            raise UpdateApplyDisabled("fixed system target requires the root-owned operator config")
         self.paths = TargetPaths.system()
         self.owner_uid = 0
+        self.operator_config = operator_config
         self.systemd = FixedSystemdControl()
         self.maintenance = FixedLocalMaintenanceControl(token_source)
         self.files = FixedTargetFilesystem(self.paths, owner_uid=self.owner_uid)
@@ -854,20 +946,11 @@ class FixedSystemApplyTarget:
     def preflight(self) -> None:
         if os.geteuid() != self.owner_uid:
             raise UpdateApplyDisabled("apply target requires its fixed trusted owner")
-        self.systemd.preflight()
-        marker = self.paths.disposable_root / "disposable-target.ok"
         try:
-            info = marker.lstat()
-        except OSError as exc:
-            raise UpdateApplyDisabled("disposable-target assertion is missing") from exc
-        if (
-            stat.S_ISLNK(info.st_mode)
-            or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != self.owner_uid
-            or stat.S_IMODE(info.st_mode) != 0o400
-            or marker.read_bytes() != b"JARVIS-DISPOSABLE-TARGET-V1\n"
-        ):
-            raise UpdateApplyDisabled("disposable-target assertion is invalid")
+            verify_current_owner_config(self.operator_config)
+        except UpdateVerificationError as exc:
+            raise UpdateApplyDisabled("owner apply authorization changed or failed validation") from exc
+        self.systemd.preflight()
         for directory in (
             self.paths.release_root,
             self.paths.current_link.parent,
@@ -877,7 +960,6 @@ class FixedSystemApplyTarget:
             self.paths.backup_root,
             self.paths.journal_root,
             self.paths.terminal_outbox,
-            self.paths.disposable_root,
         ):
             _check_fixed_directory_chain(directory, owner_uid=self.owner_uid)
         outbox_info = self.paths.terminal_outbox.lstat()
@@ -1054,13 +1136,14 @@ class ApplyAdapter:
         *,
         enabled: bool = False,
         disposable_target_confirmed: bool = False,
+        operator_authorized: bool = False,
         clock: Callable[[], datetime] | None = None,
     ):
         self.verifier = verifier
         self.replay_ledger = replay_ledger
         self.target = target
         self.enabled = enabled
-        self.disposable_target_confirmed = disposable_target_confirmed
+        self.explicitly_authorized = disposable_target_confirmed or operator_authorized
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     @staticmethod
@@ -1130,8 +1213,10 @@ class ApplyAdapter:
         return ApplyResult(status, release.commit, rollback, reason)
 
     def apply(self, stage_id: str) -> ApplyResult:
-        if not self.enabled or not self.disposable_target_confirmed:
-            raise UpdateApplyDisabled("operator apply is disabled without explicit disposable-target authorization")
+        if not self.enabled or not self.explicitly_authorized:
+            raise UpdateApplyDisabled(
+                "operator apply is disabled without explicit owner or disposable-fixture authorization"
+            )
         with self.target.apply_lock():
             return self._apply_locked(stage_id)
 
