@@ -52,6 +52,7 @@ def test_updater_identity_reads_only_fixed_current_install_and_keeps_lineage_sep
     release.mkdir(parents=True)
     current = tmp_path / "current"
     current.symlink_to(release, target_is_directory=True)
+    monkeypatch.setattr(installed_identity, "TRUSTED_INSTALL_OWNER_UID", os.getuid())
     _write(
         release / "updater-runtime.json",
         {
@@ -91,6 +92,7 @@ def test_old_or_missing_updater_version_is_explicitly_unknown(monkeypatch, tmp_p
     release.mkdir(parents=True)
     current = tmp_path / "current"
     current.symlink_to(release, target_is_directory=True)
+    monkeypatch.setattr(installed_identity, "TRUSTED_INSTALL_OWNER_UID", os.getuid())
     _write(
         release / "updater-runtime.json",
         {
