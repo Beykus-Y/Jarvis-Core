@@ -323,6 +323,8 @@ jobs:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Smoke test the built wheel with external manifest
         run: |
+          APP_VERSION="$(python -c 'import tomli; print(tomli.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          export APP_VERSION
           WHEEL="$(find dist/wheel -maxdepth 1 -name '*.whl' -print -quit)"
           test -n "$WHEEL"
           SMOKE="$RUNNER_TEMP/jarvis-wheel-smoke"
