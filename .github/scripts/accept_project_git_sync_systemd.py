@@ -109,6 +109,11 @@ async def _exercise(project: Path, state: Path, remote_sha: str, port: int, init
         capability = info.structured_content["execution"]["agent_runtime"]["project_sync"]
         assert capability["tool"] == "sync_project" and capability["supported"] is True
 
+        synced = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
+        assert not synced.is_error, synced.content
+        assert synced.structured_content["after_sha"] == remote_sha
+        assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == remote_sha
+
         mismatch = await client.call_tool(
             "start_agent_task",
             {
@@ -122,13 +127,10 @@ async def _exercise(project: Path, state: Path, remote_sha: str, port: int, init
             },
         )
         assert mismatch.is_error
+        assert "base ref mismatch" in mismatch.content[0].text.lower(), mismatch.content
         absent = await client.call_tool("get_agent_task_status", {"task_id": "systemd-wrong-sha"})
         assert absent.is_error
         assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == remote_sha
-
-        synced = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
-        assert not synced.is_error, synced.content
-        assert synced.structured_content["after_sha"] == remote_sha
 
         accepted = await client.call_tool(
             "start_agent_task",
