@@ -91,6 +91,18 @@ def _unit_property(unit: str, name: str) -> str:
     return _run(["systemctl", "show", "--property=" + name, "--value", unit]).stdout.strip()
 
 
+def _start_unit(*args, unit: str, **kwargs) -> None:
+    try:
+        _systemd_run(unit, *args, **kwargs)
+    except RuntimeError as exc:
+        status = _run(["sudo", "-n", "systemctl", "status", "--no-pager", unit], check=False).stdout
+        journal = _run(
+            ["sudo", "-n", "journalctl", "--no-pager", "-u", unit, "-n", "30"], check=False
+        ).stdout
+        detail = (status + "\n" + journal).strip()[-4000:]
+        raise RuntimeError(f"unit start failed: {exc}; diagnostics:\n{detail}") from exc
+
+
 async def _exercise(project: Path, state: Path, remote_sha: str, port: int, initial_sha: str) -> None:
     async with Client(f"http://127.0.0.1:{port}/mcp") as client:
         info = await client.call_tool("get_server_info", {})
@@ -274,9 +286,9 @@ def main() -> None:
         supervisor = "jarvis-git-sync-supervisor-fixture"
         mcp = "jarvis-git-sync-mcp-fixture"
         try:
-            _systemd_run(
-                supervisor,
+            _start_unit(
                 [sys.executable, "-m", "jarvis_core.cli", "supervisor", "--data-dir", str(state)],
+                unit=supervisor,
                 project=project,
                 state=state,
                 writable=supervisor_write,
@@ -284,8 +296,7 @@ def main() -> None:
                 readonly_project=False,
             )
             _wait_active(supervisor, "active")
-            _systemd_run(
-                mcp,
+            _start_unit(
                 [
                     sys.executable,
                     "-m",
@@ -298,6 +309,7 @@ def main() -> None:
                     "--data-dir",
                     str(state),
                 ],
+                unit=mcp,
                 project=project,
                 state=state,
                 writable=common_write,
