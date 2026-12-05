@@ -51,23 +51,24 @@ units.
 The runtime maintenance fence, explicit `jarvis.maintenance` scope,
 health-only transition, out-of-database generation state, native
 `update.terminal` import, and fixed updater apply state machine are present in
-this stack. The current official offline package candidate includes the
-application venv, runtime tree, and wheelhouse, but not a separate independent
-updater installation. An owner still needs to install the reviewed updater
-source and its pinned runtime manually before the first apply. That manual
-bootstrap has not been tested.
+this stack. The CI package job now creates a second updater-runtime tar.zst from
+the exact pinned wheelhouse and a fixed source inventory. Its embedded inventory
+records the updater source digests and target catalog; hosted acceptance installs
+it under `/opt/jarvis-core-updater/releases/{commit}` with a separate venv. The
+artifact is not owner-signed, so this does not provision the owner key or
+authorize a live update.
 
-The successful GitHub-hosted `Updater disposable systemd fixture` run is
-synthetic: it generates fixture wheels and signatures, uses a fixture CI
-client/fence, and launches `deploy.updater.systemd_fixture` roles from the
-checkout. It does not install the official candidate into the three fixed
-system services. The standard CI workflow downloads its artifact only within
-that same run; the separate systemd workflow has `contents: read` and no
-Actions-read permission for a previously completed run's artifact. This draft
-does not expand that permission. The Cloud workspace also has no systemd
-manager. Therefore no claim is made that all three real `ExecStart`s launched
-from the installed official release, or that the trusted operator entrypoint
-completed a hosted systemd happy-path/rollback with that artifact.
+The older GitHub-hosted `Updater disposable systemd fixture` remains synthetic:
+it launches fixture roles from checkout. A new `installed-runtime-systemd-
+acceptance` CI job downloads the official app bundle and independent updater
+artifact from the same workflow run using existing `actions/download-artifact`
+access. It installs the app at the fixed test release path, runs the three fixed
+`ExecStart`s and checks process cwd, OAuth metadata, authenticated MCP ping,
+then exercises a deliberately broken local copy and SQLite-backup restore. The
+test-only Actions evidence/owner signature are unsigned fixtures, and this job
+does not invoke `ReleaseVerifier` or `ApplyAdapter` end-to-end against systemd.
+Its exact-head hosted result is still pending; Cloud itself has no systemd
+manager. No permissions are expanded.
 
 Before calling bootstrap/apply ready, an owner-authorized disposable Ubuntu
 24.04 x86_64 / CPython 3.12 runner must run the owner-installed updater against

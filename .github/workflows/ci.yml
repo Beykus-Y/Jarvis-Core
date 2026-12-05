@@ -345,6 +345,50 @@ jobs:
           PY
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Build independently installable updater runtime
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")"
+          mkdir -p dist/updater
+          python .github/scripts/build_updater_runtime.py \
+            --release-root dist/offline/release \
+            --source-root . \
+            --commit "$SOURCE_SHA" \
+            --epoch "$SOURCE_DATE_EPOCH" \
+            --output "dist/updater/jarvis-core-updater-runtime-${SOURCE_SHA}.tar.zst" \
+            --candidate-bundle "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --evidence dist/updater/updater-evidence.json
+          python - "dist/updater/updater-evidence.json" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert evidence["commit"] == os.environ["SOURCE_SHA"]
+          assert evidence["workflow_run"] == {
+              "id": int(os.environ["GITHUB_RUN_ID"]),
+              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "conclusion": "unknown",
+          }
+          assert evidence["candidate_bundle"]["id"] == f"jarvis-core-offline-{os.environ['SOURCE_SHA']}.tar.zst"
+          assert len(evidence["candidate_bundle"]["sha256"]) == 64
+          PY
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Upload independent updater runtime candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-core-updater-runtime-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/updater/jarvis-core-updater-runtime-*.tar.zst
+            dist/updater/updater-evidence.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload manual-install bundle
         uses: actions/upload-artifact@v4
         with:
@@ -363,6 +407,48 @@ jobs:
             dist/offline/candidate-evidence.json
           if-no-files-found: error
           retention-days: 14
+
+  installed-runtime-systemd-acceptance:
+    needs: [package-candidate, bundle-install-acceptance]
+    if: needs.package-candidate.result == 'success' && needs.bundle-install-acceptance.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install only acceptance verifier dependency
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install "cryptography==44.0.3"
+      - name: Download the exact app bundle from this workflow run
+        uses: actions/download-artifact@v4
+        with:
+          name: jarvis-core-offline-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/jarvis-offline-candidate
+      - name: Download the exact independent updater runtime from this workflow run
+        uses: actions/download-artifact@v4
+        with:
+          name: jarvis-core-updater-runtime-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/jarvis-updater-runtime
+      - name: Install both immutable catalogs, launch installed units, and force rollback
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_WORKSPACE,RUNNER_TEMP \
+            .venv/bin/python .github/scripts/accept_installed_release_systemd.py \
+            --app-artifact-dir "$RUNNER_TEMP/jarvis-offline-candidate" \
+            --updater-artifact-dir "$RUNNER_TEMP/jarvis-updater-runtime" \
+            --commit "$SOURCE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT"
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
   bundle-install-acceptance:
     needs: package-candidate

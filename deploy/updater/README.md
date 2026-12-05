@@ -37,21 +37,32 @@ systemd drop-ins и command hooks. Примеры expected commands находя
 
 ## Bootstrap и ограничения
 
-Owner config и команда есть в исходниках `deploy/updater`, но текущий offline
-candidate включает приложение, venv, runtime target и wheelhouse; он не включает
-отдельную updater-копию. Поэтому владелец должен отдельно установить reviewed
-updater source и его pinned runtime в защищённое место до первой установки.
-Этот bootstrap/путь исполнения пока не проверен на disposable systemd host;
-не исполнять приведённый CLI syntax на panel как готовую процедуру.
+Offline app bundle остаётся отдельным приложением. `package-candidate`
+дополнительно собирает updater-runtime tar.zst из того же pinned wheelhouse и
+зафиксированного списка product-модулей. Встроенный `updater-runtime.json`
+перечисляет SHA-256 исходников и закреплённый каталог
+`/opt/jarvis-core-updater/releases/{commit}`. Тест устанавливает его в отдельный
+immutable каталог/venv, затем проверяет, что updater и его `jarvis_core`
+dependency загружаются из этого venv, а не из checkout или active app release.
+Внешний evidence и содержимое остаются unsigned: это не owner approval или
+подтверждение live Actions API.
 
-Workflow `Updater disposable systemd fixture` пока остаётся синтетическим:
-создаёт тестовые wheels, fake CI/key и запускает роли `systemd_fixture` из
-checkout. Он не устанавливает текущий official candidate и не запускает три
-службы из установленного release. В Cloud нет systemd manager. Workflow имеет
-только `contents: read`; чтобы получить завершённый run artifact из другой
-Actions workflow, runner потребовал бы отдельный Actions-read доступ. Этот draft
-не добавляет такое permission. Поэтому systemd install/health/rollback именно
-для official candidate остаются не доказаны.
+Отдельный job `installed-runtime-systemd-acceptance` скачивает app bundle и
+updater runtime из того же CI run, проверяет их unsigned evidence/digests,
+устанавливает их в отдельные fixed release catalogs, запускает все три systemd
+службы с `ExecStart` через `/opt/jarvis-core-current/.venv/bin/jarvis-core`,
+проверяет resolved working directory и выполняет OAuth metadata плюс
+authenticated MCP ping. Он затем ломает только disposable copy release,
+останавливает тестовые units и проверяет восстановление прежнего symlink и
+SQLite snapshot; это rollback fixture, не вызов ApplyAdapter/ReleaseVerifier.
+Здесь используется артефакт этого же workflow run через
+`actions/download-artifact`; workflow permissions остаются `contents: read`.
+
+В Cloud нет systemd manager, поэтому native unit lifecycle доказывает только
+GitHub-hosted Ubuntu fixture после запуска соответствующего job. GitHub run
+на момент сборки ещё `in_progress`, а CI evidence и OAuth owner key здесь не
+подписаны владельцем. Это не подтверждает live Actions verification или
+production readiness.
 
 До owner-only disposable acceptance нельзя считать bootstrap или apply
 готовыми. Принимающая проверка должна подтвердить `ExecStart` источники,
