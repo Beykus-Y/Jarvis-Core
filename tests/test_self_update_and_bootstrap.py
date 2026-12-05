@@ -657,3 +657,174 @@ def test_bootstrap_provisions_github_token_with_0440_and_maintenance_0400(tmp_pa
     assert stat.S_IMODE(paths.github_token_file.stat().st_mode) == 0o440
     assert stat.S_IMODE(paths.maintenance_token_file.stat().st_mode) == 0o400
     assert "gho_bootstrap_token_secret" not in json.dumps(result)
+
+
+def test_real_mcp_2_3_health_check_begin_and_resume_maintenance(tmp_path: Path, server_factory):
+    """Real MCP 2.3.0 server + OAuth + real wait_for_health_fenced + begin/resume_maintenance (no mocks)."""
+    from deploy.updater.bootstrap_install import _mcp_call, wait_for_health_fenced
+    from jarvis_core.cli import main as cli_main
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o700)
+    pw_hash = hash_password("RealMcpSecret123!")
+
+    # Initialize v5 DB and health_only maintenance gate BEFORE starting the real server.
+    assert cli_main(["init-db", "--data-dir", str(data_dir)]) == 0
+    assert cli_main(["init-maintenance", "--data-dir", str(data_dir), "--mode", "health_only"]) == 0
+
+    settings = Settings(
+        data_dir=data_dir,
+        public_base_url="http://127.0.0.1:8765",
+        auth_mode="oauth",
+        oauth_password_hash=pw_hash,
+    )
+    server = server_factory(settings, public_url_from_bind=True)
+
+    # Provision a real jarvis.maintenance token bound to the running server's public_mcp_url.
+    env = os.environ.copy()
+    env["JARVIS_PUBLIC_BASE_URL"] = server.base_url
+    env["JARVIS_AUTH_MODE"] = "oauth"
+    env["JARVIS_OAUTH_PASSWORD_HASH"] = pw_hash
+    env["PYTHONPATH"] = str(ROOT / "src")
+    proc = subprocess.run(
+        [sys.executable, "-m", "jarvis_core.cli", "provision-maintenance-token", "--data-dir", str(data_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    maint_token = proc.stdout.strip()
+    assert len(maint_token) >= 20
+
+    # 1. Real health check under initial health_only (generation=1) via official MCP 2.3.0 Client.
+    health = wait_for_health_fenced(
+        host="127.0.0.1",
+        port=server.port,
+        token=maint_token,
+        expected_generation=1,
+        oauth_enabled=True,
+        timeout_seconds=15.0,
+    )
+    assert health["ping"]["status"] == "ok"
+    assert health["maintenance"]["mode"] == "health_only"
+    assert health["maintenance"]["generation"] == 1
+
+    # 2. Real resume_maintenance(generation=1) -> normal.
+    resumed = _mcp_call(
+        host="127.0.0.1",
+        port=server.port,
+        token=maint_token,
+        tool_name="resume_maintenance",
+        arguments={"generation": 1},
+    )
+    assert resumed["mode"] == "normal"
+
+    # 3. Real begin_maintenance() -> health_only (generation=2, active=0), as used by auto_updater.py.
+    drained = _mcp_call(
+        host="127.0.0.1",
+        port=server.port,
+        token=maint_token,
+        tool_name="begin_maintenance",
+        arguments={"timeout_seconds": 30.0},
+    )
+    assert drained["mode"] == "health_only"
+    assert drained["active"] == 0
+    gen2 = int(drained["generation"])
+    assert gen2 > 1
+
+    # 4. Verify --mcp-call-stdin helper path (used when system Python delegates to updater venv).
+    stdin_payload = json.dumps(
+        {
+            "host": "127.0.0.1",
+            "port": server.port,
+            "token": maint_token,
+            "tool_name": "get_maintenance_status",
+            "arguments": {},
+            "timeout": 15.0,
+        }
+    )
+    helper_env = os.environ.copy()
+    helper_env["PYTHONPATH"] = str(ROOT)
+    helper_proc = subprocess.run(
+        [sys.executable, "-m", "deploy.updater.bootstrap_install", "--mcp-call-stdin"],
+        input=stdin_payload,
+        env=helper_env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    )
+    helper_status = json.loads(helper_proc.stdout)
+    assert helper_status["mode"] == "health_only"
+    assert helper_status["generation"] == gen2
+
+    # 5. Real resume_maintenance(generation=gen2) -> normal again.
+    resumed2 = _mcp_call(
+        host="127.0.0.1",
+        port=server.port,
+        token=maint_token,
+        tool_name="resume_maintenance",
+        arguments={"generation": gen2},
+    )
+    assert resumed2["mode"] == "normal"
+
+
+def test_bootstrap_reinstall_succeeds_after_rollback_with_existing_directories(tmp_path: Path, monkeypatch):
+    """Re-running bootstrap for the same commit after a rolled-back attempt succeeds cleanly."""
+    paths = _make_bootstrap_paths(tmp_path)
+    app_bundle = _make_fake_app_bundle(tmp_path / f"jarvis-core-offline-{COMMIT_NEW}.tar.zst")
+    updater_bundle = _make_fake_updater_bundle(
+        tmp_path / f"jarvis-core-updater-runtime-{COMMIT_NEW}.tar.zst", COMMIT_NEW
+    )
+
+    def _fake_updater_install(_bundle: Path, dest: Path, **_kwargs) -> Path:
+        if dest.exists():
+            from deploy.updater.bootstrap_install import _rmtree_force
+
+            _rmtree_force(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / ".venv/bin").mkdir(parents=True, exist_ok=True)
+        readonly_file = dest / "readonly.marker"
+        readonly_file.write_text("from-previous-attempt\n", encoding="utf-8")
+        os.chmod(readonly_file, 0o444)
+        return dest
+
+    monkeypatch.setattr("deploy.updater.bootstrap_install.install_updater_runtime_bundle", _fake_updater_install)
+
+    # Attempt 1: fails health check and rolls back, leaving release/updater/backup/config directories behind.
+    with pytest.raises(BootstrapError, match="rolled back cleanly"):
+        run_bootstrap(
+            app_bundle=app_bundle,
+            updater_bundle=updater_bundle,
+            commit=COMMIT_NEW,
+            paths=paths,
+            manage_systemd=False,
+            core_user=None,
+            health_hook=lambda _tok, _gen: (_ for _ in ()).throw(BootstrapError("first attempt failed")),
+        )
+
+    assert (paths.release_root / COMMIT_NEW).is_dir()
+    assert (paths.updater_release_root / COMMIT_NEW).is_dir()
+    assert os.readlink(paths.current_link) == str(tmp_path / "opt/jarvis-core-legacy")
+
+    # Mark a file inside the leftover app release read-only too.
+    ro_app_file = paths.release_root / COMMIT_NEW / "leftover.ro"
+    ro_app_file.write_text("leftover", encoding="utf-8")
+    os.chmod(ro_app_file, 0o444)
+
+    # Attempt 2: re-installing the same commit over existing directories succeeds cleanly!
+    result = run_bootstrap(
+        app_bundle=app_bundle,
+        updater_bundle=updater_bundle,
+        commit=COMMIT_NEW,
+        paths=paths,
+        manage_systemd=False,
+        core_user=None,
+        health_hook=lambda _tok, _gen: {"ok": True},
+        resume_hook=lambda _tok, _gen: {"mode": "normal", "generation": 1},
+    )
+    assert result["status"] == "succeeded"
+    assert result["schema_version"] == 5
+    assert os.readlink(paths.current_link) == str(paths.release_root / COMMIT_NEW)
+    assert not ro_app_file.exists()
