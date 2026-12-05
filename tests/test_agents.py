@@ -1371,3 +1371,53 @@ async def test_mcp_parallel_sync_requests_are_serialized_per_project(
     finally:
         server.stop()
         await runtime.stop()
+
+
+def test_git_sync_reports_post_fetch_failure_and_cleans_temporary_ref(project_root: Path, tmp_path: Path, monkeypatch):
+    from jarvis_core.agents.git_sync import ProjectGitSync
+
+    remote = tmp_path / "post-fetch.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    project = project_root / "demo"
+    _git(project, "branch", "-M", "DEV")
+    _git(project, "remote", "add", "origin", str(remote))
+    _git(project, "push", "-u", "origin", "DEV")
+    subprocess.run(["git", "--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/DEV"], check=True)
+    before_sha = _git(project, "rev-parse", "HEAD")
+
+    publisher = tmp_path / "post-fetch-publisher"
+    subprocess.run(["git", "clone", "-q", str(remote), str(publisher)], check=True)
+    _git(publisher, "config", "user.email", "test@example.invalid")
+    _git(publisher, "config", "user.name", "Test")
+    (publisher / "next.txt").write_text("fetched commit\n")
+    _git(publisher, "add", "next.txt")
+    _git(publisher, "commit", "-qm", "advance after fetch")
+    _git(publisher, "push", "origin", "DEV")
+    candidate_sha = _git(publisher, "rev-parse", "HEAD")
+
+    original_run = ProjectGitSync._run
+    observed = {"fetch_completed": False}
+
+    def fail_ancestry(project_path, args, **kwargs):
+        if "fetch" in args:
+            observed["fetch_completed"] = True
+        if args[0] == "merge-base":
+            raise subprocess.TimeoutExpired("git merge-base", 5)
+        return original_run(project_path, args, **kwargs)
+
+    monkeypatch.setattr(ProjectGitSync, "_run", staticmethod(fail_ancestry))
+    result = ProjectGitSync().sync(project, "DEV")
+    assert observed["fetch_completed"] is True
+    assert result == {
+        "before_sha": before_sha,
+        "after_sha": before_sha,
+        "result": "failed",
+        "reason": "ancestry_check_failed",
+    }
+    assert _git(project, "for-each-ref", "--format=%(refname)", "refs/jarvis-sync") == ""
+    assert (
+        subprocess.run(
+            ["git", "-C", str(project), "cat-file", "-e", f"{candidate_sha}^{{commit}}"], check=False
+        ).returncode
+        == 0
+    )

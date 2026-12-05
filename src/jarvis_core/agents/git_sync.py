@@ -81,61 +81,93 @@ class ProjectGitSync:
         env.pop("GIT_ASKPASS", None)
         env.pop("SSH_ASKPASS", None)
         staged_ref = f"refs/jarvis-sync/{uuid.uuid4().hex}"
+        result: dict[str, str | None] | None = None
+        cleanup_ok = True
         try:
-            fetched = self._run(
-                project_path,
-                [
-                    "-c",
-                    "core.sshCommand=ssh -oBatchMode=yes",
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--no-write-fetch-head",
-                    "--refmap=",
-                    "origin",
-                    f"refs/heads/{branch}:{staged_ref}",
-                ],
-                timeout=self.timeout_seconds,
-                env=env,
-                quiet=True,
-            )
-        except subprocess.TimeoutExpired:
-            self._delete_ref(project_path, staged_ref)
-            after = self._resolve(project_path, tracking_ref)
-            return self._result(before, after, "failed", "fetch_timeout")
-        except OSError:
-            self._delete_ref(project_path, staged_ref)
-            return self._result(before, before, "failed", "fetch_unavailable")
-        if fetched.returncode != 0:
-            self._delete_ref(project_path, staged_ref)
-            after = self._resolve(project_path, tracking_ref)
-            return self._result(before, after, "failed", "fetch_rejected")
-        candidate = self._resolve(project_path, staged_ref)
-        if candidate is None:
-            self._delete_ref(project_path, staged_ref)
-            return self._result(before, before, "failed", "remote_branch_unavailable")
-        if before is not None and candidate != before:
-            ancestor = self._run(project_path, ["merge-base", "--is-ancestor", before, candidate], timeout=5)
-            if ancestor.returncode != 0:
-                self._delete_ref(project_path, staged_ref)
-                reason = "non_fast_forward" if ancestor.returncode == 1 else "ancestry_check_failed"
-                return self._result(before, before, "failed", reason)
-        zero_sha = "0" * self._object_id_length(project_path)
-        old_value = before or zero_sha
-        self._run(project_path, ["update-ref", tracking_ref, candidate, old_value], timeout=5)
-        self._delete_ref(project_path, staged_ref)
-        after = self._resolve(project_path, tracking_ref)
-        if after != candidate:
-            return self._result(before, after, "failed", "tracking_ref_changed")
-        return self._result(before, after, "synced", None)
+            try:
+                fetched = self._run(
+                    project_path,
+                    [
+                        "-c",
+                        "core.sshCommand=ssh -oBatchMode=yes",
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        "--no-write-fetch-head",
+                        "--refmap=",
+                        "origin",
+                        f"refs/heads/{branch}:{staged_ref}",
+                    ],
+                    timeout=self.timeout_seconds,
+                    env=env,
+                    quiet=True,
+                )
+            except subprocess.TimeoutExpired:
+                after = self._resolve(project_path, tracking_ref)
+                result = self._result(before, after, "failed", "fetch_timeout")
+            except OSError:
+                result = self._result(before, before, "failed", "fetch_unavailable")
+
+            if result is None and fetched.returncode != 0:
+                after = self._resolve(project_path, tracking_ref)
+                result = self._result(before, after, "failed", "fetch_rejected")
+            candidate = self._resolve(project_path, staged_ref) if result is None else None
+            if result is None and candidate is None:
+                result = self._result(before, before, "failed", "remote_branch_unavailable")
+            if result is None and before is not None and candidate != before:
+                try:
+                    ancestor = self._run(project_path, ["merge-base", "--is-ancestor", before, candidate], timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    result = self._result(before, before, "failed", "ancestry_check_failed")
+                else:
+                    if ancestor.returncode != 0:
+                        reason = "non_fast_forward" if ancestor.returncode == 1 else "ancestry_check_failed"
+                        result = self._result(before, before, "failed", reason)
+            if result is None:
+                try:
+                    zero_sha = "0" * self._object_id_length(project_path)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    result = self._result(before, before, "failed", "object_format_unavailable")
+            if result is None:
+                old_value = before or zero_sha
+                try:
+                    moved = self._run(project_path, ["update-ref", tracking_ref, candidate, old_value], timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    result = self._result(
+                        before, self._resolve(project_path, tracking_ref), "failed", "tracking_ref_update_failed"
+                    )
+                else:
+                    after = self._resolve(project_path, tracking_ref)
+                    if moved.returncode != 0:
+                        result = self._result(before, after, "failed", "tracking_ref_update_failed")
+                    elif after != candidate:
+                        result = self._result(before, after, "failed", "tracking_ref_changed")
+                    else:
+                        result = self._result(before, after, "synced", None)
+        finally:
+            cleanup_ok = self._delete_ref(project_path, staged_ref)
+
+        assert result is not None
+        if result["result"] == "synced" and not cleanup_ok:
+            return self._result(before, result["after_sha"], "failed", "temporary_ref_cleanup_failed")
+        return result
 
     def _object_id_length(self, project_path: Path) -> int:
         result = self._run(project_path, ["rev-parse", "--show-object-format"], timeout=5)
-        return 64 if result.returncode == 0 and result.stdout.strip() == "sha256" else 40
+        if result.returncode != 0:
+            raise RuntimeError("git object format could not be verified")
+        if result.stdout.strip() == "sha256":
+            return 64
+        if result.stdout.strip() == "sha1":
+            return 40
+        raise RuntimeError("git object format is unsupported")
 
-    def _delete_ref(self, project_path: Path, ref: str) -> None:
-        self._run(project_path, ["update-ref", "-d", ref], timeout=5)
+    def _delete_ref(self, project_path: Path, ref: str) -> bool:
+        try:
+            return self._run(project_path, ["update-ref", "-d", ref], timeout=5).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
 
     @staticmethod
     def _result(before: str | None, after: str | None, result: str, reason: str | None) -> dict[str, str | None]:
