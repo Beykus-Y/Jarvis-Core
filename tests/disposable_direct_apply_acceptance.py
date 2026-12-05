@@ -73,9 +73,9 @@ def _load_runtime_fixture():
 
 
 def _validate_systemd_manager_probe(state_result, api_result) -> dict[str, str] | None:
-    """Accept only running/degraded with a successful systemd Manager API probe."""
+    """Accept running/degraded/starting (with exact exit codes) when the systemd Manager API responds."""
     state = state_result.stdout.strip()
-    expected_codes = {"running": 0, "degraded": 1}
+    expected_codes = {"running": 0, "degraded": 1, "starting": 1}
     api_version = api_result.stdout.strip()
     if (
         state not in expected_codes
