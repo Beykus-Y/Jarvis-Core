@@ -601,7 +601,15 @@ password = os.environ['JARVIS_ACCEPTANCE_TEST_PASSWORD']
 
 async def main():
     async with httpx2.AsyncClient(timeout=8, follow_redirects=False) as http:
-        metadata = await http.get(base + '/.well-known/oauth-authorization-server')
+        deadline = asyncio.get_running_loop().time() + 15
+        while True:
+            try:
+                metadata = await http.get(base + '/.well-known/oauth-authorization-server')
+                break
+            except httpx2.ConnectError:
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise
+                await asyncio.sleep(0.1)
         assert metadata.status_code == 200, f'oauth metadata HTTP {metadata.status_code}'
         redirect_uri = 'http://127.0.0.1:49152/acceptance'
         registration = await http.post(base + '/register', json={
