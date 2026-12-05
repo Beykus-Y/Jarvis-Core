@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import platform
+import pwd
 import shutil
 import stat
 import subprocess
@@ -33,10 +34,10 @@ CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CHECKOUT_ROOT / "src"))
 sys.path.insert(0, str(CHECKOUT_ROOT))
 
-from deploy.updater.apply_adapter import ZstdReleaseInstaller
-from deploy.updater.offline_bundle_import import main as import_bundle_candidate
-from deploy.updater.offline_owner_handoff import main as finalize_bundle_candidate
-from deploy.updater.update_runner import (
+from deploy.updater.apply_adapter import ZstdReleaseInstaller  # noqa: E402
+from deploy.updater.offline_bundle_import import main as import_bundle_candidate  # noqa: E402
+from deploy.updater.offline_owner_handoff import main as finalize_bundle_candidate  # noqa: E402
+from deploy.updater.update_runner import (  # noqa: E402
     APPROVAL_NAME,
     APPROVAL_SIGNATURE_NAME,
     MANIFEST_NAME,
@@ -90,7 +91,280 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _exercise_owner_handoff(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> dict[str, object]:
+def _fixture_subprocess_env() -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/nonexistent",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def _sudo(argv: list[str], *, timeout: int = 30) -> None:
+    if not argv:
+        raise ValueError("empty disposable UID fixture command")
+    result = subprocess.run(
+        ["sudo", "--", *argv],
+        env=_fixture_subprocess_env(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(f"disposable UID fixture setup failed at {argv[0]}")
+
+
+def _install_as_verifier(source: Path, target: Path, *, verifier_uid: int, verifier_gid: int) -> None:
+    info = source.lstat()
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) != 0o400
+    ):
+        raise RuntimeError("owner stage file failed type, owner, link, or mode check before handoff")
+    _sudo(
+        [
+            "/usr/bin/install",
+            "-o",
+            str(verifier_uid),
+            "-g",
+            str(verifier_gid),
+            "-m",
+            "0400",
+            "--",
+            str(source),
+            str(target),
+        ],
+        timeout=60,
+    )
+
+
+def _exercise_cross_uid_handoff(
+    *,
+    owner_stage: Path,
+    stage_id: str,
+    artifact_name: str,
+    public_key_path: Path,
+    private_key_path: Path,
+    commit: str,
+    run_id: int,
+    attempt: int,
+    artifact_sha256: str,
+) -> dict[str, object]:
+    if (
+        os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+        or os.geteuid() == 0
+        or shutil.which("sudo") is None
+    ):
+        raise RuntimeError("cross-UID release-stage acceptance requires an unprivileged GitHub-hosted runner")
+    verifier = pwd.getpwnam("nobody")
+    owner_uid = os.getuid()
+    if verifier.pw_uid == owner_uid or verifier.pw_uid == 0:
+        raise RuntimeError("disposable verifier identity is not distinct from the owner")
+
+    expected_entries = {
+        artifact_name,
+        MANIFEST_NAME,
+        MANIFEST_SIGNATURE_NAME,
+        APPROVAL_NAME,
+        APPROVAL_SIGNATURE_NAME,
+    }
+    owner_stage_info = owner_stage.lstat()
+    if (
+        stat.S_ISLNK(owner_stage_info.st_mode)
+        or not stat.S_ISDIR(owner_stage_info.st_mode)
+        or owner_stage_info.st_uid != owner_uid
+        or stat.S_IMODE(owner_stage_info.st_mode) != 0o500
+        or set(os.listdir(owner_stage)) != expected_entries
+    ):
+        raise RuntimeError("owner stage is not the expected sealed release")
+
+    verifier_root = Path(tempfile.mkdtemp(prefix="jarvis-uid-verifier-", dir="/tmp"))
+    verifier_root.chmod(0o700)
+    try:
+        _sudo(["/bin/chown", f"{verifier.pw_uid}:{verifier.pw_gid}", str(verifier_root)])
+        _sudo(["/bin/chmod", "0700", str(verifier_root)])
+        stage_root = verifier_root / "stages"
+        trust_root = verifier_root / "trust"
+        state_root = verifier_root / "approval-state"
+        outbox_root = verifier_root / "outbox"
+        for directory in (stage_root, trust_root, state_root, outbox_root):
+            _sudo(
+                [
+                    "/usr/bin/install",
+                    "-d",
+                    "-o",
+                    str(verifier.pw_uid),
+                    "-g",
+                    str(verifier.pw_gid),
+                    "-m",
+                    "0700",
+                    str(directory),
+                ]
+            )
+        pinned_key = trust_root / "owner-public.pem"
+        _sudo(
+            [
+                "/usr/bin/install",
+                "-o",
+                str(verifier.pw_uid),
+                "-g",
+                str(verifier.pw_gid),
+                "-m",
+                "0400",
+                "--",
+                str(public_key_path),
+                str(pinned_key),
+            ]
+        )
+
+        valid_stage = stage_root / stage_id
+        _sudo(
+            [
+                "/usr/bin/install",
+                "-d",
+                "-o",
+                str(verifier.pw_uid),
+                "-g",
+                str(verifier.pw_gid),
+                "-m",
+                "0700",
+                str(valid_stage),
+            ]
+        )
+        for name in sorted(expected_entries):
+            _install_as_verifier(
+                owner_stage / name,
+                valid_stage / name,
+                verifier_uid=verifier.pw_uid,
+                verifier_gid=verifier.pw_gid,
+            )
+        _sudo(["/bin/chmod", "0500", str(valid_stage)])
+
+        # An accessible but wrong-owner directory must be refused before any
+        # artifact is read. This is a negative filesystem-boundary case.
+        wrong_owner_id = f"{stage_id}_wrong"
+        wrong_owner_stage = stage_root / wrong_owner_id
+        _sudo(
+            [
+                "/usr/bin/install",
+                "-d",
+                "-o",
+                str(owner_uid),
+                "-g",
+                str(os.getgid()),
+                "-m",
+                "0500",
+                str(wrong_owner_stage),
+            ]
+        )
+
+        # Retain the genuine signed manifest/ticket but substitute a changed
+        # tar byte. The pinned verifier must reject the measured digest.
+        tampered_id = f"{stage_id}_tamper"
+        tampered_stage = stage_root / tampered_id
+        _sudo(
+            [
+                "/usr/bin/install",
+                "-d",
+                "-o",
+                str(verifier.pw_uid),
+                "-g",
+                str(verifier.pw_gid),
+                "-m",
+                "0700",
+                str(tampered_stage),
+            ]
+        )
+        for name in sorted(expected_entries):
+            _install_as_verifier(
+                owner_stage / name,
+                tampered_stage / name,
+                verifier_uid=verifier.pw_uid,
+                verifier_gid=verifier.pw_gid,
+            )
+        tampered_artifact = tampered_stage / artifact_name
+        _sudo(["/bin/chmod", "0600", str(tampered_artifact)])
+        _sudo(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; import sys; p=Path(sys.argv[1]); p.open('ab').write(b'uid-handoff-tamper')",
+                str(tampered_artifact),
+            ]
+        )
+        _sudo(["/bin/chmod", "0400", str(tampered_artifact)])
+        _sudo(["/bin/chmod", "0500", str(tampered_stage)])
+
+        verifier_script = Path(__file__).resolve().with_name("verify_uid_handoff.py")
+        result = subprocess.run(
+            [
+                "sudo",
+                "-u",
+                str(verifier.pw_uid),
+                "--",
+                sys.executable,
+                "-I",
+                str(verifier_script),
+                str(Path(__file__).resolve().parents[2]),
+                str(owner_uid),
+                str(verifier.pw_uid),
+                commit,
+                str(run_id),
+                str(attempt),
+                str(stage_root),
+                stage_id,
+                wrong_owner_id,
+                tampered_id,
+                str(pinned_key),
+                str(private_key_path),
+                str(state_root),
+                str(outbox_root),
+                artifact_name,
+                artifact_sha256,
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            env=_fixture_subprocess_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if result.returncode:
+            raise RuntimeError("separate-UID ReleaseVerifier fixture rejected the handoff unexpectedly")
+        try:
+            outcome = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("separate-UID verifier returned malformed fixture evidence") from exc
+        if (
+            outcome.get("result") != "passed"
+            or outcome.get("owner_uid") != owner_uid
+            or outcome.get("verifier_uid") != verifier.pw_uid
+            or outcome.get("private_key_readable") is not False
+            or outcome.get("private_key_in_stage") is not False
+            or outcome.get("wrong_owner_rejected") is not True
+            or outcome.get("tamper_rejected") is not True
+            or outcome.get("replay_rejected") is not True
+        ):
+            raise RuntimeError("separate-UID trust-boundary assertions failed")
+        return outcome
+    finally:
+        _sudo(["/bin/rm", "-rf", "--", str(verifier_root)], timeout=30)
+
+
+def _exercise_owner_handoff(
+    artifact_dir: Path,
+    commit: str,
+    run_id: int,
+    attempt: int,
+    *,
+    cross_uid: bool = False,
+) -> dict[str, object]:
     """Exercise the two existing offline components against this run's bundle.
 
     Owner trust and CI state here are temporary fixtures. The real workflow
@@ -114,9 +388,7 @@ def _exercise_owner_handoff(artifact_dir: Path, commit: str, run_id: int, attemp
         public_path, private_path = keys / "owner.pub", keys / "owner.key"
         _write(
             public_path,
-            key.public_key().public_bytes(
-                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-            ),
+            key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo),
             0o644,
         )
         _write(
@@ -155,6 +427,20 @@ def _exercise_owner_handoff(artifact_dir: Path, commit: str, run_id: int, attemp
             raise RuntimeError("offline owner handoff rejected the current run artifact")
         stage_id = json.loads(output.getvalue().splitlines()[-1])["stage"]
 
+        uid_handoff = None
+        if cross_uid:
+            uid_handoff = _exercise_cross_uid_handoff(
+                owner_stage=inbox / stage_id,
+                stage_id=stage_id,
+                artifact_name=expected_name,
+                public_key_path=public_path,
+                private_key_path=private_path,
+                commit=commit,
+                run_id=run_id,
+                attempt=attempt,
+                artifact_sha256=digest,
+            )
+
         pinned_key = work / "pinned-owner.pub"
         _write(pinned_key, public_path.read_bytes(), 0o400)
         ci_run = CIRun(
@@ -187,6 +473,7 @@ def _exercise_owner_handoff(artifact_dir: Path, commit: str, run_id: int, attemp
             "owner_key": "ephemeral fixture only",
             "ci_client": "fixture only; no live Actions request",
             "apply_enabled": False,
+            "cross_uid_handoff": uid_handoff,
         }
     finally:
         shutil.rmtree(work, onerror=_remove_readonly)
@@ -195,7 +482,11 @@ def _exercise_owner_handoff(artifact_dir: Path, commit: str, run_id: int, attemp
 def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
     os_release = Path("/etc/os-release").read_text(encoding="utf-8")
     pretty_name = next(
-        (line.partition("=")[2].strip().strip('"') for line in os_release.splitlines() if line.startswith("PRETTY_NAME=")),
+        (
+            line.partition("=")[2].strip().strip('"')
+            for line in os_release.splitlines()
+            if line.startswith("PRETTY_NAME=")
+        ),
         "",
     )
     if (
@@ -330,15 +621,23 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
             cwd=work,
             env=env,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             timeout=30,
             check=False,
         )
         if result.returncode or "usage:" not in result.stdout.lower():
             raise RuntimeError("installed tar.zst CLI did not start successfully")
-        print(json.dumps({"owner_handoff_bridge": _exercise_owner_handoff(artifact_dir, commit, run_id, attempt)}, sort_keys=True))
+        print(
+            json.dumps(
+                {
+                    "owner_handoff_bridge": _exercise_owner_handoff(
+                        artifact_dir, commit, run_id, attempt, cross_uid=True
+                    )
+                },
+                sort_keys=True,
+            )
+        )
         print(
             json.dumps(
                 {
