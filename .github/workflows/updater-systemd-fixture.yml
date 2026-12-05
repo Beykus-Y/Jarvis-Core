@@ -53,10 +53,10 @@ jobs:
           import sys
           from pathlib import Path
           sys.path.insert(0, str(Path.cwd() / "tests"))
-          import direct_updater_consumer as consumer
           import disposable_direct_apply_acceptance as acceptance
-          from pathlib import Path
-          sample = consumer.ValidatedInputs("a" * 40, 1, 1, {}, Path("/tmp/unused-bundle"), "b" * 64, {})
+          sample = acceptance.consumer.ValidatedInputs(
+              "a" * 40, 1, 1, {}, Path("/tmp/unused-bundle"), "b" * 64, {}
+          )
           acceptance._preflight_disposable(sample)
           print("direct-apply bootstrap preflight passed; no token, apply, or writes used")
           PY
