@@ -354,13 +354,13 @@ def _install_owner_runtime(runtime_root: Path, commit: str) -> None:
         raise RuntimeError("updater runtime lockfile digest does not match its embedded inventory")
     target = _read_json(runtime_root / "runtime-target.json")
     if target != {
-        "os": "Ubuntu 24.04",
+        "os": "Ubuntu 22.04",
         "architecture": "x86_64",
         "implementation": "CPython",
-        "python": "3.12",
-        "abi": "cp312",
-        "soabi": "cpython-312-x86_64-linux-gnu",
-        "system_python": "python3.12",
+        "python": "3.10",
+        "abi": "cp310",
+        "soabi": "cpython-310-x86_64-linux-gnu",
+        "system_python": "python3.10",
     }:
         raise RuntimeError("updater runtime target does not match the hosted fixture platform")
     for relative, expected in hashes.items():
@@ -374,9 +374,9 @@ def _install_owner_runtime(runtime_root: Path, commit: str) -> None:
             or _sha256(checkout_source) != expected
         ):
             raise RuntimeError("installed updater runtime source hash does not match its embedded inventory")
-    system_python = Path("/usr/bin/python3.12")
+    system_python = Path("/usr/bin/python3.10")
     if not system_python.is_file() or not os.access(system_python, os.X_OK):
-        raise RuntimeError("Ubuntu 24.04 system CPython 3.12 is unavailable for the fixed updater venv")
+        raise RuntimeError("Ubuntu 22.04 system CPython 3.10 is unavailable for the fixed updater venv")
     venv = runtime_root / ".venv"
     _run([str(system_python), "-m", "venv", "--copies", str(venv)], timeout=45)
     updater_python = venv / "bin/python"
@@ -405,7 +405,7 @@ def _install_owner_runtime(runtime_root: Path, commit: str) -> None:
                 f"offline updater dependency install failed for {requirement_file}; exit={installed.returncode}"
             )
     _run([str(updater_python), "-m", "pip", "check"], timeout=45, cwd="/tmp")
-    package_root = venv / "lib/python3.12/site-packages/deploy/updater"
+    package_root = venv / "lib/python3.10/site-packages/deploy/updater"
     package_root.mkdir(parents=True)
     for relative in expected_relative:
         shutil.copyfile(runtime_root / relative, package_root / PurePosixPath(relative).name)

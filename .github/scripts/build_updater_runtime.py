@@ -130,7 +130,7 @@ def build(
             "kind": "independent-owner-updater-runtime",
             "repository": "Beykus-Y/Jarvis-Core",
             "commit": commit,
-            "python": "CPython 3.12 / Ubuntu 24.04 x86_64",
+            "python": "CPython 3.10 / Ubuntu 22.04 x86_64",
             "runtime_requirements_sha256": _sha256(root / "wheelhouse/runtime-requirements.txt"),
             "app_wheel_requirements_sha256": _sha256(root / "wheelhouse/app-wheel-requirements.txt"),
             "updater_sources": {f"updater-source/deploy/updater/{name}": _sha256(path) for name, path in files.items()},

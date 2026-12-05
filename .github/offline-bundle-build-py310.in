@@ -1,0 +1,6 @@
+# Build-only, pinned by exact version and hash for repeatable tar.zst output on Python 3.10.
+setuptools==80.9.0
+wheel==0.45.1
+zstandard==0.23.0
+packaging==25.0
+tomli==2.2.1

@@ -627,11 +627,11 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
     )
     if (
         sys.implementation.name != "cpython"
-        or sys.version_info[:2] != (3, 12)
+        or sys.version_info[:2] != (3, 10)
         or platform.machine() != "x86_64"
-        or not pretty_name.startswith("Ubuntu 24.04")
+        or not pretty_name.startswith("Ubuntu 22.04")
     ):
-        raise RuntimeError("acceptance runner is outside Ubuntu 24.04 x86_64 / CPython 3.12")
+        raise RuntimeError("acceptance runner is outside Ubuntu 22.04 x86_64 / CPython 3.10")
     if len(commit) != 40 or any(char not in "0123456789abcdef" for char in commit):
         raise ValueError("expected a canonical exact source SHA")
     expected_name = f"jarvis-core-offline-{commit}.tar.zst"
@@ -736,13 +736,13 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
         installed = ZstdReleaseInstaller().install(verified, release_root)
         launcher = installed / ".venv/bin/jarvis-core"
         target_metadata = json.loads((installed / "runtime-target.json").read_text(encoding="utf-8"))
-        runtime_python = shutil.which("python3.12")
+        runtime_python = shutil.which("python3.10")
         if (
-            target_metadata.get("os") != "Ubuntu 24.04"
+            target_metadata.get("os") != "Ubuntu 22.04"
             or target_metadata.get("architecture") != "x86_64"
             or target_metadata.get("implementation") != "CPython"
-            or target_metadata.get("python") != "3.12"
-            or target_metadata.get("abi") != "cp312"
+            or target_metadata.get("python") != "3.10"
+            or target_metadata.get("abi") != "cp310"
             or not launcher.is_file()
             or not os.access(launcher, os.X_OK)
             or runtime_python is None
@@ -781,7 +781,7 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
                     "commit": commit,
                     "artifact_sha256": artifact_hash,
                     "installed_cli": "passed",
-                    "target": "Ubuntu 24.04 x86_64 / CPython 3.12",
+                    "target": "Ubuntu 22.04 x86_64 / CPython 3.10",
                     "owner_signature": "ephemeral test key only",
                     "ci_attestation": "fixture object; not release authorization",
                 },

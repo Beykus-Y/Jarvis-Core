@@ -174,13 +174,13 @@ def _validate_evidence(
     artifact = evidence["artifact"]
     target = evidence["target"]
     expected_target = {
-        "os": "Ubuntu 24.04",
+        "os": "Ubuntu 22.04",
         "architecture": "x86_64",
         "implementation": "CPython",
-        "python": "3.12",
-        "abi": "cp312",
-        "soabi": "cpython-312-x86_64-linux-gnu",
-        "system_python": "python3.12",
+        "python": "3.10",
+        "abi": "cp310",
+        "soabi": "cpython-310-x86_64-linux-gnu",
+        "system_python": "python3.10",
     }
     if (
         type(evidence["schema_version"]) is not int

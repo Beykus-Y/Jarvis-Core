@@ -35,13 +35,13 @@ ATTEMPT = 2
 BUNDLE_NAME = f"jarvis-core-offline-{COMMIT}.tar.zst"
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 TARGET = {
-    "os": "Ubuntu 24.04",
+    "os": "Ubuntu 22.04",
     "architecture": "x86_64",
     "implementation": "CPython",
-    "python": "3.12",
-    "abi": "cp312",
-    "soabi": "cpython-312-x86_64-linux-gnu",
-    "system_python": "python3.12",
+    "python": "3.10",
+    "abi": "cp310",
+    "soabi": "cpython-310-x86_64-linux-gnu",
+    "system_python": "python3.10",
 }
 RUNTIME_REQUIREMENTS = b"fixture-runtime==1.0\n"
 APP_WHEEL = b"fixture app wheel bytes"
