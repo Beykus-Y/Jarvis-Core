@@ -7,7 +7,9 @@ import pytest
 from conftest import make_settings, modern_params, read_json, rpc
 from mcp import Client
 
+import jarvis_core.self_update as self_update_module
 from jarvis_core.auth import READ_SCOPE
+from jarvis_core.self_update import ReleaseCandidate
 from jarvis_core.server import _tool_meta
 
 
@@ -85,10 +87,13 @@ async def test_modern_client_tools_lifecycle(server):
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"
-        assert ping["version"] == "0.2.0"
+        assert ping["version"] == "0.2.4"
+        assert ping["installed"]["core"]["version"] != "unknown"
+        assert ping["installed"]["core"]["commit"] == "unknown"
 
         info = (await client.call_tool("get_server_info")).structured_content
         assert info["protocol_versions"]["latest"] == "2026-07-28"
+        assert info["installed"] == ping["installed"]
         assert info["capabilities"]["events"]["supported"] is True
         assert info["execution"]["real_ai_models"] is False
         assert info["execution"]["arbitrary_shell"] is False
@@ -140,6 +145,89 @@ async def test_modern_client_tools_lifecycle(server):
         assert result["available"] is True
         assert result["result"]["simulated"] is True
         assert result["result"]["label"] == "smoke"
+
+
+@pytest.mark.asyncio
+async def test_update_tools_compare_candidate_with_installed_identity_without_network(server, monkeypatch):
+    installed = {
+        "core": {"version": "0.2.4", "commit": "a" * 40, "identity_status": "installed_manifest"},
+        "updater": {"version": "unknown", "commit": "unknown", "identity_status": "missing_or_invalid_manifest"},
+    }
+    monkeypatch.setattr(self_update_module, "get_installed_identity", lambda: installed)
+
+    class FixedReleaseSource:
+        def resolve_release(self, _target):
+            return ReleaseCandidate(
+                tag="v0.2.4",
+                commit="a" * 40,
+                asset_name="jarvis-core-offline-" + "a" * 40 + ".tar.zst",
+                asset_sha256="b" * 64,
+                updater_asset_name=None,
+                updater_asset_sha256=None,
+                published_at="",
+                html_url="https://example.invalid/release",
+            )
+
+    server.application.runtime.self_update.release_source = FixedReleaseSource()
+    async with Client(server.url) as client:
+        check = (await client.call_tool("check_core_updates", {"target": "latest"})).structured_content
+        assert check["installed"] == installed
+        assert check["current_version"] == "0.2.4"
+        assert check["candidate_is_installed"] is True
+        assert check["update_available"] is False
+        assert check["candidate"] is None
+        assert check["latest_release"]["commit"] == "a" * 40
+        status = (await client.call_tool("get_core_update_status")).structured_content
+        assert status["installed"] == installed
+        assert status["current_version"] == "0.2.4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("installed_version", "installed_commit", "release_tag", "expected_candidate", "expected_available", "reason"),
+    [
+        ("0.2.3", "a" * 40, "v0.2.4", True, True, None),
+        ("0.2.5", "a" * 40, "v0.2.4", False, False, "installed_version_newer"),
+        ("0.2.4", "unknown", "v0.2.4", False, None, None),
+        ("0.2.4", "a" * 40, "v0.2.5", True, True, None),
+    ],
+)
+async def test_update_check_handles_unknown_mismatched_and_newer_installed_identity(
+    server,
+    monkeypatch,
+    installed_version,
+    installed_commit,
+    release_tag,
+    expected_candidate,
+    expected_available,
+    reason,
+):
+    installed = {
+        "core": {"version": installed_version, "commit": installed_commit, "identity_status": "installed_manifest"},
+        "updater": {"version": "unknown", "commit": "unknown", "identity_status": "missing_or_invalid_manifest"},
+    }
+    monkeypatch.setattr(self_update_module, "get_installed_identity", lambda: installed)
+
+    class FixedReleaseSource:
+        def resolve_release(self, _target):
+            return ReleaseCandidate(
+                tag=release_tag,
+                commit="c" * 40,
+                asset_name="jarvis-core-offline-" + "c" * 40 + ".tar.zst",
+                asset_sha256="b" * 64,
+                updater_asset_name=None,
+                updater_asset_sha256=None,
+                published_at="",
+                html_url="https://example.invalid/release",
+            )
+
+    server.application.runtime.self_update.release_source = FixedReleaseSource()
+    async with Client(server.url) as client:
+        check = (await client.call_tool("check_core_updates", {"target": "latest"})).structured_content
+    assert (check["candidate"] is not None) is expected_candidate
+    assert check["update_available"] is expected_available
+    assert check["update_suppressed_reason"] == reason
+    assert check["latest_release"]["commit"] == "c" * 40
 
 
 @pytest.mark.asyncio

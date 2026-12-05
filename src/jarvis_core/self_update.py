@@ -45,6 +45,7 @@ from starlette.responses import HTMLResponse, Response
 from . import __version__
 from .auth import verify_password
 from .config import Settings
+from .installed_identity import get_installed_identity
 from .timeutil import iso_in, isoformat, parse_iso, utcnow
 from .update_events import UPDATE_EVENT_NAME, UpdateOutcomeError, read_update_outbox
 
@@ -75,6 +76,13 @@ PENDING_TTL_SECONDS = 30 * 60
 MAX_PENDING_REQUESTS = 16
 MAX_GITHUB_JSON_BYTES = 1024 * 1024
 MAX_SUMS_BYTES = 64 * 1024
+STABLE_VERSION_RE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+
+def _stable_version_tuple(value: str) -> tuple[int, int, int] | None:
+    """Parse only stable numeric release versions; unknown formats stay conservative."""
+    match = STABLE_VERSION_RE.fullmatch(value.strip())
+    return tuple(map(int, match.groups())) if match else None
 
 
 class SelfUpdateError(ValueError):
@@ -410,9 +418,26 @@ class SelfUpdateManager:
 
     def check_updates(self, target: str = "latest") -> dict[str, Any]:
         candidate = self.release_source.resolve_release(target)
+        installed = get_installed_identity()
+        current_commit = installed["core"]["commit"]
+        is_current = candidate.commit == current_commit if current_commit != "unknown" else None
+        current_version = installed["core"]["version"]
+        current_version_tuple = _stable_version_tuple(current_version)
+        candidate_version_tuple = _stable_version_tuple(candidate.tag)
+        installed_is_newer = (
+            current_version_tuple is not None
+            and candidate_version_tuple is not None
+            and current_version_tuple > candidate_version_tuple
+        )
+        release_payload = candidate.to_dict()
         return {
-            "current_version": __version__,
-            "candidate": candidate.to_dict(),
+            "current_version": current_version,
+            "installed": installed,
+            "candidate": release_payload if is_current is False and not installed_is_newer else None,
+            "latest_release": release_payload,
+            "candidate_is_installed": is_current,
+            "update_available": False if installed_is_newer else (not is_current if is_current is not None else None),
+            "update_suppressed_reason": "installed_version_newer" if installed_is_newer else None,
             "webhook_event": UPDATE_EVENT_NAME,
         }
 
@@ -604,8 +629,10 @@ class SelfUpdateManager:
                 except Exception:  # noqa: BLE001
                     continue
 
+        installed = get_installed_identity()
         return {
-            "current_version": __version__,
+            "current_version": installed["core"]["version"],
+            "installed": installed,
             "pending": pending_list,
             "queued": queued_list,
             "recent_outcomes": outcomes[-10:],

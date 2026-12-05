@@ -112,6 +112,15 @@ def build(
         raise ValueError("updater runtime evidence requires a positive workflow run and attempt")
     if not candidate_bundle.is_file() or candidate_bundle.is_symlink():
         raise ValueError("exact workflow app bundle is missing or unsafe")
+    identity_path = release_root / ".venv/share/jarvis-core/installed-identity.json"
+    identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    if (
+        identity.get("kind") != "installed-core"
+        or identity.get("repository") != "Beykus-Y/Jarvis-Core"
+        or identity.get("commit") != commit
+        or not isinstance(identity.get("version"), str)
+    ):
+        raise ValueError("app bundle installed identity does not match the updater source pin")
     updater_source = source_root / "deploy/updater"
     files = {name: updater_source / name for name in UPDATER_MODULES}
     if any(not path.is_file() or path.is_symlink() for path in files.values()):
@@ -132,6 +141,7 @@ def build(
             "kind": "independent-owner-updater-runtime",
             "repository": "Beykus-Y/Jarvis-Core",
             "commit": commit,
+            "version": identity["version"],
             "python": "CPython 3.10 / Ubuntu 22.04 x86_64",
             "runtime_requirements_sha256": _sha256(root / "wheelhouse/runtime-requirements.txt"),
             "app_wheel_requirements_sha256": _sha256(root / "wheelhouse/app-wheel-requirements.txt"),

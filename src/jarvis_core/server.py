@@ -22,6 +22,7 @@ from .errors import (
     SubscriptionLimitReached,
     TaskNotFoundError,
 )
+from .installed_identity import get_installed_identity
 from .maintenance import MaintenanceError, MaintenanceFenced
 from .protocol import (
     EventsListParams,
@@ -105,6 +106,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             "status": "ok",
             "server": "jarvis-core",
             "version": __version__,
+            "installed": get_installed_identity(),
             "server_time": isoformat(utcnow()),
         }
 
@@ -173,6 +175,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         return {
             "name": "jarvis-core",
             "version": __version__,
+            "installed": get_installed_identity(),
             "description": "Local execution layer for allowed agents, with MCP Events and structured technical metrics.",
             "protocol_versions": {
                 "latest": MODERN_PROTOCOL_VERSIONS[-1],

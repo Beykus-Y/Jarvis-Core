@@ -23,6 +23,7 @@ def _validate_layout(root: Path) -> None:
         "src/jarvis_core/__init__.py",
         ".venv/pyvenv.cfg",
         "runtime-target.json",
+        ".venv/share/jarvis-core/installed-identity.json",
         "wheelhouse/runtime-requirements.txt",
         "wheelhouse/app-wheel-requirements.txt",
     )
