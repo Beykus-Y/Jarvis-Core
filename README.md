@@ -23,6 +23,7 @@ control supervisor + отдельный executor worker под `jarvis-exec`, OA
 | `get_task_event_delivery` | Терминальное событие и доставки собственных подписок | `jarvis.read` |
 | `list_agent_executors` | Доступные исполнители и версия CLI | `jarvis.read` |
 | `list_agent_models` | Разрешённые provider/model | `jarvis.read` |
+| `sync_project` | Bounded fast-forward `origin` fetch для allowlist проекта | `jarvis.write` |
 | `start_agent_task` | Асинхронный запуск реального агента | `jarvis.write` |
 | `get_agent_task_status` | Статус, heartbeat, стабильные ID | `jarvis.read` |
 | `get_agent_task_result` | Результат и метрики | `jarvis.read` |

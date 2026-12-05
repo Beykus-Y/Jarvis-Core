@@ -141,8 +141,21 @@ stop the supervisor.
 | `task_id` | Optional idempotency key; same input returns the same task |
 | `branch` | Optional new branch name for the isolated worktree |
 | `worktree` | Optional human label; the physical path is derived from task ID |
+| `base_ref` | Existing local Git ref; retains the prior local-ref behavior |
+| `expected_base_sha` | Optional exact commit SHA required before queueing |
+| `remote_branch` | Optional exact branch name from configured `origin`; fetched before the SHA check |
 
-The tool never accepts a path, shell command, SSH target, or arbitrary CLI flag.
+`remote_branch` and `base_ref` are mutually exclusive. Remote fetch uses only the
+configured `origin`, the exact `refs/heads/<branch>` source, no tags or
+submodules, a 30-second timeout, and a temporary ref. The temporary ref is
+promoted to `refs/remotes/origin/<branch>` only if it is a fast-forward. A
+failed fetch or SHA check does not queue a task. The worktree is created later
+from the confirmed full commit SHA, so fetch does not check out or modify the
+project working tree. Older callers that use `base_ref` or the default local
+`HEAD` keep their existing behavior.
+
+The tool never accepts a path, shell command, SSH target, remote URL, refspec,
+or arbitrary CLI flag.
 
 ## 5. MCP tools
 
@@ -159,7 +172,14 @@ Read-only:
 Write:
 
 - `start_agent_task`
+- `sync_project`
 - `cancel_agent_task`
+
+`sync_project(project, branch)` uses the same project allowlist and maintenance
+admission as task creation. It reports `before_sha`, `after_sha`, `result`, and
+a fixed failure `reason`; it only updates the exact remote-tracking ref and
+never checks out the project. Calls for the same project share a cross-process
+lock with remote-base task creation.
 
 `start_agent_task` returns immediately with `task_id`, `run_id`, and status
 `queued`. Poll status or rely on native events.
