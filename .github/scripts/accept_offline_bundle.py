@@ -417,7 +417,10 @@ def _exercise_cross_uid_handoff(
                 str(runtime_root),
                 str(verifier.pw_uid),
             ],
-            cwd=verifier_root,
+            # The parent runner UID cannot chdir into this verifier-owned
+            # 0700 directory. Start at neutral /tmp; sudo changes UID before
+            # the child opens any verifier-private runtime or stage path.
+            cwd="/tmp",
             env=_fixture_subprocess_env(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -453,7 +456,9 @@ def _exercise_cross_uid_handoff(
                 artifact_name,
                 artifact_sha256,
             ],
-            cwd=verifier_root,
+            # Keep the parent at a traversable cwd; the verifier UID owns and
+            # can access the closed workspace paths passed on argv.
+            cwd="/tmp",
             env=_fixture_subprocess_env(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
