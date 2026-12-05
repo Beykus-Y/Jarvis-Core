@@ -28,6 +28,13 @@ SYSTEMCTL = "/usr/bin/systemctl"
 UNIT_PREFIX = "jarvis-native-fence-fixture-"
 
 
+def _http_client_library():
+    """Use the HTTP client package declared by MCP's runtime dependency."""
+    import httpx2
+
+    return httpx2
+
+
 def _systemctl(action: str, unit: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
     if not unit.startswith(UNIT_PREFIX) or "/" in unit or action not in {"start", "stop", "is-active", "daemon-reload"}:
         raise RuntimeError("native fixture refused an out-of-scope systemd operation")
@@ -45,7 +52,7 @@ def _free_loopback_port() -> int:
 
 
 def _tool_call(base_url: str, token: str, name: str, arguments: dict | None = None) -> dict:
-    import httpx
+    httpx = _http_client_library()
 
     response = httpx.post(
         base_url + "/mcp",
@@ -88,7 +95,7 @@ def _tool_call(base_url: str, token: str, name: str, arguments: dict | None = No
 
 
 def _operator_token(base_url: str, password: str) -> str:
-    import httpx
+    httpx = _http_client_library()
 
     redirect_uri = "http://127.0.0.1:49153/native-systemd-fixture"
     with httpx.Client(timeout=10, follow_redirects=False) as client:
@@ -148,7 +155,7 @@ def _operator_token(base_url: str, password: str) -> str:
 
 
 def _wait_for_mcp(base_url: str, unit: str, *, timeout: float = 20) -> None:
-    import httpx
+    httpx = _http_client_library()
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

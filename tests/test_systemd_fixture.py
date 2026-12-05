@@ -61,3 +61,9 @@ def test_native_runtime_systemd_fixture_refuses_nonfixture_unit_and_operations(m
         native_fixture._systemctl("start", "jarvis-core.service")
     with pytest.raises(RuntimeError, match="out-of-scope"):
         native_fixture._systemctl("restart", "jarvis-native-fence-fixture-test.service")
+
+
+def test_native_runtime_fixture_uses_mcp_http_client_dependency() -> None:
+    http_client = native_fixture._http_client_library()
+    assert hasattr(http_client, "Client")
+    assert hasattr(http_client, "HTTPError")

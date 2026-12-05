@@ -20,7 +20,7 @@ jobs:
     # GitHub-hosted standard runners are fresh VMs; ubuntu-24.04 is not the
     # shared-container ubuntu-slim runner. The script fails closed otherwise.
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 12
     permissions:
       contents: read
     steps:
