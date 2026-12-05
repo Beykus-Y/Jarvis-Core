@@ -150,6 +150,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip install --no-index --no-compile \
             --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$WHEELHOUSE/app-wheel-requirements.txt"
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip check
+          python .github/scripts/write_installed_identity.py "$VENV" "$SOURCE_SHA"
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
           import platform
           import sys
@@ -214,6 +215,8 @@ jobs:
           PY
           PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
             'import jarvis_core; from pathlib import Path; assert Path(jarvis_core.__file__).resolve().is_relative_to(Path("dist/offline/release/.venv/lib/python3.10/site-packages").resolve())'
+          PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
+            'import os; from jarvis_core.installed_identity import get_installed_identity; identity=get_installed_identity()["core"]; assert identity["version"] == "0.2.4" and identity["commit"] == os.environ["SOURCE_SHA"]'
           PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/jarvis-core" --help >/dev/null
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
           import json
@@ -253,6 +256,7 @@ jobs:
               "release/.venv/bin/jarvis-core",
               "release/src/jarvis_core/__init__.py",
               "release/runtime-target.json",
+              "release/.venv/share/jarvis-core/installed-identity.json",
               "release/wheelhouse/runtime-requirements.txt",
               "release/wheelhouse/app-wheel-requirements.txt",
           }
@@ -325,6 +329,7 @@ jobs:
           "$SMOKE/bin/python" -m pip install "$WHEEL"
           mkdir -p "$SMOKE/share/jarvis-core"
           cp dist/release-manifest.json "$SMOKE/share/jarvis-core/release-manifest.json"
+          cp dist/offline/release/.venv/share/jarvis-core/installed-identity.json "$SMOKE/share/jarvis-core/installed-identity.json"
           cd "$RUNNER_TEMP"
           "$SMOKE/bin/python" - <<'PY'
           import os
@@ -332,6 +337,7 @@ jobs:
           from pathlib import Path
           import jarvis_core
           from jarvis_core.update_plan import prepare_update
+          from jarvis_core.installed_identity import get_installed_identity
 
           assert Path(jarvis_core.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
           manifest_path = Path(sys.prefix) / "share/jarvis-core/release-manifest.json"
@@ -342,6 +348,8 @@ jobs:
           assert plan["verified"]["ci"] == "not_independently_verified"
           assert plan["ready_to_apply"] is False
           assert plan["apply"]["implemented"] is False
+          assert get_installed_identity()["core"]["version"] == "0.2.4"
+          assert get_installed_identity()["core"]["commit"] == os.environ["SOURCE_SHA"]
           PY
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

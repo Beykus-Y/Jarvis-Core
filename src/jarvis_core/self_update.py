@@ -45,6 +45,7 @@ from starlette.responses import HTMLResponse, Response
 from . import __version__
 from .auth import verify_password
 from .config import Settings
+from .installed_identity import get_installed_identity
 from .timeutil import iso_in, isoformat, parse_iso, utcnow
 from .update_events import UPDATE_EVENT_NAME, UpdateOutcomeError, read_update_outbox
 
@@ -410,9 +411,17 @@ class SelfUpdateManager:
 
     def check_updates(self, target: str = "latest") -> dict[str, Any]:
         candidate = self.release_source.resolve_release(target)
+        installed = get_installed_identity()
+        current_commit = installed["core"]["commit"]
+        is_current = candidate.commit == current_commit if current_commit != "unknown" else None
+        release_payload = candidate.to_dict()
         return {
-            "current_version": __version__,
-            "candidate": candidate.to_dict(),
+            "current_version": installed["core"]["version"],
+            "installed": installed,
+            "candidate": release_payload if is_current is False else None,
+            "latest_release": release_payload,
+            "candidate_is_installed": is_current,
+            "update_available": not is_current if is_current is not None else None,
             "webhook_event": UPDATE_EVENT_NAME,
         }
 
@@ -604,8 +613,10 @@ class SelfUpdateManager:
                 except Exception:  # noqa: BLE001
                     continue
 
+        installed = get_installed_identity()
         return {
-            "current_version": __version__,
+            "current_version": installed["core"]["version"],
+            "installed": installed,
             "pending": pending_list,
             "queued": queued_list,
             "recent_outcomes": outcomes[-10:],

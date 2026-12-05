@@ -72,6 +72,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip install --no-index --no-compile \
             --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$WHEELHOUSE/app-wheel-requirements.txt"
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip check
+          python .github/scripts/write_installed_identity.py "$VENV" "$SOURCE_SHA"
           cp -a src/jarvis_core "$BUNDLE_ROOT/src/"
           find "$BUNDLE_ROOT/src" -type d -name __pycache__ -prune -exec rm -rf {} +
           printf 'home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.10\n' > "$VENV/pyvenv.cfg"
@@ -118,6 +119,9 @@ jobs:
                   else:
                       entry.unlink()
           PY
+
+          PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
+            'import sys; from jarvis_core.installed_identity import get_installed_identity; identity=get_installed_identity()["core"]; assert identity["version"] == "0.2.4" and identity["commit"] == sys.argv[1]' "$SOURCE_SHA"
 
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
           import json

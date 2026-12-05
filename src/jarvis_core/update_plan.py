@@ -12,9 +12,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sys
-from pathlib import Path
 from typing import Any
+
+from .installed_identity import installed_prefix
 
 PINNED_REPOSITORY = "Beykus-Y/Jarvis-Core"
 MAX_MANIFEST_BYTES = 16 * 1024
@@ -26,7 +26,7 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 def _read_manifest() -> tuple[str, bytes | None]:
     """Read only the manifest at the fixed interpreter prefix, with a size bound."""
 
-    resource = Path(sys.prefix) / "share" / "jarvis-core" / "release-manifest.json"
+    resource = installed_prefix() / "share" / "jarvis-core" / "release-manifest.json"
     try:
         with resource.open("rb") as stream:
             raw = stream.read(MAX_MANIFEST_BYTES + 1)
