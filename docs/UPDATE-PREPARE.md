@@ -127,13 +127,15 @@ unknown по обязательному precondition означает **fail clo
 
 `deploy/updater/offline_owner_handoff.py <candidate-id>` is an offline owner
 operation for a candidate already present in the sealed
-`~/.local/share/jarvis-core-owner/artifact-inbox` directory. It prints the exact repository, commit, wheel SHA-256, CI
+`~/.local/share/jarvis-core-owner/artifact-inbox` directory. It prints the
+exact repository, commit, artifact SHA-256, CI
 run/attempt, and artifact ID; the owner re-enters commit and digest and types
 `APPROVE <commit> <wheel-sha256> CI <run-id>/<attempt>`. The command uses the
 existing pinned Ed25519 public key and its matching private key from the
 owner workstation's fixed `~/.config/jarvis-core-owner/` directory (private
 key mode 0400; the public key must match the trust anchor already pinned for
-the host verifier). It creates the final manifest, a separate 24-hour approval, and signed
+the host verifier). It creates the final manifest, a separate 24-hour
+approval, and signed
 candidate binding through `ReleaseInbox.publish_owner_finalization`. The
 approval ID is stable for this candidate, so the sealed `release-<id>` stage
 cannot be finalized twice in the same staging root. Wrong re-entry, an unsafe
@@ -145,17 +147,37 @@ confirm that the named run and required jobs succeeded. The strict
 GitHub Actions run and jobs from the fixed host token; no CI response is
 stubbed in this command or in the product path. The verifier remains the gate
 before any later owner-controlled operation, and apply remains disabled here.
-The command does not download or transfer artifacts, accept URLs/paths from
-callers, execute a shell, access the host, or install a key. The Actions
-artifact transport adapter and the bootstrap procedure for placing a
-previously verified candidate in the owner's fixed inbox are still absent.
-Consequently this closes the local owner-finalization seam but is not yet a
-complete first-run handoff or SSH-free update path. In particular, there is
-not yet a candidate transfer into that owner-side inbox or a transfer of the
-resulting strict stage to the fixed updater host directory. Tests use ephemeral keys
-and a fake Actions source only to prepare a temporary verified-candidate
-fixture; actual private CI, owner key provisioning, and host acceptance were
-not exercised.
+The owner finalizer does not download or transfer artifacts, accept
+URLs/paths from callers, execute a shell, access the host, or install a key.
+The separate bundle importer below only takes bytes already placed in a fixed
+local drop directory. There is still no Actions transport to that drop
+directory and no transfer of the resulting strict stage to the fixed updater
+host directory. Consequently this is not a complete first-run handoff or
+SSH-free update path. Tests use ephemeral keys and a fixture Actions source
+only to prepare a temporary verified wheel candidate; actual private CI,
+owner key provisioning, and host acceptance were not exercised.
+
+Для `tar.zst` candidate добавлен отдельный локальный этап:
+`offline_bundle_import.py <SHA-40> <run-id> <attempt> <SHA-256>`. Он читает
+только ожидаемое имя bundle и `candidate-evidence.json` из фиксированного
+`~/.local/share/jarvis-core-owner/candidate-drop`, сравнивает файл с отдельно
+полученным ожидаемым digest, проверяет CI evidence schema, repository, commit,
+run/attempt, target и zstd frame magic, затем атомарно публикует
+неизменённые файлы в запечатанный owner inbox. Evidence само по себе unsigned
+и сообщает `conclusion=unknown`; команда не выдаёт его за CI proof и не
+распаковывает tar.
+
+Затем `offline_owner_handoff.py <candidate-id>` распознаёт bundle-stage,
+требует явное подтверждение точного SHA/digest/run/attempt, подписывает
+стандартный strict release stage с оригинальным `tar.zst` и добавляет attempt
+в owner approval. `ReleaseVerifier` для `.tar.zst` сравнивает approval attempt
+с текущим run и требует успешный `bundle-install-acceptance` job наряду с
+обычными CI jobs. Для wheel path прежние требования сохранены. Приёмочные
+тесты создают временный USTAR+zstd bundle с тем же layout/evidence shape и
+используют только fixture key/CI client; это не проверка live CI и не запуск
+bundle вне temporary fixture. Верификатор bundle-требований теперь требует
+`bundle-install-acceptance` успешным в точном run/attempt; wheel-only verifier
+сохраняет старый набор CI jobs.
 
 ## Разделение ответственности и acceptance для будущего updater
 

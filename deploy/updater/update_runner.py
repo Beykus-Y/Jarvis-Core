@@ -33,6 +33,7 @@ REPOSITORY = "Beykus-Y/Jarvis-Core"
 GITHUB_API_HOST = "api.github.com"
 CI_WORKFLOW_NAME = "CI"
 REQUIRED_CI_JOBS = frozenset({"test (3.10)", "test (3.12)", "package-candidate"})
+REQUIRED_BUNDLE_CI_JOB = "bundle-install-acceptance"
 MAX_GITHUB_RESPONSE_BYTES = 1024 * 1024
 MANIFEST_NAME = "release-manifest.json"
 MANIFEST_SIGNATURE_NAME = "release-manifest.sig"
@@ -481,22 +482,23 @@ def _validate_manifest(manifest: dict[str, Any]) -> tuple[str, str, str]:
 def _validate_approval(
     approval: dict[str, Any], *, manifest_hash: str, commit: str, artifact_hash: str, now: datetime
 ) -> tuple[str, str]:
-    _exact_fields(
-        approval,
-        {
-            "schema_version",
-            "approval_id",
-            "repository",
-            "commit",
-            "artifact_sha256",
-            "manifest_sha256",
-            "issued_at",
-            "expires_at",
-        },
-        "approval ticket",
-    )
+    expected = {
+        "schema_version",
+        "approval_id",
+        "repository",
+        "commit",
+        "artifact_sha256",
+        "manifest_sha256",
+        "issued_at",
+        "expires_at",
+    }
+    fields = frozenset(approval)
+    if fields not in {frozenset(expected), frozenset(expected | {"run_attempt"})}:
+        raise UpdateVerificationError("approval ticket has missing or unknown fields")
     if type(approval["schema_version"]) is not int or approval["schema_version"] != 1:
         raise UpdateVerificationError("unsupported approval ticket schema")
+    if "run_attempt" in approval and (type(approval["run_attempt"]) is not int or approval["run_attempt"] <= 0):
+        raise UpdateVerificationError("approval ticket run attempt is invalid")
     approval_id = approval["approval_id"]
     if not isinstance(approval_id, str) or not APPROVAL_ID_RE.fullmatch(approval_id):
         raise UpdateVerificationError("approval id is invalid")
@@ -602,6 +604,12 @@ class ReleaseVerifier:
         ci_run_id = manifest["attestations"]["ci"]["run_id"]
         ci_run = self._ci_client().get_run(ci_run_id)
         validate_ci_run(ci_run, expected_run_id=ci_run_id, expected_sha=commit)
+        if artifact_id.endswith(".tar.zst"):
+            if approval.get("run_attempt") != ci_run.attempt:
+                raise UpdateVerificationError("bundle approval attempt does not match the verified CI run")
+            bundle_job = [job for job in ci_run.jobs if job.name == REQUIRED_BUNDLE_CI_JOB]
+            if len(bundle_job) != 1 or bundle_job[0].status != "completed" or bundle_job[0].conclusion != "success":
+                raise UpdateVerificationError("bundle CI install acceptance job is pending, missing, or unsuccessful")
         return VerifiedRelease(
             stage_id,
             commit,

@@ -13,9 +13,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
+import tempfile
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -26,11 +29,16 @@ from jarvis_core.release_inbox import (
     INBOX_REPOSITORY,
     ReleaseInbox,
     ReleaseInboxError,
+    _write_file,
     verify_approval_ticket,
 )
 
+try:
+    from .offline_bundle_import import OWNER_INBOX_ROOT, _copy_checked, load_imported_candidate
+except ImportError:
+    from offline_bundle_import import OWNER_INBOX_ROOT, _copy_checked, load_imported_candidate
+
 OWNER_KEY_ROOT = Path.home() / ".config/jarvis-core-owner"
-OWNER_INBOX_ROOT = Path.home() / ".local/share/jarvis-core-owner/artifact-inbox"
 PUBLIC_KEY_PATH = OWNER_KEY_ROOT / "owner-ed25519.pub"
 PRIVATE_KEY_PATH = OWNER_KEY_ROOT / "owner-ed25519.key"
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$")
@@ -200,6 +208,105 @@ def finalize_candidate(
     )
 
 
+def finalize_bundle_candidate(
+    candidate_id: str,
+    *,
+    confirmed_commit: str,
+    confirmed_bundle_sha256: str,
+    typed_confirmation: str,
+    private_key: Ed25519PrivateKey,
+    owner_key: Ed25519PublicKey,
+    staging_root: Path = OWNER_INBOX_ROOT,
+    owner_uid: int | None = None,
+    now: datetime | None = None,
+) -> Path:
+    """Owner-sign one imported CI bundle into the existing verifier stage schema."""
+    owner_uid = os.getuid() if owner_uid is None else owner_uid
+    candidate = load_imported_candidate(candidate_id, staging_root=staging_root, owner_uid=owner_uid)
+    if candidate.commit != confirmed_commit or candidate.sha256 != confirmed_bundle_sha256:
+        raise ReleaseInboxError("typed source SHA or bundle digest does not match the imported candidate")
+    expected_confirmation = f"APPROVE {candidate.commit} {candidate.sha256} CI {candidate.run_id}/{candidate.attempt}"
+    if typed_confirmation != expected_confirmation:
+        raise ReleaseInboxError("one-time approval phrase did not match the exact bundle candidate")
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    manifest = _canonical(
+        {
+            "schema_version": 1,
+            "repository": INBOX_REPOSITORY,
+            "commit": candidate.commit,
+            "artifact": {"id": candidate.artifact_id, "sha256": candidate.sha256},
+            "attestations": {
+                "ci": {"run_id": candidate.run_id, "conclusion": "success"},
+                "schema_migration": {"from": "4", "to": "5", "fixture_result": "passed"},
+                "backup_rollback_plan": (
+                    "Restore the matching pre-cutover database and key/config backup only before any "
+                    "post-cutover write; otherwise stop and recover forward."
+                ),
+            },
+        }
+    )
+    manifest_hash = hashlib.sha256(manifest).hexdigest()
+    approval_id = (
+        "owner-bundle-"
+        + hashlib.sha256(f"{candidate.candidate_id}:{candidate.commit}:{candidate.sha256}".encode("ascii")).hexdigest()[
+            :24
+        ]
+    )
+    issued = now.replace(microsecond=0)
+    approval = _canonical(
+        {
+            "schema_version": 1,
+            "approval_id": approval_id,
+            "repository": INBOX_REPOSITORY,
+            "commit": candidate.commit,
+            "artifact_sha256": candidate.sha256,
+            "manifest_sha256": manifest_hash,
+            "issued_at": issued.isoformat().replace("+00:00", "Z"),
+            "expires_at": (issued + timedelta(hours=24)).isoformat().replace("+00:00", "Z"),
+            "run_attempt": candidate.attempt,
+        }
+    )
+    destination = staging_root / f"release-{approval_id}"
+    if destination.exists() or destination.is_symlink():
+        raise ReleaseInboxError("one-time bundle approval has already been staged")
+    temporary = Path(tempfile.mkdtemp(prefix=".bundle-release-", dir=staging_root))
+    published = False
+    try:
+        bundle_info = os.lstat(candidate.path)
+        _copy_checked(
+            candidate.path,
+            temporary / candidate.artifact_id,
+            source_info=bundle_info,
+            expected_sha256=candidate.sha256,
+        )
+        _write_file(temporary, "release-manifest.json", manifest)
+        _write_file(temporary, "release-manifest.sig", private_key.sign(manifest))
+        _write_file(temporary, "approval-ticket.json", approval)
+        _write_file(temporary, "approval-ticket.sig", private_key.sign(approval))
+        os.chmod(temporary, 0o500)
+        directory_fd = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        os.rename(temporary, destination)
+        published = True
+        root_fd = os.open(staging_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(root_fd)
+        finally:
+            os.close(root_fd)
+    except Exception as exc:
+        if published:
+            raise ReleaseInboxError("release was staged but inbox sync failed; inspect before retry") from exc
+        if not published:
+            with suppress(OSError):
+                os.chmod(temporary, 0o700)
+            shutil.rmtree(temporary, ignore_errors=True)
+        raise
+    return destination
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -215,6 +322,50 @@ def main(
     args = parser.parse_args(argv)
     owner_uid = os.getuid() if owner_uid is None else owner_uid
     try:
+        if args.candidate_id.startswith("bundle-"):
+            candidate = load_imported_candidate(args.candidate_id, staging_root=staging_root, owner_uid=owner_uid)
+            key, private = _load_keys(public_key_path, private_key_path, owner_uid=owner_uid)
+            print(
+                json.dumps(
+                    {
+                        "repository": INBOX_REPOSITORY,
+                        "commit": candidate.commit,
+                        "artifact_id": candidate.artifact_id,
+                        "sha256": candidate.sha256,
+                        "run_id": candidate.run_id,
+                        "run_attempt": candidate.attempt,
+                    },
+                    sort_keys=True,
+                )
+            )
+            commit = input_fn("Re-enter exact commit SHA: ").strip()
+            digest = input_fn("Re-enter exact bundle SHA-256: ").strip()
+            typed = input_fn(
+                f"Type APPROVE {candidate.commit} {candidate.sha256} CI {candidate.run_id}/{candidate.attempt}: "
+            ).strip()
+            path = finalize_bundle_candidate(
+                args.candidate_id,
+                confirmed_commit=commit,
+                confirmed_bundle_sha256=digest,
+                typed_confirmation=typed,
+                private_key=private,
+                owner_key=key,
+                staging_root=staging_root,
+                owner_uid=owner_uid,
+                now=now,
+            )
+            print(
+                json.dumps(
+                    {
+                        "status": "owner_finalized_staged",
+                        "stage": path.name,
+                        "apply_enabled": False,
+                        "next": "copy to the fixed updater stage and run update_runner.py",
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 0
         stage = _candidate_stage(staging_root, args.candidate_id, owner_uid=owner_uid)
         key, private = _load_keys(public_key_path, private_key_path, owner_uid=owner_uid)
         ticket_raw = (stage / "inbox-approval.json").read_bytes()

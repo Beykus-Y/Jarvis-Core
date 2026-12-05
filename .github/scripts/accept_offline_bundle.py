@@ -43,6 +43,7 @@ from deploy.updater.apply_adapter import ZstdReleaseInstaller
 
 
 REQUIRED_JOBS = ("test (3.10)", "test (3.12)", "package-candidate")
+REQUIRED_BUNDLE_JOB = "bundle-install-acceptance"
 
 
 class _FixtureCI:
@@ -156,6 +157,7 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
             "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
             "issued_at": now.isoformat().replace("+00:00", "Z"),
             "expires_at": (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+            "run_attempt": attempt,
         }
         approval_bytes, approval_sig = _signed_bytes(private_key, approval)
         _write(staged / MANIFEST_NAME, manifest_bytes)
@@ -179,7 +181,7 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
             status="completed",
             conclusion="success",
             attempt=attempt,
-            jobs=tuple(CIJob(name, "completed", "success") for name in REQUIRED_JOBS),
+            jobs=tuple(CIJob(name, "completed", "success") for name in (*REQUIRED_JOBS, REQUIRED_BUNDLE_JOB)),
         )
         verified = ReleaseVerifier(
             RunnerPaths(
