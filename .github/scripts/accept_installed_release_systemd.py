@@ -707,20 +707,31 @@ asyncio.run(main())
 
 def _assert_installed_services(app_release: Path) -> None:
     resolved_current = APP_CURRENT.resolve(strict=True)
-    if resolved_current != app_release.resolve(strict=True):
+    expected_release = app_release.resolve(strict=True)
+    if resolved_current != expected_release:
         raise RuntimeError("fixed current link does not resolve to the installed CI release")
     for unit in EXPECTED_UNIT_COMMANDS:
         active = _systemctl("is-active", unit, check=False).stdout.strip()
         props = _systemctl("show", unit, "--property=ExecStart", "--value").stdout.strip()
         if active != "active" or "/opt/jarvis-core-current/.venv/bin/jarvis-core" not in props:
             raise RuntimeError(f"fixed installed-release service is not active or has a wrong ExecStart: {unit}")
-        pid_result = _systemctl("show", unit, "--property=MainPID", "--value")
-        pid = int(pid_result.stdout.strip())
-        if pid <= 1:
-            raise RuntimeError(f"fixed installed-release service has no main process: {unit}")
-        actual_cwd = Path(f"/proc/{pid}/cwd").resolve(strict=True)
-        if actual_cwd != app_release.resolve(strict=True):
-            raise RuntimeError(f"service main process cwd is outside the installed release: {unit}")
+        deadline = time.monotonic() + 5.0
+        actual_cwd: Path | None = None
+        while time.monotonic() < deadline:
+            pid_result = _systemctl("show", unit, "--property=MainPID", "--value")
+            pid = int(pid_result.stdout.strip())
+            if pid > 1:
+                try:
+                    actual_cwd = Path(f"/proc/{pid}/cwd").resolve(strict=True)
+                    if actual_cwd == expected_release:
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.1)
+        if actual_cwd != expected_release:
+            raise RuntimeError(
+                f"service main process cwd is outside the installed release: {unit} (got {actual_cwd}, expected {expected_release})"
+            )
 
 
 def _seed_and_backup_database(work: Path) -> Path:
