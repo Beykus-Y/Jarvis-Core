@@ -69,6 +69,16 @@ def _package_version() -> str:
     return value if _VERSION.fullmatch(value) else "unknown"
 
 
+def _trusted_directory(path: Path, *, owner_uid: int) -> bool:
+    try:
+        info = path.lstat()
+        return (
+            stat.S_ISDIR(info.st_mode) and info.st_uid == owner_uid and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        )
+    except OSError:
+        return False
+
+
 def _core_identity(version: str) -> dict[str, str]:
     try:
         prefix = installed_prefix()
@@ -103,13 +113,15 @@ def _core_identity(version: str) -> dict[str, str]:
             prefix = prefix.resolve(strict=True)
             release_root = prefix.parent
             release_stat = release_root.stat()
-            releases_root = CORE_RELEASES_ROOT.resolve(strict=True)
+            releases_root = CORE_RELEASES_ROOT
             if (
                 prefix.name == ".venv"
                 and release_root.parent == releases_root
                 and _SHA40.fullmatch(release_root.name)
                 and release_stat.st_uid == TRUSTED_INSTALL_OWNER_UID
                 and not release_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                and _trusted_directory(releases_root, owner_uid=TRUSTED_INSTALL_OWNER_UID)
+                and _trusted_directory(releases_root.parent, owner_uid=TRUSTED_INSTALL_OWNER_UID)
             ):
                 return {"commit": release_root.name, "identity_status": "installed_release_path"}
         except OSError:
@@ -124,11 +136,18 @@ def _updater_identity() -> dict[str, str]:
     try:
         if not UPDATER_CURRENT.is_symlink():
             return unknown
+        current_stat = UPDATER_CURRENT.lstat()
+        if current_stat.st_uid != TRUSTED_INSTALL_OWNER_UID or not _trusted_directory(
+            UPDATER_CURRENT.parent, owner_uid=TRUSTED_INSTALL_OWNER_UID
+        ):
+            return unknown
         release_root = UPDATER_CURRENT.resolve(strict=True)
         if release_root.parent != UPDATER_CURRENT.parent / "releases":
             return unknown
+        if not _trusted_directory(release_root.parent, owner_uid=TRUSTED_INSTALL_OWNER_UID):
+            return unknown
         metadata_path = release_root / "updater-runtime.json"
-        document = _read_json(metadata_path, owner_uid=release_root.stat().st_uid)
+        document = _read_json(metadata_path, owner_uid=TRUSTED_INSTALL_OWNER_UID)
         if document is None:
             return unknown
         commit = document.get("commit")
