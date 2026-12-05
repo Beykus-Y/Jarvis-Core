@@ -54,7 +54,7 @@ def _systemd_run(
             "--property=ProtectSystem=strict",
             "--property=PrivateTmp=true",
             "--property=NoNewPrivileges=true",
-            "--property=ReadWritePaths=" + ":".join(map(str, write_paths)),
+            "--property=ReadWritePaths=" + " ".join(map(str, write_paths)),
             "--working-directory=" + str(project),
         ]
     )
