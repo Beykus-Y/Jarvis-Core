@@ -120,6 +120,37 @@ class FixtureTarget:
         self.outcomes.append(outcome)
 
 
+class StopAwareRollbackTarget(FixtureTarget):
+    def __init__(self, *, stop_fail_on=None):
+        super().__init__(fail_candidate_health=True)
+        self.stop_fail_on = stop_fail_on
+        self.stop_calls = 0
+        self.stopped = False
+
+    def status(self):
+        self._status_reads += 1
+        if self.stopped:
+            self.calls.append("status_after_stop")
+            raise apply.UpdateVerificationError("MCP status is unavailable after service stop")
+        self.calls.append("status")
+        return self.initial if self._status_reads == 1 else self.fenced
+
+    def stop_services(self):
+        self.calls.append("stop")
+        self.stop_calls += 1
+        if self.stop_calls == self.stop_fail_on:
+            raise apply.UpdateVerificationError("writer service stop did not complete")
+        self.stopped = True
+
+    def restore(self, previous_commit, backup):
+        assert self.stopped, "database restore requires all writer services to be stopped"
+        super().restore(previous_commit, backup)
+
+    def start_services(self):
+        self.calls.append("start")
+        self.stopped = False
+
+
 def test_apply_is_disabled_before_verification_by_default(tmp_path):
     adapter = apply.ApplyAdapter(NeverVerifier(), NeverLedger(), object())
     with pytest.raises(apply.UpdateApplyDisabled, match="disabled"):
@@ -160,6 +191,95 @@ def test_known_health_failure_rolls_back_only_while_fence_is_closed():
     assert target.calls.count("restore") == 1
     assert target.calls.count("resume") == 1
     assert target.calls.index("restore") < target.calls.index("resume")
+
+
+def test_rollback_uses_fresh_fence_before_stop_and_does_not_rpc_after_mcp_stops():
+    target = StopAwareRollbackTarget()
+    adapter = apply.ApplyAdapter(
+        FixtureVerifier(),
+        FixtureLedger(),
+        target,
+        enabled=True,
+        disposable_target_confirmed=True,
+    )
+
+    result = adapter.apply("stage-1")
+
+    assert result.status == "rolled_back"
+    assert target._status_reads == 3  # final status check occurs only after restored services restart
+    assert "status_after_stop" not in target.calls
+    rollback_stop = len(target.calls) - 1 - target.calls[::-1].index("stop")
+    restore = target.calls.index("restore")
+    restart = len(target.calls) - 1 - target.calls[::-1].index("start")
+    assert rollback_stop < restore < restart
+    assert "status" not in target.calls[rollback_stop + 1 : restore]
+    assert target.calls.index("restore") < target.calls.index("resume")
+
+
+def test_rollback_never_restores_if_writer_stop_does_not_complete():
+    target = StopAwareRollbackTarget(stop_fail_on=2)
+    adapter = apply.ApplyAdapter(
+        FixtureVerifier(),
+        FixtureLedger(),
+        target,
+        enabled=True,
+        disposable_target_confirmed=True,
+    )
+
+    result = adapter.apply("stage-1")
+
+    assert result.status == "manual_recovery"
+    assert "restore" not in target.calls
+    assert "resume" not in target.calls
+
+
+def test_fixed_systemd_stop_waits_until_main_process_is_gone(monkeypatch):
+    control = apply.FixedSystemdControl()
+    first_unit = apply.STOP_ORDER[0]
+    calls = []
+    states = iter(("deactivating\n312\n", "inactive\n0\n"))
+
+    def fake_systemctl(*args, check=True):
+        calls.append(args)
+        if args[0] == "stop":
+            return ""
+        if args[0] == "show" and args[1] == first_unit:
+            return next(states)
+        if args[0] == "show":
+            return "inactive\n0\n"
+        raise AssertionError(f"unexpected systemctl operation {args[0]}")
+
+    monkeypatch.setattr(control, "_systemctl", fake_systemctl)
+    monkeypatch.setattr(apply, "STOP_POLL_SECONDS", 0)
+
+    control.stop_all()
+
+    first_stop = calls.index(("stop", first_unit))
+    first_states = [index for index, call in enumerate(calls) if call[:2] == ("show", first_unit)]
+    second_stop = calls.index(("stop", apply.STOP_ORDER[1]))
+    assert len(first_states) == 2
+    assert first_stop < first_states[0] < first_states[1] < second_stop
+
+
+def test_fixed_systemd_stop_times_out_while_main_process_is_alive(monkeypatch):
+    control = apply.FixedSystemdControl()
+    calls = []
+
+    def fake_systemctl(*args, check=True):
+        calls.append(args)
+        if args[0] == "stop":
+            return ""
+        return "deactivating\n312\n"
+
+    monkeypatch.setattr(control, "_systemctl", fake_systemctl)
+    monkeypatch.setattr(apply, "STOP_WAIT_SECONDS", 0.03)
+    monkeypatch.setattr(apply, "STOP_POLL_SECONDS", 0.01)
+
+    with pytest.raises(apply.UpdateVerificationError, match="fully stop before timeout"):
+        control.stop_all()
+
+    assert calls[0] == ("stop", apply.STOP_ORDER[0])
+    assert all(call[:2] != ("stop", apply.STOP_ORDER[1]) for call in calls)
 
 
 def test_lost_fence_evidence_forbids_database_rollback():

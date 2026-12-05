@@ -60,6 +60,8 @@ MAX_CONFIG_BYTES = 16 * 1024**2
 MAX_KEY_BYTES = 1024 * 1024
 MAX_DB_BYTES = 8 * 1024**3
 DEFAULT_DRAIN_SECONDS = 300
+STOP_WAIT_SECONDS = 20
+STOP_POLL_SECONDS = 0.05
 APPROVED_OUTBOX_GROUP = "jarvis-control"
 
 
@@ -416,8 +418,31 @@ class FixedSystemdControl:
     def stop_all(self) -> None:
         for unit in STOP_ORDER:
             self._systemctl("stop", unit)
-            if self.active(unit):
-                raise UpdateVerificationError("a fixed Jarvis service did not stop")
+            self._wait_until_stopped(unit)
+
+    def _wait_until_stopped(self, unit: str) -> None:
+        deadline = time.monotonic() + STOP_WAIT_SECONDS
+        while True:
+            raw = self._systemctl(
+                "show",
+                unit,
+                "--property=ActiveState",
+                "--property=MainPID",
+                "--value",
+                check=False,
+            )
+            fields = raw.splitlines()
+            if len(fields) != 2 or fields[0] not in {"active", "activating", "deactivating", "inactive", "failed"}:
+                raise UpdateVerificationError("a fixed Jarvis service stop state could not be verified")
+            try:
+                main_pid = int(fields[1])
+            except ValueError as exc:
+                raise UpdateVerificationError("a fixed Jarvis service main process could not be verified") from exc
+            if fields[0] == "inactive" and main_pid == 0:
+                return
+            if time.monotonic() >= deadline:
+                raise UpdateVerificationError("a fixed Jarvis service did not fully stop before timeout")
+            time.sleep(STOP_POLL_SECONDS)
 
     def start_all(self) -> None:
         for unit in START_ORDER:
@@ -1245,18 +1270,14 @@ class ApplyAdapter:
                     reason="fresh fence evidence does not authorize rollback",
                 )
             self.target.record_progress(release, "rollback_requested", generation, release.approval_id)
+            # The fresh MCP fence check above is the final remote observation.
+            # The fixed production stop operation below confirms all three
+            # writer-capable units are inactive; the MCP status endpoint itself
+            # is unavailable once jarvis-core.service has stopped, so do not
+            # attempt another RPC between stopping services and restoring the
+            # database.
             self.target.stop_services()
             self.target.switch(previous_commit)
-            fresh_before_db = self.target.status()
-            if not self._matches_held_fence(fresh_before_db, generation):
-                return self._record_terminal(
-                    release,
-                    status="manual_recovery",
-                    rollback="not_attempted",
-                    started_at=started_at,
-                    health=health,
-                    reason="fresh fence evidence changed before database restore",
-                )
             self.target.restore(previous_commit, backup)
             self.target.record_progress(release, "database_restored", generation, release.approval_id)
             self.target.start_services()
