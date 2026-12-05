@@ -304,6 +304,25 @@ class AgentControlService:
 
     # ------------------------------------------------------------------- tasks
 
+    def _existing_task_response(
+        self,
+        task_id: str,
+        fingerprint: str,
+        legacy_fingerprint: str,
+        *,
+        allow_legacy_retry: bool,
+    ) -> dict[str, Any] | None:
+        existing = self.repository.get_if_exists(task_id)
+        if existing is None:
+            return None
+        is_legacy_retry = allow_legacy_retry and existing["request_hash"] == legacy_fingerprint
+        if existing["request_hash"] != fingerprint and not is_legacy_retry:
+            raise AgentTaskConflict(f"Task ID already exists with different input: {task_id}")
+        view = self._view(existing)
+        view["idempotent"] = True
+        view["created"] = False
+        return view
+
     def start(
         self,
         *,
@@ -373,24 +392,27 @@ class AgentControlService:
                 **({"remote_branch": remote_branch} if explicit_remote_branch else {}),
             }
         )
+        allow_legacy_retry = not explicit_base_ref and not explicit_remote_branch and expected_base_sha is None
+        existing_response = self._existing_task_response(
+            task_id,
+            fingerprint,
+            legacy_fingerprint,
+            allow_legacy_retry=allow_legacy_retry,
+        )
+        if existing_response is not None:
+            return existing_response
         with (
             self.maintenance.admission(),
             project_sync_lock(self.settings.data_dir / "agent-git-locks", project),
         ):
-            existing = self.repository.get_if_exists(task_id)
-            if existing is not None:
-                is_legacy_retry = (
-                    not explicit_base_ref
-                    and not explicit_remote_branch
-                    and expected_base_sha is None
-                    and existing["request_hash"] == legacy_fingerprint
-                )
-                if existing["request_hash"] != fingerprint and not is_legacy_retry:
-                    raise AgentTaskConflict(f"Task ID already exists with different input: {task_id}")
-                view = self._view(existing)
-                view["idempotent"] = True
-                view["created"] = False
-                return view
+            existing_response = self._existing_task_response(
+                task_id,
+                fingerprint,
+                legacy_fingerprint,
+                allow_legacy_retry=allow_legacy_retry,
+            )
+            if existing_response is not None:
+                return existing_response
             sync_evidence = None
             if remote_branch is not None:
                 sync = ProjectGitSync().sync(project_path, remote_branch)
