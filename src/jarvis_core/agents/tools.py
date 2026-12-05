@@ -91,7 +91,8 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     @mcp.tool(
         title="Start a real agent task",
         description=(
-            "Queue a real executor task in the independent supervisor and return immediately. "
+            "Queue a real executor task in the independent supervisor. When remote_branch is supplied, "
+            "perform a bounded fetch and SHA check before queueing. "
             "Only allowlisted projects and exact allowlisted models are accepted. The task runs "
             "in an isolated git worktree created from base_ref (default HEAD); expected_base_sha "
             "can require an exact commit match. Set remote_branch to fetch that exact origin branch before "
