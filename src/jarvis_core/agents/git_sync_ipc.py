@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import socket
+import struct
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +41,21 @@ def request_sync(data_dir: Path, project: str, branch: str) -> dict[str, Any]:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(RPC_TIMEOUT_SECONDS)
             client.connect(path if isinstance(path, bytes) else str(path))
+            if not hasattr(socket, "SO_PEERCRED"):
+                raise AgentValidationError("project sync supervisor identity is unavailable")
+            _pid, peer_uid, _gid = struct.unpack(
+                "3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            )
+            if peer_uid != os.getuid():
+                raise AgentValidationError("project sync supervisor identity is not trusted")
             client.sendall(payload)
             response = bytearray()
+            deadline = time.monotonic() + RPC_TIMEOUT_SECONDS
             while len(response) <= MAX_FRAME:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("project sync response timed out")
+                client.settimeout(remaining)
                 chunk = client.recv(min(1024, MAX_FRAME + 1 - len(response)))
                 if not chunk:
                     break

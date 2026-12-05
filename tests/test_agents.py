@@ -1477,3 +1477,40 @@ def test_project_sync_lock_has_optional_bounded_wait(tmp_path: Path):
         project_sync_lock(root, "demo", timeout_seconds=0.01),
     ):
         raise AssertionError("contended lock unexpectedly acquired")
+
+
+def test_project_sync_client_rejects_untrusted_supervisor_before_sending(tmp_path: Path, monkeypatch):
+    import os
+    import struct
+
+    from jarvis_core.agents import git_sync_ipc
+    from jarvis_core.errors import AgentValidationError
+
+    class FakeSocket:
+        sent = False
+
+        def __init__(self, *_args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def settimeout(self, _timeout):
+            pass
+
+        def connect(self, _path):
+            pass
+
+        def getsockopt(self, _level, _option, _length):
+            return struct.pack("3i", 123, os.getuid() + 1, os.getgid())
+
+        def sendall(self, _payload):
+            type(self).sent = True
+
+    monkeypatch.setattr(git_sync_ipc.socket, "socket", FakeSocket)
+    with pytest.raises(AgentValidationError, match="identity is not trusted"):
+        git_sync_ipc.request_sync(tmp_path, "demo", "DEV")
+    assert FakeSocket.sent is False

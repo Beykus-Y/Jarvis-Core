@@ -90,6 +90,7 @@ class AgentSupervisor:
         self._spool_uids = allowed_spool_uids(settings.executor_user)
         self._git_sync_server: asyncio.AbstractServer | None = None
         self._git_sync_socket = socket_path(settings.data_dir)
+        self._git_sync_socket_identity: tuple[int, int] | None = None
 
     # --------------------------------------------------------------------- lifecycle
 
@@ -194,6 +195,8 @@ class AgentSupervisor:
             self._handle_git_sync_request, path=str(path), limit=MAX_FRAME + 1
         )
         os.chmod(path, 0o600)
+        info = path.lstat()
+        self._git_sync_socket_identity = (info.st_dev, info.st_ino)
 
     async def _stop_git_sync_server(self) -> None:
         server, self._git_sync_server = self._git_sync_server, None
@@ -203,8 +206,13 @@ class AgentSupervisor:
         if isinstance(self._git_sync_socket, Path):
             with suppress(FileNotFoundError):
                 info = self._git_sync_socket.lstat()
-                if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
+                if (
+                    stat.S_ISSOCK(info.st_mode)
+                    and info.st_uid == os.getuid()
+                    and self._git_sync_socket_identity == (info.st_dev, info.st_ino)
+                ):
                     self._git_sync_socket.unlink()
+        self._git_sync_socket_identity = None
 
     async def _handle_git_sync_request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         response: dict[str, Any] = {"ok": False, "evidence": None, "error": "invalid_request"}
