@@ -231,7 +231,7 @@ def _assert_live_pathname_socket_has_single_owner(
             )
             if duplicate_result.returncode == 0:
                 raise AssertionError("second supervisor unexpectedly acquired the live state directory")
-            duplicate_log = _run(
+            duplicate_log = duplicate_result.stdout + duplicate_result.stderr + _run(
                 ["sudo", "-n", "journalctl", "--no-pager", "-u", duplicate, "-n", "20"],
                 check=False,
             ).stdout
