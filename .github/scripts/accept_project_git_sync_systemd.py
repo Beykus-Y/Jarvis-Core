@@ -13,11 +13,10 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "src"))
+from jarvis_core.agents.git_sync_ipc import socket_path
+from mcp import Client
 
-from jarvis_core.agents.git_sync_ipc import socket_path  # noqa: E402
-from mcp import Client  # noqa: E402
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _run(argv: list[str], *, check: bool = True, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -254,7 +253,6 @@ def main() -> None:
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": str(runner_home),
-            "PYTHONPATH": str(ROOT / "src"),
             "PYTHONDONTWRITEBYTECODE": "1",
             "JARVIS_DATA_DIR": str(state),
             "JARVIS_DB_PATH": str(state / "jarvis.db"),

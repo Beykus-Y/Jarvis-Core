@@ -46,7 +46,7 @@ jobs:
         with:
           python-version: "3.10"
       - name: Install installed-runtime dependencies
-        run: python -m pip install -e .
+        run: python -m pip install .
       - name: Exercise MCP and supervisor under separate systemd Git fences
         run: python .github/scripts/accept_project_git_sync_systemd.py
   package-candidate:
