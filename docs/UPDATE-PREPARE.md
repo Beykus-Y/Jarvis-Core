@@ -123,6 +123,40 @@ bootstrap, transport, approval и apply, но не объявляет их end-t
 CI/job mismatch, неверный wheel digest, отсутствие owner approval либо любое
 unknown по обязательному precondition означает **fail closed: update запрещён**.
 
+## Offline owner handoff (stacked follow-up)
+
+`deploy/updater/offline_owner_handoff.py <candidate-id>` is an offline owner
+operation for a candidate already present in the sealed
+`~/.local/share/jarvis-core-owner/artifact-inbox` directory. It prints the exact repository, commit, wheel SHA-256, CI
+run/attempt, and artifact ID; the owner re-enters commit and digest and types
+`APPROVE <commit> <wheel-sha256> CI <run-id>/<attempt>`. The command uses the
+existing pinned Ed25519 public key and its matching private key from the
+owner workstation's fixed `~/.config/jarvis-core-owner/` directory (private
+key mode 0400; the public key must match the trust anchor already pinned for
+the host verifier). It creates the final manifest, a separate 24-hour approval, and signed
+candidate binding through `ReleaseInbox.publish_owner_finalization`. The
+approval ID is stable for this candidate, so the sealed `release-<id>` stage
+cannot be finalized twice in the same staging root. Wrong re-entry, an unsafe
+file, a key mismatch, or an existing stage fails closed.
+
+This step is local signing and staging only. The owner must independently
+confirm that the named run and required jobs succeeded. The strict
+`deploy/updater/update_runner.py <stage-id>` verifier still checks the real
+GitHub Actions run and jobs from the fixed host token; no CI response is
+stubbed in this command or in the product path. The verifier remains the gate
+before any later owner-controlled operation, and apply remains disabled here.
+The command does not download or transfer artifacts, accept URLs/paths from
+callers, execute a shell, access the host, or install a key. The Actions
+artifact transport adapter and the bootstrap procedure for placing a
+previously verified candidate in the owner's fixed inbox are still absent.
+Consequently this closes the local owner-finalization seam but is not yet a
+complete first-run handoff or SSH-free update path. In particular, there is
+not yet a candidate transfer into that owner-side inbox or a transfer of the
+resulting strict stage to the fixed updater host directory. Tests use ephemeral keys
+and a fake Actions source only to prepare a temporary verified-candidate
+fixture; actual private CI, owner key provisioning, and host acceptance were
+not exercised.
+
 ## Разделение ответственности и acceptance для будущего updater
 
 MCP `prepare_update` остаётся read-only: не скачивает и не собирает, не вызывает

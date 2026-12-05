@@ -413,7 +413,7 @@ class ReleaseInbox:
 
     def __init__(
         self,
-        source: ActionsArtifactSource,
+        source: ActionsArtifactSource | None,
         owner_key: Ed25519PublicKey,
         *,
         staging_root: Path = INBOX_STAGING_ROOT,
@@ -432,6 +432,8 @@ class ReleaseInbox:
         ticket_signature: bytes,
         manifest_signature: bytes,
     ) -> Path:
+        if self.source is None:
+            raise ReleaseInboxError("Actions artifact source is not configured")
         approval = verify_approval_ticket(
             ticket_bytes,
             ticket_signature,
