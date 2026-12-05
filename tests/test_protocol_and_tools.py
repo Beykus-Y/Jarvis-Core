@@ -183,6 +183,54 @@ async def test_update_tools_compare_candidate_with_installed_identity_without_ne
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("installed_version", "installed_commit", "release_tag", "expected_candidate", "expected_available", "reason"),
+    [
+        ("0.2.3", "a" * 40, "v0.2.4", True, True, None),
+        ("0.2.5", "a" * 40, "v0.2.4", False, False, "installed_version_newer"),
+        ("0.2.4", "unknown", "v0.2.4", False, None, None),
+        ("0.2.4", "a" * 40, "v0.2.5", True, True, None),
+    ],
+)
+async def test_update_check_handles_unknown_mismatched_and_newer_installed_identity(
+    server,
+    monkeypatch,
+    installed_version,
+    installed_commit,
+    release_tag,
+    expected_candidate,
+    expected_available,
+    reason,
+):
+    installed = {
+        "core": {"version": installed_version, "commit": installed_commit, "identity_status": "installed_manifest"},
+        "updater": {"version": "unknown", "commit": "unknown", "identity_status": "missing_or_invalid_manifest"},
+    }
+    monkeypatch.setattr(self_update_module, "get_installed_identity", lambda: installed)
+
+    class FixedReleaseSource:
+        def resolve_release(self, _target):
+            return ReleaseCandidate(
+                tag=release_tag,
+                commit="c" * 40,
+                asset_name="jarvis-core-offline-" + "c" * 40 + ".tar.zst",
+                asset_sha256="b" * 64,
+                updater_asset_name=None,
+                updater_asset_sha256=None,
+                published_at="",
+                html_url="https://example.invalid/release",
+            )
+
+    server.application.runtime.self_update.release_source = FixedReleaseSource()
+    async with Client(server.url) as client:
+        check = (await client.call_tool("check_core_updates", {"target": "latest"})).structured_content
+    assert (check["candidate"] is not None) is expected_candidate
+    assert check["update_available"] is expected_available
+    assert check["update_suppressed_reason"] == reason
+    assert check["latest_release"]["commit"] == "c" * 40
+
+
+@pytest.mark.asyncio
 async def test_legacy_client_handshake_works(server):
     async with Client(server.url, mode="legacy") as client:
         assert client.protocol_version == "2025-11-25"

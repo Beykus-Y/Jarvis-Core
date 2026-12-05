@@ -62,6 +62,7 @@ jobs:
           APP_WHEEL="$(find dist/wheel -maxdepth 1 -name '*.whl' -print -quit)"
           cp "$APP_WHEEL" "$WHEELHOUSE/"
           APP_VERSION="$(python -c 'import tomli; print(tomli.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          export APP_VERSION
           APP_SHA256="$(sha256sum "$WHEELHOUSE/$(basename "$APP_WHEEL")" | cut -d' ' -f1)"
           printf 'jarvis-core==%s --hash=sha256:%s\n' "$APP_VERSION" "$APP_SHA256" \
             > "$WHEELHOUSE/app-wheel-requirements.txt"
@@ -121,7 +122,7 @@ jobs:
           PY
 
           PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
-            'import sys; from jarvis_core.installed_identity import get_installed_identity; identity=get_installed_identity()["core"]; assert identity["version"] == "0.2.4" and identity["commit"] == sys.argv[1]' "$SOURCE_SHA"
+            'import os, sys; from jarvis_core.installed_identity import get_installed_identity; identity=get_installed_identity()["core"]; assert identity["version"] == os.environ["APP_VERSION"] and identity["commit"] == sys.argv[1]' "$SOURCE_SHA"
 
           PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
           import json
