@@ -1514,3 +1514,27 @@ def test_project_sync_client_rejects_untrusted_supervisor_before_sending(tmp_pat
     with pytest.raises(AgentValidationError, match="identity is not trusted"):
         git_sync_ipc.request_sync(tmp_path, "demo", "DEV")
     assert FakeSocket.sent is False
+
+
+@pytest.mark.asyncio
+async def test_git_sync_shutdown_does_not_unlink_replaced_socket(agent_cfg, tmp_path: Path):
+    import socket
+
+    path = tmp_path / "agent-git-sync.sock"
+    previous = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    previous.bind(str(path))
+    identity = path.lstat()
+    previous.close()
+    path.unlink()
+    replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    replacement.bind(str(path))
+
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor._git_sync_socket = path
+    supervisor._git_sync_socket_identity = (identity.st_dev, identity.st_ino)
+    try:
+        await supervisor._stop_git_sync_server()
+        assert path.is_socket()
+    finally:
+        replacement.close()
+        path.unlink()

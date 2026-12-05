@@ -23,7 +23,8 @@ from mcp import Client  # noqa: E402
 def _run(argv: list[str], *, check: bool = True, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     if check and result.returncode:
-        raise RuntimeError(f"fixture command failed ({result.returncode}): {' '.join(argv[:4])}")
+        detail = (result.stderr or result.stdout).strip()[-1000:]
+        raise RuntimeError(f"fixture command failed ({result.returncode}): {' '.join(argv[:4])}; {detail}")
     return result
 
 
@@ -251,7 +252,7 @@ def main() -> None:
             "JARVIS_ALLOW_LOOPBACK_HTTP_WEBHOOKS": "1",
         }
         common_write = [state]
-        supervisor_write = [state, project, worktrees, artifacts, fake_bin]
+        supervisor_write = [state, project, worktrees, artifacts]
         # Prove a fetch attempted under the MCP unit's exact read-only project
         # fence fails, with the existing tracking ref unchanged.
         probe = (
