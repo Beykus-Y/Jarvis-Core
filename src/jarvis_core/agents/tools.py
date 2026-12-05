@@ -71,12 +71,33 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             raise ToolError(str(exc)) from exc
 
     @mcp.tool(
+        title="Sync an allowed project branch",
+        description=(
+            "Fetch one exact branch from the project's configured origin into its matching remote-tracking ref. "
+            "The project working tree is not checked out or modified. Requires write scope."
+        ),
+        annotations=WRITE_SAFE,
+        meta=write_meta,
+    )
+    async def sync_project(project: str, branch: str) -> dict[str, Any]:
+        require_tool_scope(WRITE_SCOPE)
+        try:
+            return await asyncio.to_thread(service.sync_project, project=project, branch=branch)
+        except (AgentValidationError, ProjectNotAllowed) as exc:
+            raise ToolError(str(exc)) from exc
+        except (MaintenanceFenced, MaintenanceError) as exc:
+            raise ToolError("Project sync is fenced by maintenance") from exc
+
+    @mcp.tool(
         title="Start a real agent task",
         description=(
-            "Queue a real executor task in the independent supervisor and return immediately. "
+            "Queue a real executor task in the independent supervisor. When remote_branch is supplied, "
+            "perform a bounded fetch and SHA check before queueing. "
             "Only allowlisted projects and exact allowlisted models are accepted. The task runs "
             "in an isolated git worktree created from base_ref (default HEAD); expected_base_sha "
-            "can require an exact commit match. Large logs/results are retrieved separately. Write operation."
+            "can require an exact commit match. Set remote_branch or use canonical "
+            "base_ref=refs/remotes/origin/<branch> to fetch that exact origin branch before the SHA check; "
+            "other explicit base_ref values remain local. Large logs/results are retrieved separately. Write operation."
         ),
         annotations=WRITE_SAFE,
         meta=write_meta,
@@ -93,6 +114,7 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         worktree: str | None = None,
         base_ref: str | None = None,
         expected_base_sha: str | None = None,
+        remote_branch: str | None = None,
     ) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
@@ -109,6 +131,7 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                 worktree=worktree,
                 base_ref=base_ref,
                 expected_base_sha=expected_base_sha,
+                remote_branch=remote_branch,
             )
         except (AgentValidationError, AgentTaskConflict, ExecutorUnavailable, ProjectNotAllowed) as exc:
             raise ToolError(str(exc)) from exc

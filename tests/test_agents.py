@@ -1123,3 +1123,301 @@ async def test_mcp_task_uses_verified_base_sha_without_touching_main(
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=15)
         await runtime.stop()
+
+
+def _git(path: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(path), *args], capture_output=True, text=True, check=True, timeout=10
+    ).stdout.strip()
+
+
+@pytest.mark.asyncio
+async def test_mcp_sync_and_remote_task_fetch_exact_branch_without_touching_dirty_clone(
+    settings, fake_opencode: FakeOpenCode, project_root: Path, server_factory
+):
+    remote = settings.data_dir.parent / "demo.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    project = project_root / "demo"
+    _git(project, "branch", "-M", "DEV")
+    _git(project, "remote", "add", "origin", str(remote))
+    _git(project, "push", "-u", "origin", "DEV")
+    subprocess.run(["git", "--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/DEV"], check=True)
+    old_sha = _git(project, "rev-parse", "HEAD")
+
+    publisher = settings.data_dir.parent / "publisher"
+    subprocess.run(["git", "clone", "-q", str(remote), str(publisher)], check=True)
+    _git(publisher, "config", "user.email", "test@example.invalid")
+    _git(publisher, "config", "user.name", "Test")
+    (publisher / "README.md").write_text("# remote advance\n")
+    _git(publisher, "add", "README.md")
+    _git(publisher, "commit", "-qm", "remote advance")
+    _git(publisher, "push", "origin", "DEV")
+    _git(publisher, "tag", "release-fixture")
+    _git(publisher, "push", "origin", "refs/tags/release-fixture")
+    remote_sha = _git(publisher, "rev-parse", "HEAD")
+    assert remote_sha != old_sha
+
+    # This tracked local edit must survive fetch and must never be checked out.
+    (project / "README.md").write_text("# local dirty content\n")
+    cfg = agent_settings(settings, fake_opencode, project_root)
+    run_count_file = settings.data_dir.parent / "remote-sync-opencode-runs.txt"
+    fake_opencode.set_control(text="remote base accepted", sleep_seconds=0.05, run_count_file=str(run_count_file))
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    supervisor = AgentSupervisor(cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
+    server = server_factory(cfg)
+    try:
+        async with Client(server.url) as client:
+            wrong_sha = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "Must fail after fetching the requested branch.",
+                    "task_id": "remote-sha-mismatch",
+                    "base_ref": "refs/remotes/origin/DEV",
+                    "expected_base_sha": "0" * 40,
+                },
+            )
+            assert wrong_sha.is_error
+            assert "base ref mismatch" in wrong_sha.content[0].text
+            assert "before_sha=" in wrong_sha.content[0].text
+            assert f"after_sha={remote_sha}" in wrong_sha.content[0].text
+            assert runtime.agents.repository.get_if_exists("remote-sha-mismatch") is None
+
+            synced = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
+            assert synced.is_error is False, synced.content
+            evidence = synced.structured_content
+            assert evidence == {
+                "project": "demo",
+                "branch": "DEV",
+                "before_sha": remote_sha,
+                "after_sha": remote_sha,
+                "result": "synced",
+                "reason": None,
+            }
+            assert _git(project, "rev-parse", "HEAD") == old_sha
+            tag_ref = subprocess.run(
+                ["git", "-C", str(project), "show-ref", "--verify", "--quiet", "refs/tags/release-fixture"],
+                check=False,
+            )
+            assert tag_ref.returncode == 1
+            assert (project / "README.md").read_text() == "# local dirty content\n"
+
+            outside = await client.call_tool("sync_project", {"project": "../outside", "branch": "DEV"})
+            assert outside.is_error
+            invalid = await client.call_tool("sync_project", {"project": "demo", "branch": "--upload-pack=x"})
+            assert invalid.is_error
+
+            started = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "Use the verified remote SHA.",
+                    "task_id": "remote-sha-accepted",
+                    "branch": "jarvis/remote-sha-accepted",
+                    "base_ref": "refs/remotes/origin/DEV",
+                    "expected_base_sha": remote_sha,
+                },
+            )
+            assert started.is_error is False, started.content
+            task = started.structured_content
+            assert task["base_ref"] == "refs/remotes/origin/DEV"
+            assert task["base_sha"] == remote_sha
+            assert task["git_sync"] == {
+                "before_sha": remote_sha,
+                "after_sha": remote_sha,
+                "result": "synced",
+                "reason": None,
+            }
+            status = await wait_status(runtime.agents, task["task_id"], {"completed", "failed", "interrupted"})
+            assert status["status"] == "completed", status
+            assert status["base_sha"] == remote_sha
+            workdir = Path(
+                runtime.db.fetchone("SELECT workdir FROM agent_tasks WHERE id=?", (task["task_id"],))["workdir"]
+            )
+            assert _git(workdir, "rev-parse", "HEAD") == remote_sha
+            assert _git(project, "rev-parse", "HEAD") == old_sha
+            assert (project / "README.md").read_text() == "# local dirty content\n"
+            assert run_count_file.read_text().splitlines() == ["run"]
+
+            # A remote rewind is rejected without moving the confirmed tracking ref.
+            _git(publisher, "reset", "--hard", old_sha)
+            _git(publisher, "push", "--force", "origin", "DEV")
+            rewound = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
+            assert rewound.is_error is False
+            assert rewound.structured_content["result"] == "failed"
+            assert rewound.structured_content["reason"] == "non_fast_forward"
+            assert rewound.structured_content["before_sha"] == remote_sha
+            assert rewound.structured_content["after_sha"] == remote_sha
+            assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == remote_sha
+    finally:
+        server.stop()
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=15)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_mcp_sync_project_is_blocked_by_maintenance_and_does_not_fetch(
+    settings, fake_opencode: FakeOpenCode, project_root: Path, server_factory
+):
+    remote = settings.data_dir.parent / "maintenance.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    project = project_root / "demo"
+    _git(project, "branch", "-M", "DEV")
+    _git(project, "remote", "add", "origin", str(remote))
+    _git(project, "push", "-u", "origin", "DEV")
+    subprocess.run(["git", "--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/DEV"], check=True)
+    project_sha = _git(project, "rev-parse", "HEAD")
+    publisher = settings.data_dir.parent / "maintenance-publisher"
+    subprocess.run(["git", "clone", "-q", str(remote), str(publisher)], check=True)
+    _git(publisher, "config", "user.email", "test@example.invalid")
+    _git(publisher, "config", "user.name", "Test")
+    (publisher / "next.txt").write_text("next\n")
+    _git(publisher, "add", "next.txt")
+    _git(publisher, "commit", "-qm", "advance")
+    _git(publisher, "push", "origin", "DEV")
+
+    cfg = agent_settings(settings, fake_opencode, project_root)
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    server = server_factory(cfg)
+    try:
+        runtime.maintenance.begin_drain()
+        async with Client(server.url) as client:
+            result = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
+            assert result.is_error
+            task = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "Must be blocked before fetch or model start.",
+                    "task_id": "maintenance-blocked-fetch",
+                    "remote_branch": "DEV",
+                },
+            )
+            assert task.is_error
+            assert "maintenance" in task.content[0].text.lower()
+            # The prior tracking ref remains at the initial SHA: no fetch was admitted.
+            assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == project_sha
+    finally:
+        server.stop()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_mcp_parallel_sync_requests_are_serialized_per_project(
+    settings, fake_opencode: FakeOpenCode, project_root: Path, server_factory, monkeypatch
+):
+    import threading
+    import time
+
+    from jarvis_core.agents.git_sync import ProjectGitSync
+
+    remote = settings.data_dir.parent / "parallel.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    project = project_root / "demo"
+    _git(project, "branch", "-M", "DEV")
+    _git(project, "remote", "add", "origin", str(remote))
+    _git(project, "push", "-u", "origin", "DEV")
+    subprocess.run(["git", "--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/DEV"], check=True)
+
+    state_lock = threading.Lock()
+    state = {"active": 0, "maximum": 0}
+    original_sync = ProjectGitSync.sync
+
+    def observed_sync(self, project_path, branch):
+        with state_lock:
+            state["active"] += 1
+            state["maximum"] = max(state["maximum"], state["active"])
+        try:
+            time.sleep(0.05)
+            return original_sync(self, project_path, branch)
+        finally:
+            with state_lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(ProjectGitSync, "sync", observed_sync)
+    cfg = agent_settings(settings, fake_opencode, project_root)
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    server = server_factory(cfg)
+    try:
+        async with Client(server.url) as client:
+            results = await asyncio.gather(
+                client.call_tool("sync_project", {"project": "demo", "branch": "DEV"}),
+                client.call_tool(
+                    "start_agent_task",
+                    {
+                        "project": "demo",
+                        "model": "opencode/test-model",
+                        "prompt": "Queue from the exact remote branch.",
+                        "task_id": "parallel-remote-start",
+                        "remote_branch": "DEV",
+                    },
+                ),
+            )
+            missing = await client.call_tool("sync_project", {"project": "demo", "branch": "not-on-origin"})
+        assert all(not result.is_error for result in results), [result.content for result in results]
+        assert results[1].structured_content["base_sha"] == _git(project, "rev-parse", "refs/remotes/origin/DEV")
+        assert state["maximum"] == 1
+        assert missing.is_error is False
+        assert missing.structured_content["result"] == "failed"
+        assert missing.structured_content["reason"] == "fetch_rejected"
+    finally:
+        server.stop()
+        await runtime.stop()
+
+
+def test_git_sync_reports_post_fetch_failure_and_cleans_temporary_ref(project_root: Path, tmp_path: Path, monkeypatch):
+    from jarvis_core.agents.git_sync import ProjectGitSync
+
+    remote = tmp_path / "post-fetch.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    project = project_root / "demo"
+    _git(project, "branch", "-M", "DEV")
+    _git(project, "remote", "add", "origin", str(remote))
+    _git(project, "push", "-u", "origin", "DEV")
+    subprocess.run(["git", "--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/DEV"], check=True)
+    before_sha = _git(project, "rev-parse", "HEAD")
+
+    publisher = tmp_path / "post-fetch-publisher"
+    subprocess.run(["git", "clone", "-q", str(remote), str(publisher)], check=True)
+    _git(publisher, "config", "user.email", "test@example.invalid")
+    _git(publisher, "config", "user.name", "Test")
+    (publisher / "next.txt").write_text("fetched commit\n")
+    _git(publisher, "add", "next.txt")
+    _git(publisher, "commit", "-qm", "advance after fetch")
+    _git(publisher, "push", "origin", "DEV")
+    candidate_sha = _git(publisher, "rev-parse", "HEAD")
+
+    original_run = ProjectGitSync._run
+    observed = {"fetch_completed": False}
+
+    def fail_ancestry(project_path, args, **kwargs):
+        if "fetch" in args:
+            observed["fetch_completed"] = True
+        if args[0] == "merge-base":
+            raise subprocess.TimeoutExpired("git merge-base", 5)
+        return original_run(project_path, args, **kwargs)
+
+    monkeypatch.setattr(ProjectGitSync, "_run", staticmethod(fail_ancestry))
+    result = ProjectGitSync().sync(project, "DEV")
+    assert observed["fetch_completed"] is True
+    assert result == {
+        "before_sha": before_sha,
+        "after_sha": before_sha,
+        "result": "failed",
+        "reason": "ancestry_check_failed",
+    }
+    assert _git(project, "for-each-ref", "--format=%(refname)", "refs/jarvis-sync") == ""
+    assert (
+        subprocess.run(
+            ["git", "-C", str(project), "cat-file", "-e", f"{candidate_sha}^{{commit}}"], check=False
+        ).returncode
+        == 0
+    )
