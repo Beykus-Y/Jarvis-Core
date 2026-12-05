@@ -10,13 +10,13 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
 
 import httpx2
 import pytest
-import zstandard
 from starlette.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,7 +158,12 @@ def _build_tar_zst(dest: Path, prefix: str, files: dict[str, tuple[bytes, int]])
             info.size = len(content)
             info.mode = mode
             tar.addfile(info, io.BytesIO(content))
-    compressed = zstandard.ZstdCompressor(level=3).compress(buf.getvalue())
+    compressed = subprocess.run(
+        ["zstd", "-q", "-c"],
+        input=buf.getvalue(),
+        capture_output=True,
+        check=True,
+    ).stdout
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(compressed)
     return dest
