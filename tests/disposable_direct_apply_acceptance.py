@@ -88,21 +88,25 @@ def _validate_systemd_manager_probe(state_result, api_result) -> dict[str, str] 
 
 
 def _assert_systemd_manager(fixture) -> dict[str, str]:
-    """Require an operational manager; don't mistake the aggregate degraded bit for a dead API."""
-    state_result = fixture._run(
-        ["/usr/bin/systemctl", "is-system-running"],
-        check=False,
-        timeout=10,
-    )
-    api_result = fixture._run(
-        ["/usr/bin/systemctl", "show", "--property=Version", "--value"],
-        check=False,
-        timeout=10,
-    )
-    probe = _validate_systemd_manager_probe(state_result, api_result)
-    safe_state = state_result.stdout.strip()
-    if safe_state not in {"running", "degraded"}:
-        safe_state = "unknown"
+    """Require an operational manager; wait briefly if a fresh VM is still finishing boot."""
+    deadline = time.monotonic() + 30.0
+    while True:
+        state_result = fixture._run(
+            ["/usr/bin/systemctl", "is-system-running"],
+            check=False,
+            timeout=10,
+        )
+        api_result = fixture._run(
+            ["/usr/bin/systemctl", "show", "--property=Version", "--value"],
+            check=False,
+            timeout=10,
+        )
+        probe = _validate_systemd_manager_probe(state_result, api_result)
+        raw_state = state_result.stdout.strip()
+        if probe is not None or raw_state != "starting" or time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    safe_state = raw_state if raw_state in {"running", "degraded", "starting"} else "unknown"
     print(
         "disposable systemd preflight: "
         f"state={safe_state} manager_api={'reachable' if probe else 'unavailable'}"
