@@ -130,26 +130,6 @@ async def _exercise(project: Path, state: Path, remote_sha: str, port: int, init
         assert not synced.is_error, synced.content
         assert synced.structured_content["after_sha"] == remote_sha
 
-        _run(["sudo", "-n", "systemctl", "stop", "jarvis-git-sync-supervisor-fixture"], timeout=30)
-        unavailable = await client.call_tool(
-            "start_agent_task",
-            {
-                "project": "demo",
-                "executor": "opencode",
-                "model": "opencode/test-model",
-                "prompt": "An unavailable supervisor must not queue.",
-                "task_id": "systemd-supervisor-unavailable",
-                "remote_branch": "DEV",
-            },
-        )
-        assert unavailable.is_error
-        no_queue = await client.call_tool(
-            "get_agent_task_status", {"task_id": "systemd-supervisor-unavailable"}
-        )
-        assert no_queue.is_error
-        _run(["sudo", "-n", "systemctl", "start", "jarvis-git-sync-supervisor-fixture"], timeout=30)
-        _wait_active("jarvis-git-sync-supervisor-fixture", "active")
-
         accepted = await client.call_tool(
             "start_agent_task",
             {
@@ -178,6 +158,27 @@ async def _exercise(project: Path, state: Path, remote_sha: str, port: int, init
         assert status.structured_content["base_sha"] == remote_sha
         assert _git(project, "rev-parse", "HEAD") == initial_sha
         assert _git(project, "status", "--porcelain") == ""
+
+
+async def _assert_unavailable_supervisor_does_not_queue(port: int) -> None:
+    async with Client(f"http://127.0.0.1:{port}/mcp") as client:
+        unavailable = await client.call_tool(
+            "start_agent_task",
+            {
+                "project": "demo",
+                "executor": "opencode",
+                "model": "opencode/test-model",
+                "prompt": "An unavailable supervisor must not queue.",
+                "task_id": "systemd-supervisor-unavailable",
+                "base_ref": "refs/remotes/origin/DEV",
+                "expected_base_sha": "0" * 40,
+            },
+        )
+        assert unavailable.is_error
+        no_queue = await client.call_tool(
+            "get_agent_task_status", {"task_id": "systemd-supervisor-unavailable"}
+        )
+        assert no_queue.is_error
 
 
 def main() -> None:
@@ -287,16 +288,6 @@ def main() -> None:
         mcp = "jarvis-git-sync-mcp-fixture"
         try:
             _start_unit(
-                [sys.executable, "-m", "jarvis_core.cli", "supervisor", "--data-dir", str(state)],
-                unit=supervisor,
-                project=project,
-                state=state,
-                writable=supervisor_write,
-                env=env,
-                readonly_project=False,
-            )
-            _wait_active(supervisor, "active")
-            _start_unit(
                 [
                     sys.executable,
                     "-m",
@@ -316,13 +307,24 @@ def main() -> None:
                 env=env,
             )
             _wait_active(mcp, "active")
+            _wait_tcp(port)
+            asyncio.run(_assert_unavailable_supervisor_does_not_queue(port))
+            _start_unit(
+                [sys.executable, "-m", "jarvis_core.cli", "supervisor", "--data-dir", str(state)],
+                unit=supervisor,
+                project=project,
+                state=state,
+                writable=supervisor_write,
+                env=env,
+                readonly_project=False,
+            )
+            _wait_active(supervisor, "active")
             assert _unit_property(mcp, "ProtectSystem") == "strict"
             assert str(project) in _unit_property(mcp, "ReadOnlyPaths")
             assert str(project) not in _unit_property(mcp, "ReadWritePaths")
             assert _unit_property(supervisor, "ProtectSystem") == "strict"
             assert str(project) in _unit_property(supervisor, "ReadWritePaths")
             assert _unit_property(mcp, "User") == _unit_property(supervisor, "User")
-            _wait_tcp(port)
             asyncio.run(_exercise(project, state, remote_sha, port, initial_sha))
         finally:
             _run(["sudo", "-n", "systemctl", "stop", mcp, supervisor], check=False, timeout=30)
