@@ -1159,16 +1159,40 @@ async def test_mcp_sync_and_remote_task_fetch_exact_branch_without_touching_dirt
 
     # This tracked local edit must survive fetch and must never be checked out.
     (project / "README.md").write_text("# local dirty content\n")
+    from jarvis_core.agents.git_sync import ProjectGitSync
+
+    git_paths = [project / ".git", *(project / ".git").rglob("*")]
+    original_modes = {path: path.stat().st_mode & 0o777 for path in git_paths}
+    try:
+        for path in sorted(git_paths, key=lambda item: len(item.parts)):
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        denied = ProjectGitSync().sync(project, "DEV")
+        assert denied["result"] == "failed"
+        assert denied["reason"] in {"fetch_rejected", "fetch_unavailable"}
+        assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == old_sha
+    finally:
+        for path, mode in sorted(original_modes.items(), key=lambda item: len(item[0].parts), reverse=True):
+            path.chmod(mode)
     cfg = agent_settings(settings, fake_opencode, project_root)
     run_count_file = settings.data_dir.parent / "remote-sync-opencode-runs.txt"
     fake_opencode.set_control(text="remote base accepted", sleep_seconds=0.05, run_count_file=str(run_count_file))
     runtime = JarvisRuntime(cfg)
     await runtime.start()
-    supervisor = AgentSupervisor(cfg)
-    supervisor_task = asyncio.create_task(supervisor.run())
+    supervisor = RunningSupervisor(cfg)
+    supervisor.start()
+    await wait_for(lambda: (cfg.data_dir / "agent-git-sync.sock").is_socket())
     server = server_factory(cfg)
     try:
         async with Client(server.url) as client:
+            info = await client.call_tool("get_server_info", {})
+            assert "sync_project" in info.structured_content["capabilities"]["tools"]
+            sync_capability = info.structured_content["execution"]["agent_runtime"]["project_sync"]
+            assert sync_capability == {
+                "tool": "sync_project",
+                "supported": True,
+                "transport": "supervisor_unix_socket",
+                "timeout_seconds": 75,
+            }
             wrong_sha = await client.call_tool(
                 "start_agent_task",
                 {
@@ -1255,8 +1279,7 @@ async def test_mcp_sync_and_remote_task_fetch_exact_branch_without_touching_dirt
             assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == remote_sha
     finally:
         server.stop()
-        supervisor._stop.set()
-        await asyncio.wait_for(supervisor_task, timeout=15)
+        supervisor.stop()
         await runtime.stop()
 
 
@@ -1286,6 +1309,22 @@ async def test_mcp_sync_project_is_blocked_by_maintenance_and_does_not_fetch(
     await runtime.start()
     server = server_factory(cfg)
     try:
+        async with Client(server.url) as client:
+            unavailable = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
+            assert unavailable.is_error
+            assert "supervisor is unavailable" in unavailable.content[0].text
+            not_queued = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "Supervisor absence must not queue work.",
+                    "task_id": "missing-supervisor-sync",
+                    "remote_branch": "DEV",
+                },
+            )
+            assert not_queued.is_error
+            assert runtime.agents.repository.get_if_exists("missing-supervisor-sync") is None
         runtime.maintenance.begin_drain()
         async with Client(server.url) as client:
             result = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
@@ -1345,6 +1384,8 @@ async def test_mcp_parallel_sync_requests_are_serialized_per_project(
     cfg = agent_settings(settings, fake_opencode, project_root)
     runtime = JarvisRuntime(cfg)
     await runtime.start()
+    supervisor = AgentSupervisor(cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
     server = server_factory(cfg)
     try:
         async with Client(server.url) as client:
@@ -1370,7 +1411,79 @@ async def test_mcp_parallel_sync_requests_are_serialized_per_project(
         assert missing.structured_content["reason"] == "fetch_rejected"
     finally:
         server.stop()
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=15)
         await runtime.stop()
+
+
+def test_git_sync_preserves_trusted_ssh_identity_and_rejects_arbitrary_commands(
+    project_root: Path, tmp_path: Path, monkeypatch
+):
+    from jarvis_core.agents.git_sync import ProjectGitSync
+
+    remote = tmp_path / "ssh-config.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    project = project_root / "demo"
+    _git(project, "branch", "-M", "DEV")
+    _git(project, "remote", "add", "origin", str(remote))
+    _git(project, "push", "-u", "origin", "DEV")
+    subprocess.run(["git", "--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/DEV"], check=True)
+
+    # Preserve the configured identity only after strict argv validation.
+    marker = tmp_path / "untrusted-command-ran"
+    _git(
+        project,
+        "config",
+        "core.sshCommand",
+        "ssh -i /var/lib/jarvis-core/home/.ssh/id_ed25519 "
+        "-F /etc/ssh/ssh_config -o UserKnownHostsFile=/etc/ssh/known_hosts -o BatchMode=no",
+    )
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+
+    original_run = ProjectGitSync._run
+    fetch_envs: list[str] = []
+
+    def observe_fetch(project_path, args, **kwargs):
+        if args and args[0] == "fetch":
+            fetch_envs.append(kwargs["env"]["GIT_SSH_COMMAND"])
+        return original_run(project_path, args, **kwargs)
+
+    monkeypatch.setattr(ProjectGitSync, "_run", staticmethod(observe_fetch))
+    result = ProjectGitSync().sync(project, "DEV")
+    assert result["result"] == "synced", result
+    assert fetch_envs == [
+        "ssh -oBatchMode=yes -i /var/lib/jarvis-core/home/.ssh/id_ed25519 "
+        "-F /etc/ssh/ssh_config -o UserKnownHostsFile=/etc/ssh/known_hosts"
+    ]
+    assert not marker.exists()
+
+    # A service-level GIT_SSH_COMMAND takes precedence and preserves its
+    # allowlisted identity arguments.
+    monkeypatch.setenv(
+        "GIT_SSH_COMMAND",
+        "ssh -i /trusted/runtime_key -o UserKnownHostsFile=/trusted/known_hosts",
+    )
+    second = ProjectGitSync().sync(project, "DEV")
+    assert second["result"] == "synced", second
+    assert fetch_envs[-1] == ("ssh -oBatchMode=yes -i /trusted/runtime_key -o UserKnownHostsFile=/trusted/known_hosts")
+
+    # Shell wrappers and command-executing OpenSSH options from repository
+    # config fail closed; they are never passed to Git or logged.
+    monkeypatch.delenv("GIT_SSH_COMMAND")
+    fetch_count = len(fetch_envs)
+    for untrusted in (f"sh -c touch {marker}", f"ssh -oProxyCommand=touch\\ {marker}"):
+        _git(project, "config", "core.sshCommand", untrusted)
+        rejected = ProjectGitSync().sync(project, "DEV")
+        assert rejected == {
+            "before_sha": result["after_sha"],
+            "after_sha": result["after_sha"],
+            "result": "failed",
+            "reason": "ssh_configuration_invalid",
+        }
+        assert len(fetch_envs) == fetch_count
+    assert not marker.exists()
 
 
 def test_git_sync_reports_post_fetch_failure_and_cleans_temporary_ref(project_root: Path, tmp_path: Path, monkeypatch):
@@ -1421,3 +1534,81 @@ def test_git_sync_reports_post_fetch_failure_and_cleans_temporary_ref(project_ro
         ).returncode
         == 0
     )
+
+
+def test_project_sync_lock_has_optional_bounded_wait(tmp_path: Path):
+    from jarvis_core.agents.git_sync import project_sync_lock
+    from jarvis_core.errors import AgentValidationError
+
+    root = tmp_path / "sync-locks"
+    with (
+        project_sync_lock(root, "demo"),
+        pytest.raises(AgentValidationError, match="project sync is busy"),
+        project_sync_lock(root, "demo", timeout_seconds=0.01),
+    ):
+        raise AssertionError("contended lock unexpectedly acquired")
+
+
+def test_project_sync_client_rejects_untrusted_supervisor_before_sending(tmp_path: Path, monkeypatch):
+    import os
+    import struct
+
+    from jarvis_core.agents import git_sync_ipc
+    from jarvis_core.errors import AgentValidationError
+
+    class FakeSocket:
+        sent = False
+
+        def __init__(self, *_args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def settimeout(self, _timeout):
+            pass
+
+        def connect(self, _path):
+            pass
+
+        def getsockopt(self, _level, _option, _length):
+            return struct.pack("3i", 123, os.getuid() + 1, os.getgid())
+
+        def sendall(self, _payload):
+            type(self).sent = True
+
+    monkeypatch.setattr(git_sync_ipc.socket, "socket", FakeSocket)
+    with pytest.raises(AgentValidationError, match="identity is not trusted"):
+        git_sync_ipc.request_sync(tmp_path, "demo", "DEV")
+    assert FakeSocket.sent is False
+
+
+@pytest.mark.asyncio
+async def test_git_sync_shutdown_does_not_unlink_replaced_socket(agent_cfg, tmp_path: Path):
+    import socket
+
+    path = tmp_path / "agent-git-sync.sock"
+    replacement_path = tmp_path / "replacement.sock"
+    previous = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    previous.bind(str(path))
+    identity = path.lstat()
+    replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    replacement.bind(str(replacement_path))
+    path.unlink()
+    replacement_path.rename(path)
+    replacement_identity = path.lstat()
+    assert (replacement_identity.st_dev, replacement_identity.st_ino) != (identity.st_dev, identity.st_ino)
+    previous.close()
+
+    supervisor = AgentSupervisor(agent_cfg)
+    supervisor._git_sync_socket = path
+    supervisor._git_sync_socket_identity = (identity.st_dev, identity.st_ino)
+    try:
+        await supervisor._stop_git_sync_server()
+        assert path.is_socket()
+    finally:
+        replacement.close()
+        path.unlink()

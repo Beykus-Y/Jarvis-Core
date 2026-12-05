@@ -433,6 +433,7 @@ def supervisor_environment(settings: Settings) -> dict[str, str]:
         "JARVIS_ALLOW_LOOPBACK_HTTP_WEBHOOKS": "1",
         "JARVIS_LOG_LEVEL": "INFO",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
     }
     return env
 
