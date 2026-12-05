@@ -142,6 +142,28 @@ def _install_as_verifier(source: Path, target: Path, *, verifier_uid: int, verif
     )
 
 
+def _safe_verifier_failure_diagnostic(stderr: str) -> str:
+    """Map child stderr to a fixed diagnostic without echoing paths or payloads."""
+    allowed_markers = (
+        ("unknown user", "sudo-identity-not-resolved"),
+        ("unknown uid", "sudo-identity-not-resolved"),
+        ("a password is required", "sudo-noninteractive-auth-failed"),
+        ("permission denied", "verifier-filesystem-access-denied"),
+        ("could not import verifier", "verifier-import-failed"),
+        ("fixture was not executed under distinct unprivileged identities", "uid-assertion-failed"),
+        ("owner's private key", "private-key-isolation-failed"),
+        ("transferred stage", "stage-integrity-check-failed"),
+        ("artifact digest mismatch", "artifact-digest-rejected"),
+        ("unexpected owner", "wrong-owner-rejected"),
+        ("already been consumed", "replay-rejected"),
+    )
+    normalized = stderr.lower()
+    for marker, diagnostic in allowed_markers:
+        if marker in normalized:
+            return diagnostic
+    return "unclassified-child-failure"
+
+
 def _exercise_cross_uid_handoff(
     *,
     owner_stage: Path,
@@ -305,7 +327,7 @@ def _exercise_cross_uid_handoff(
             [
                 "sudo",
                 "-u",
-                str(verifier.pw_uid),
+                f"#{verifier.pw_uid}",
                 "--",
                 sys.executable,
                 "-I",
@@ -336,7 +358,11 @@ def _exercise_cross_uid_handoff(
             check=False,
         )
         if result.returncode:
-            raise RuntimeError("separate-UID ReleaseVerifier fixture rejected the handoff unexpectedly")
+            diagnostic = _safe_verifier_failure_diagnostic(result.stderr)
+            raise RuntimeError(
+                "separate-UID ReleaseVerifier fixture failed: "
+                f"stage=child-verifier; exit={result.returncode}; diagnostic={diagnostic}"
+            )
         try:
             outcome = json.loads(result.stdout)
         except json.JSONDecodeError as exc:
