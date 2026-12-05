@@ -36,9 +36,30 @@ def _http_client_library():
 
 
 def _systemctl(action: str, unit: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    if not unit.startswith(UNIT_PREFIX) or "/" in unit or action not in {"start", "stop", "is-active", "daemon-reload"}:
+    if (
+        not unit.startswith(UNIT_PREFIX)
+        or "/" in unit
+        or action
+        not in {
+            "start",
+            "stop",
+            "is-active",
+            "daemon-reload",
+            "show",
+        }
+    ):
         raise RuntimeError("native fixture refused an out-of-scope systemd operation")
-    argv = [SYSTEMCTL, action] if action == "daemon-reload" else [SYSTEMCTL, action, unit]
+    if action == "daemon-reload":
+        argv = [SYSTEMCTL, action]
+    elif action == "show":
+        argv = [
+            SYSTEMCTL,
+            action,
+            "--property=LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID",
+            unit,
+        ]
+    else:
+        argv = [SYSTEMCTL, action, unit]
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
     if check and result.returncode:
         raise RuntimeError(f"native fixture systemd {action} failed")
@@ -158,16 +179,67 @@ def _wait_for_mcp(base_url: str, unit: str, *, timeout: float = 20) -> None:
     httpx = _http_client_library()
 
     deadline = time.monotonic() + timeout
+    last_http = "not_probed"
     while time.monotonic() < deadline:
-        if _systemctl("is-active", unit, check=False).stdout.strip() == "active":
-            try:
-                response = httpx.get(base_url + "/health", timeout=1)
-                if response.status_code == 200:
-                    return
-            except httpx.HTTPError:
-                pass
+        ready, last_http = _oauth_metadata_probe(base_url, httpx=httpx)
+        if _systemctl("is-active", unit, check=False).stdout.strip() == "active" and ready:
+            return
         time.sleep(0.1)
-    raise RuntimeError("native MCP systemd unit did not become healthy in time")
+    unit_state = _safe_unit_state(unit)
+    raise RuntimeError(f"OAuth metadata readiness timed out; unit[{unit_state}]; http[{last_http}]")
+
+
+def _oauth_metadata_probe(base_url: str, *, httpx=None) -> tuple[bool, str]:
+    """Check the standard protected-resource metadata contract without credentials."""
+    httpx = httpx or _http_client_library()
+    try:
+        response = httpx.get(base_url + "/.well-known/oauth-protected-resource", timeout=1)
+    except httpx.HTTPError as exc:
+        return False, f"error={type(exc).__name__}"
+    if response.status_code != 200:
+        return False, f"status={response.status_code}"
+    try:
+        metadata = response.json()
+    except ValueError:
+        return False, "metadata=invalid_json"
+    expected_issuer = base_url.rstrip("/") + "/"
+    expected_resource = base_url.rstrip("/") + "/mcp"
+    issuers = metadata.get("authorization_servers")
+    if metadata.get("resource") != expected_resource or not isinstance(issuers, list) or expected_issuer not in issuers:
+        return False, "metadata=unexpected_contract"
+    return True, "status=200,metadata=valid"
+
+
+def _safe_unit_state(unit: str) -> str:
+    result = _systemctl("show", unit, check=False)
+    if result.returncode:
+        return "status=unavailable"
+    safe_properties = {
+        "LoadState",
+        "ActiveState",
+        "SubState",
+        "Result",
+        "ExecMainCode",
+        "ExecMainStatus",
+        "MainPID",
+    }
+    values = []
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in safe_properties:
+            values.append(f"{key}={value}")
+    return ",".join(values) if values else "status=unknown"
+
+
+def _assert_authenticated_ping(base_url: str, unit: str, token: str) -> None:
+    try:
+        result = _tool_call(base_url, token, "ping")
+    except Exception as exc:
+        raise RuntimeError(
+            f"authenticated MCP ping failed ({type(exc).__name__}); unit[{_safe_unit_state(unit)}]"
+        ) from None
+    if result.get("status") != "ok":
+        raise RuntimeError(f"authenticated MCP ping returned non-ok status; unit[{_safe_unit_state(unit)}]")
 
 
 def _validate_runner() -> str:
@@ -280,6 +352,7 @@ def main() -> None:
         _systemctl("start", unit_name)
         _wait_for_mcp(base_url, unit_name)
         token = _operator_token(base_url, password)
+        _assert_authenticated_ping(base_url, unit_name, token)
         normal = _tool_call(base_url, token, "get_maintenance_status")
         if normal.get("mode") != "normal":
             raise AssertionError("native runtime did not start with a normal maintenance gate")
@@ -299,6 +372,7 @@ def main() -> None:
         _systemctl("start", unit_name)
         _wait_for_mcp(base_url, unit_name)
         # The same token survives the isolated SQLite-backed OAuth store restart.
+        _assert_authenticated_ping(base_url, unit_name, token)
         fenced = _tool_call(base_url, token, "get_maintenance_status")
         if (
             fenced.get("mode") != "health_only"
@@ -313,9 +387,7 @@ def main() -> None:
             raise AssertionError("native maintenance fence did not resume with a newer generation")
         if resumed.get("outcome") != "committed" or resumed.get("manual_recovery_required") is not False:
             raise AssertionError("native runtime did not report a committed normal resume")
-        ping = _tool_call(base_url, token, "ping")
-        if ping.get("status") != "ok":
-            raise AssertionError("native MCP did not answer after resume")
+        _assert_authenticated_ping(base_url, unit_name, token)
         print(
             json.dumps(
                 {

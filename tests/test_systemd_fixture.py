@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -67,3 +68,46 @@ def test_native_runtime_fixture_uses_mcp_http_client_dependency() -> None:
     http_client = native_fixture._http_client_library()
     assert hasattr(http_client, "Client")
     assert hasattr(http_client, "HTTPError")
+
+
+def test_native_runtime_fixture_readiness_uses_oauth_resource_metadata() -> None:
+    base_url = "http://127.0.0.1:8765"
+
+    class FakeHTTP:
+        class HTTPError(Exception):
+            pass
+
+        @staticmethod
+        def get(url: str, timeout: float):
+            assert url == base_url + "/.well-known/oauth-protected-resource"
+            assert timeout == 1
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "resource": base_url + "/mcp",
+                    "authorization_servers": [base_url + "/"],
+                },
+            )
+
+    assert native_fixture._oauth_metadata_probe(base_url, httpx=FakeHTTP) == (True, "status=200,metadata=valid")
+
+
+def test_native_runtime_fixture_failure_diagnostic_excludes_unit_command_and_environment(monkeypatch) -> None:
+    unit = native_fixture.UNIT_PREFIX + "fixture-test"
+    output = (
+        "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nMainPID=1234\n"
+        "ExecStart=/tmp/fixture --token sensitive-fixture-token\n"
+        "Environment=JARVIS_OAUTH_PASSWORD_HASH=sensitive-fixture-password\n"
+    )
+
+    def fake_run(argv, **_kwargs):
+        assert argv[0] == native_fixture.SYSTEMCTL
+        assert argv[1] == "show"
+        assert argv[2] == ("--property=LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID")
+        assert argv[3] == unit
+        return SimpleNamespace(returncode=0, stdout=output)
+
+    monkeypatch.setattr(native_fixture.subprocess, "run", fake_run)
+    diagnostic = native_fixture._safe_unit_state(unit)
+    assert diagnostic == "LoadState=loaded,ActiveState=active,SubState=running,Result=success,MainPID=1234"
+    assert "sensitive-fixture" not in diagnostic
