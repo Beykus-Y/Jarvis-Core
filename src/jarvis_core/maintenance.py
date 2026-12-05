@@ -38,8 +38,12 @@ class MaintenanceGate:
     def _marker(self) -> Path:
         return self.path.with_suffix(self.path.suffix + ".initialized")
 
-    def initialize(self) -> dict:
-        """Explicitly create the initial fence during process startup only."""
+    def initialize(self, *, initial_mode: str = "normal", initial_generation: int = 0) -> dict:
+        """Explicitly create the initial fence during process startup or bootstrap."""
+        if initial_mode not in {"normal", "health_only"}:
+            raise MaintenanceError(f"unsupported initial maintenance mode: {initial_mode}")
+        if type(initial_generation) is not int or initial_generation < 0:
+            raise MaintenanceError("initial maintenance generation must be a non-negative integer")
         try:
             if self.path.exists() and self._marker.exists():
                 return self.status()
@@ -70,7 +74,10 @@ class MaintenanceGate:
                         "token TEXT PRIMARY KEY, task_id TEXT NOT NULL, started_at TEXT NOT NULL, "
                         "owner_pid INTEGER NOT NULL)"
                     )
-                    conn.execute("INSERT INTO maintenance_state VALUES(1,'normal',0,?)", (isoformat(utcnow()),))
+                    conn.execute(
+                        "INSERT INTO maintenance_state VALUES(1,?,?,?)",
+                        (initial_mode, initial_generation, isoformat(utcnow())),
+                    )
                     conn.execute("COMMIT")
                 except BaseException:
                     if conn.in_transaction:

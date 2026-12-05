@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -28,6 +29,7 @@ from .protocol import (
     EventsUnsubscribeParams,
 )
 from .runtime import JarvisRuntime
+from .self_update import SelfUpdateError
 from .timeutil import isoformat, parse_iso, utcnow
 from .update_plan import prepare_update as build_update_plan
 
@@ -152,6 +154,9 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             "get_agent_limits",
             "get_agent_preflight",
             "prepare_update",
+            "check_core_updates",
+            "request_core_update",
+            "get_core_update_status",
             "get_maintenance_status",
         ]
         token = get_access_token()
@@ -294,6 +299,56 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         except Exception:  # noqa: BLE001 - diagnostics must fail closed without leaking details
             logger.exception("Terminal event delivery diagnostics failed")
             raise ToolError("Terminal event delivery diagnostics are unavailable") from None
+
+    @mcp.tool(
+        title="Check available Jarvis Core updates",
+        description=(
+            "Check published GitHub Releases for Beykus-Y/Jarvis-Core and return the latest "
+            "verified Ubuntu 22.04 / Python 3.10 release bundle and SHA-256 without modifying state."
+        ),
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def check_core_updates(target: str = "latest") -> dict[str, Any]:
+        require_tool_scope(READ_SCOPE)
+        try:
+            return await asyncio.to_thread(runtime.self_update.check_updates, target)
+        except SelfUpdateError as exc:
+            raise ToolError(str(exc)) from None
+
+    @mcp.tool(
+        title="Request Jarvis Core self-update",
+        description=(
+            "Create a pending core update request for a published GitHub Release (default: latest) "
+            "and return an owner confirmation URL (/oauth/update-confirm). After the owner confirms "
+            "with their password, the independent updater applies the update without SSH and emits "
+            "an update.terminal webhook event."
+        ),
+        annotations=WRITE_SAFE,
+        meta=write_meta,
+    )
+    async def request_core_update(target: str = "latest") -> dict[str, Any]:
+        require_tool_scope(WRITE_SCOPE)
+        try:
+            async with runtime.maintenance.async_admission():
+                return await asyncio.to_thread(runtime.self_update.create_update_request, target)
+        except (MaintenanceFenced, MaintenanceError) as exc:
+            raise ToolError("Update requests are fenced by maintenance") from exc
+        except SelfUpdateError as exc:
+            raise ToolError(str(exc)) from None
+
+    @mcp.tool(
+        title="Get Jarvis Core update status",
+        description="Return pending, queued, or terminal auto-update outcomes.",
+        annotations=READ_ONLY,
+        meta=read_meta,
+    )
+    async def get_core_update_status(update_id: str | None = None) -> dict[str, Any]:
+        require_tool_scope(READ_SCOPE)
+        try:
+            return await asyncio.to_thread(runtime.self_update.get_status, update_id)
+        except SelfUpdateError as exc:
+            raise ToolError(str(exc)) from None
 
     @mcp.tool(
         title="Get maintenance status",

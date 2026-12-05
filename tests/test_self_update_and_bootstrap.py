@@ -1,0 +1,537 @@
+"""End-to-end tests for initial bootstrap over legacy c00413a (v4 -> v5),
+SSH-free subsequent self-updates with owner password confirmation, automatic
+rollback, and update.terminal webhook delivery."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tarfile
+from pathlib import Path
+
+import httpx2
+import pytest
+import zstandard
+from starlette.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from deploy.updater.auto_updater import (  # noqa: E402
+    AutoUpdaterHooks,
+    process_pending_requests,
+)
+from deploy.updater.bootstrap_install import (  # noqa: E402
+    BootstrapError,
+    BootstrapPaths,
+    ensure_supplementary_group_in_unit,
+    run_bootstrap,
+    sha256_file,
+)
+from jarvis_core.app import create_application  # noqa: E402
+from jarvis_core.auth import hash_password  # noqa: E402
+from jarvis_core.config import Settings  # noqa: E402
+from jarvis_core.db import AUTH_SCHEMA, SCHEMA  # noqa: E402
+from jarvis_core.self_update import ReleaseCandidate, SelfUpdateManager  # noqa: E402
+
+COMMIT_NEW = "1" * 40
+COMMIT_V2 = "2" * 40
+TAG_V1 = "v0.2.1"
+TAG_V2 = "v0.2.2"
+
+# Exact v4 agent_tasks schema (before v5 added base_ref and base_sha).
+AGENT_SCHEMA_V4 = """
+CREATE TABLE IF NOT EXISTS agent_tasks (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE,
+    request_hash TEXT NOT NULL,
+    project TEXT NOT NULL,
+    project_path TEXT NOT NULL,
+    executor TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    reasoning TEXT,
+    subscription TEXT,
+    prompt TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL,
+    branch TEXT,
+    worktree TEXT,
+    workdir TEXT,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def _create_legacy_v4_db(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(SCHEMA)
+        conn.executescript(AUTH_SCHEMA)
+        conn.executescript(AGENT_SCHEMA_V4)
+        conn.execute(
+            "INSERT INTO oauth_clients(client_id, client_json_encrypted, created_at) VALUES(?,?,?)",
+            ("client-prod-1", b"encrypted-client-blob", "2026-12-01T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO oauth_access_tokens("
+            "token_hash, grant_id, client_id, scopes_json, resource, subject, created_at, expires_at"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "a" * 64,
+                "grant-prod-1",
+                "client-prod-1",
+                '["jarvis.read","jarvis.write"]',
+                "https://jarvis.beykus.fun/mcp",
+                "owner",
+                "2026-12-01T00:00:00Z",
+                4102444800.0,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO subscriptions("
+            "id, principal, name, arguments_json, callback_url, secret_encrypted, active, created_at, updated_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                "sub-update-1",
+                "local",
+                "update.terminal",
+                "{}",
+                "https://jarvis.example/webhook",
+                b"encrypted-webhook-secret",
+                1,
+                "2026-12-01T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO tasks(id, kind, label, status, created_at, complete_at, event_emitted) VALUES(?,?,?,?,?,?,?)",
+            ("task-hist-1", "test", "keep-me", "completed", "2026-12-01T00:00:00Z", "2026-12-01T00:01:00Z", 1),
+        )
+        conn.execute(
+            "INSERT INTO agent_tasks("
+            "id, run_id, request_hash, project, project_path, executor, provider, model, prompt, "
+            "timeout_seconds, status, created_at, updated_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "ag-hist-1",
+                "run-1",
+                "hash-1",
+                "demo",
+                "/var/lib/jarvis-worker/projects/demo",
+                "opencode",
+                "opencode",
+                "opencode/free",
+                "hello",
+                60,
+                "completed",
+                "2026-12-01T00:00:00Z",
+                "2026-12-01T00:01:00Z",
+            ),
+        )
+        conn.execute("PRAGMA user_version=4")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _build_tar_zst(dest: Path, prefix: str, files: dict[str, tuple[bytes, int]]) -> Path:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        root_info = tarfile.TarInfo(prefix)
+        root_info.type = tarfile.DIRTYPE
+        root_info.mode = 0o755
+        tar.addfile(root_info)
+        for rel_path, (content, mode) in files.items():
+            info = tarfile.TarInfo(f"{prefix}/{rel_path}")
+            info.type = tarfile.REGTYPE
+            info.size = len(content)
+            info.mode = mode
+            tar.addfile(info, io.BytesIO(content))
+    compressed = zstandard.ZstdCompressor(level=3).compress(buf.getvalue())
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(compressed)
+    return dest
+
+
+def _make_fake_app_bundle(dest: Path) -> Path:
+    # A real executable wrapper pointing to the current Python interpreter + repo src
+    # so init-db, init-maintenance, and provision-maintenance-token execute real code!
+    cli_script = (
+        f'#!/bin/sh\nset -eu\nexport PYTHONPATH={ROOT}/src\nexec {sys.executable} -m jarvis_core.cli "$@"\n'
+    ).encode()
+    return _build_tar_zst(
+        dest,
+        "release",
+        {
+            ".venv/bin/jarvis-core": (cli_script, 0o755),
+            "runtime-target.json": (
+                json.dumps(
+                    {
+                        "os": "Ubuntu 22.04",
+                        "architecture": "x86_64",
+                        "implementation": "CPython",
+                        "python": "3.10",
+                        "abi": "cp310",
+                        "soabi": "cpython-310-x86_64-linux-gnu",
+                        "system_python": "python3.10",
+                    }
+                ).encode("utf-8"),
+                0o644,
+            ),
+        },
+    )
+
+
+def _make_fake_updater_bundle(dest: Path, commit: str) -> Path:
+    return _build_tar_zst(
+        dest,
+        "updater",
+        {
+            "updater-runtime.json": (
+                json.dumps({"schema_version": 1, "commit": commit, "updater_sources": {}}).encode("utf-8"),
+                0o644,
+            ),
+            "runtime-target.json": (b"{}", 0o644),
+        },
+    )
+
+
+def _make_bootstrap_paths(root: Path) -> BootstrapPaths:
+    paths = BootstrapPaths(
+        release_root=root / "opt/jarvis-core-releases",
+        current_link=root / "opt/jarvis-core-current",
+        updater_release_root=root / "opt/jarvis-core-updater/releases",
+        updater_current_link=root / "opt/jarvis-core-updater/current",
+        data_dir=root / "var/lib/jarvis-core",
+        env_file=root / "etc/jarvis-core/jarvis.env",
+        worker_env_file=root / "etc/jarvis-worker/worker.env",
+        updater_config_dir=root / "etc/jarvis-core-updater",
+        updater_state_root=root / "var/lib/jarvis-core-updater",
+        backup_root=root / "var/backups/jarvis-core-updater",
+        systemd_dir=root / "etc/systemd/system",
+    )
+    (root / "opt/jarvis-core-legacy").mkdir(parents=True)
+    os.symlink(str(root / "opt/jarvis-core-legacy"), str(paths.current_link))
+    paths.data_dir.mkdir(parents=True, exist_ok=True)
+    paths.env_file.parent.mkdir(parents=True, exist_ok=True)
+    pw_hash = hash_password("OwnerSecret123!")
+    paths.env_file.write_text(
+        "JARVIS_AUTH_MODE=oauth\n"
+        "JARVIS_PUBLIC_BASE_URL=https://jarvis.beykus.fun\n"
+        f"JARVIS_OAUTH_PASSWORD_HASH={pw_hash}\n"
+        f"JARVIS_WORKER_ROOT={root / 'var/lib/jarvis-worker'}\n"
+        "JARVIS_EXECUTOR_USER=jarvis-exec\n",
+        encoding="utf-8",
+    )
+    paths.secrets_key.write_bytes(b"super-secret-fernet-key-bytes")
+    os.chmod(paths.secrets_key, 0o600)
+    _create_legacy_v4_db(paths.database)
+    return paths
+
+
+def test_bootstrap_migrates_v4_to_v5_preserves_state_and_fences_first_boot(tmp_path: Path, monkeypatch):
+    paths = _make_bootstrap_paths(tmp_path)
+    app_bundle = _make_fake_app_bundle(tmp_path / f"jarvis-core-offline-{COMMIT_NEW}.tar.zst")
+    updater_bundle = _make_fake_updater_bundle(
+        tmp_path / f"jarvis-core-updater-runtime-{COMMIT_NEW}.tar.zst", COMMIT_NEW
+    )
+
+    # Stub only the offline venv build inside updater install so unit test stays fast & offline.
+    def _fake_updater_install(bundle: Path, dest: Path, **_kwargs) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / ".venv/bin").mkdir(parents=True, exist_ok=True)
+        return dest
+
+    monkeypatch.setattr("deploy.updater.bootstrap_install.install_updater_runtime_bundle", _fake_updater_install)
+
+    observed: dict[str, object] = {}
+
+    def _health(token: str | None, gen: int) -> dict[str, object]:
+        # Verify maintenance.sqlite3 is ALREADY initialized in health_only before Core starts!
+        conn = sqlite3.connect(paths.maintenance_db)
+        try:
+            row = conn.execute("SELECT mode, generation FROM maintenance_state WHERE singleton=1").fetchone()
+        finally:
+            conn.close()
+        assert row == ("health_only", 1)
+        assert token is not None and len(token) >= 20
+        observed["gen"] = gen
+        return {"ok": True}
+
+    def _resume(token: str | None, gen: int) -> dict[str, object]:
+        assert token is not None and gen == 1
+        return {"mode": "normal", "generation": 1}
+
+    result = run_bootstrap(
+        app_bundle=app_bundle,
+        updater_bundle=updater_bundle,
+        commit=COMMIT_NEW,
+        expected_app_sha256=sha256_file(app_bundle),
+        expected_updater_sha256=sha256_file(updater_bundle),
+        paths=paths,
+        manage_systemd=False,
+        core_user=None,
+        health_hook=_health,
+        resume_hook=_resume,
+    )
+    assert result["status"] == "succeeded"
+    assert result["schema_version"] == 5
+    assert os.readlink(paths.current_link) == str(paths.release_root / COMMIT_NEW)
+    assert paths.maintenance_token_file.is_file()
+    assert stat.S_IMODE(paths.maintenance_token_file.stat().st_mode) == 0o400
+
+    # Verify all legacy OAuth, webhook, task, agent_task, key, and env state was preserved!
+    assert paths.secrets_key.read_bytes() == b"super-secret-fernet-key-bytes"
+    assert "JARVIS_PUBLIC_BASE_URL=https://jarvis.beykus.fun" in paths.env_file.read_text(encoding="utf-8")
+    conn = sqlite3.connect(paths.database)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("SELECT client_id FROM oauth_clients").fetchall() == [("client-prod-1",)]
+        assert conn.execute("SELECT id, name FROM subscriptions").fetchall() == [("sub-update-1", "update.terminal")]
+        assert conn.execute("SELECT id FROM tasks").fetchall() == [("task-hist-1",)]
+        assert conn.execute("SELECT id, base_ref, base_sha FROM agent_tasks").fetchall() == [("ag-hist-1", None, None)]
+        # Verify local-updater maintenance token was inserted without touching existing OAuth token!
+        tokens = conn.execute("SELECT client_id, scopes_json FROM oauth_access_tokens ORDER BY client_id").fetchall()
+        assert len(tokens) == 2
+        assert tokens[0][0] == "client-prod-1"
+        assert tokens[1][0] == "local-updater"
+        assert "jarvis.maintenance" in tokens[1][1]
+    finally:
+        conn.close()
+
+
+def test_bootstrap_rolls_back_symlink_db_and_key_on_health_failure(tmp_path: Path, monkeypatch):
+    paths = _make_bootstrap_paths(tmp_path)
+    app_bundle = _make_fake_app_bundle(tmp_path / f"jarvis-core-offline-{COMMIT_NEW}.tar.zst")
+    updater_bundle = _make_fake_updater_bundle(
+        tmp_path / f"jarvis-core-updater-runtime-{COMMIT_NEW}.tar.zst", COMMIT_NEW
+    )
+
+    monkeypatch.setattr(
+        "deploy.updater.bootstrap_install.install_updater_runtime_bundle",
+        lambda _b, dest, **_kw: (dest.mkdir(parents=True, exist_ok=True), dest)[1],
+    )
+
+    def _failing_health(_token: str | None, _gen: int) -> dict[str, object]:
+        raise BootstrapError("simulated post-switch health check failure")
+
+    with pytest.raises(BootstrapError, match="rolled back cleanly"):
+        run_bootstrap(
+            app_bundle=app_bundle,
+            updater_bundle=updater_bundle,
+            commit=COMMIT_NEW,
+            paths=paths,
+            manage_systemd=False,
+            core_user=None,
+            health_hook=_failing_health,
+        )
+
+    # Symlink restored to legacy release, DB restored to v4, maintenance sidecar removed!
+    assert os.readlink(paths.current_link) == str(tmp_path / "opt/jarvis-core-legacy")
+    assert not paths.maintenance_db.exists()
+    conn = sqlite3.connect(paths.database)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("SELECT client_id FROM oauth_clients").fetchall() == [("client-prod-1",)]
+        assert conn.execute("SELECT id FROM subscriptions").fetchall() == [("sub-update-1",)]
+    finally:
+        conn.close()
+
+
+def test_ensure_supplementary_group_in_unit_adds_jarvis_control(tmp_path: Path):
+    unit = tmp_path / "jarvis-core.service"
+    unit.write_text(
+        "[Service]\nUser=jarvis-core\nGroup=jarvis-core\nSupplementaryGroups=jarvis-worker\n", encoding="utf-8"
+    )
+    assert ensure_supplementary_group_in_unit(unit) is True
+    assert "SupplementaryGroups=jarvis-worker jarvis-control" in unit.read_text(encoding="utf-8")
+    assert ensure_supplementary_group_in_unit(unit) is False
+
+
+class _FakeReleaseSource:
+    def __init__(self, candidate: ReleaseCandidate) -> None:
+        self.candidate = candidate
+
+    def resolve_release(self, target: str = "latest") -> ReleaseCandidate:
+        return self.candidate
+
+
+def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Path):
+    paths = _make_bootstrap_paths(tmp_path)
+    # Create outbox dir owned by current user with strict non-group-writable parent chain.
+    for parent in (tmp_path / "var", tmp_path / "var/lib", paths.updater_state_root):
+        parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(parent, 0o755)
+    paths.update_outbox_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(paths.update_outbox_dir, 0o700)
+
+    bundle = _make_fake_app_bundle(tmp_path / f"jarvis-core-offline-{COMMIT_V2}.tar.zst")
+    bundle_sha = sha256_file(bundle)
+    sums_file = tmp_path / "SHA256SUMS"
+    sums_file.write_text(f"{bundle_sha}  {bundle.name}\n", encoding="utf-8")
+
+    pw_hash = hash_password("OwnerSecret123!")
+    settings = Settings(
+        data_dir=paths.data_dir,
+        public_base_url="https://jarvis.beykus.fun",
+        auth_mode="oauth",
+        oauth_password_hash=pw_hash,
+        worker_root=tmp_path / "var/lib/jarvis-worker",
+        executor_user="jarvis-exec",
+    )
+    app_obj = create_application(settings)
+    app_obj.runtime.self_update = SelfUpdateManager(
+        settings,
+        release_source=_FakeReleaseSource(
+            ReleaseCandidate(
+                tag=TAG_V2,
+                commit=COMMIT_V2,
+                asset_name=bundle.name,
+                asset_sha256=bundle_sha,
+                updater_asset_name=None,
+                updater_asset_sha256=None,
+                published_at="2026-12-05T16:00:00Z",
+                html_url=f"https://github.com/Beykus-Y/Jarvis-Core/releases/tag/{TAG_V2}",
+            )
+        ),
+    )
+    # Re-register route pointing to test manager via TestClient on custom manager route
+    from jarvis_core.self_update import register_update_confirm_route
+
+    # Step 1: Jarvis requests update -> gets confirmation URL
+    req = app_obj.runtime.self_update.create_update_request("latest")
+    assert req["status"] == "pending_owner_confirmation"
+    assert req["confirm_url"].startswith("https://jarvis.beykus.fun/oauth/update-confirm?")
+    update_id = req["update_id"]
+    token = req["confirm_url"].split("token=")[1]
+
+    # Step 2: Wrong password is rejected and does NOT queue update
+    with pytest.raises(ValueError, match="Invalid owner password"):
+        app_obj.runtime.self_update.approve_pending(update_id, token, "WrongPassword")
+    assert not (paths.update_requests_dir / f"{update_id}.json").exists()
+
+    # Step 3: Owner confirms with valid password -> queued in update-requests/
+    approved = app_obj.runtime.self_update.approve_pending(update_id, token, "OwnerSecret123!")
+    assert approved["update_id"] == update_id
+    assert (paths.update_requests_dir / f"{update_id}.json").is_file()
+
+    # Step 4: Independent updater processes queued request -> applies & writes TerminalOutcome to outbox!
+    def _fake_download(_tag: str, name: str, dst: Path) -> Path:
+        src = sums_file if name == "SHA256SUMS" else bundle
+        dst.write_bytes(src.read_bytes())
+        return dst
+
+    outcomes = process_pending_requests(
+        paths=paths,
+        manage_systemd=False,
+        core_user=None,
+        hooks=AutoUpdaterHooks(
+            download_asset=_fake_download,
+            begin_maintenance=lambda _tok: {"mode": "health_only", "active": 0, "generation": 7},
+            health_check=lambda _tok, _gen: {"ok": True},
+            resume_maintenance=lambda _tok, _gen: {"mode": "normal", "generation": 7},
+        ),
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0]["status"] == "succeeded"
+    assert outcomes[0]["rollback"] == "not_needed"
+    assert os.readlink(paths.current_link) == str(paths.release_root / COMMIT_V2)
+
+    outbox_path = Path(outcomes[0]["outbox_file"])
+    assert outbox_path.is_file()
+    outbox_payload = json.loads(outbox_path.read_text(encoding="utf-8"))
+    assert outbox_payload["update_id"] == update_id
+    assert outbox_payload["commit"] == COMMIT_V2
+    assert outbox_payload["status"] == "succeeded"
+
+    # Step 5: Replay of same update_id is ignored!
+    (paths.update_requests_dir / f"{update_id}.json").write_text(json.dumps(approved), encoding="utf-8")
+    replayed = process_pending_requests(paths=paths, manage_systemd=False, core_user=None)
+    assert replayed == []
+
+    # Step 6: Health check failure triggers automatic rollback and writes rolled_back outcome!
+    req2 = app_obj.runtime.self_update.create_update_request("latest")
+    uid2 = req2["update_id"]
+    tok2 = req2["confirm_url"].split("token=")[1]
+    app_obj.runtime.self_update.approve_pending(uid2, tok2, "OwnerSecret123!")
+
+    def _fail_health(_tok: str | None, _gen: int) -> dict[str, object]:
+        raise RuntimeError("simulated broken release health check")
+
+    outcomes2 = process_pending_requests(
+        paths=paths,
+        manage_systemd=False,
+        core_user=None,
+        hooks=AutoUpdaterHooks(
+            download_asset=_fake_download,
+            begin_maintenance=lambda _tok: {"mode": "health_only", "active": 0, "generation": 8},
+            health_check=_fail_health,
+            resume_maintenance=lambda _tok, _gen: {"mode": "normal", "generation": 8},
+        ),
+    )
+    assert len(outcomes2) == 1
+    assert outcomes2[0]["status"] == "rolled_back"
+    assert outcomes2[0]["rollback"] == "completed"
+    # Verify register_update_confirm_route symbol is importable and callable
+    assert callable(register_update_confirm_route)
+
+
+def test_update_confirm_http_route_roundtrip(tmp_path: Path):
+    pw_hash = hash_password("RouteSecret123!")
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        public_base_url="http://127.0.0.1:8765",
+        auth_mode="none",
+        oauth_password_hash=pw_hash,
+    )
+    app_obj = create_application(settings)
+    app_obj.runtime.self_update.release_source = _FakeReleaseSource(
+        ReleaseCandidate(
+            tag=TAG_V1,
+            commit=COMMIT_NEW,
+            asset_name=f"jarvis-core-offline-{COMMIT_NEW}.tar.zst",
+            asset_sha256=hashlib.sha256(b"dummy").hexdigest(),
+            updater_asset_name=None,
+            updater_asset_sha256=None,
+            published_at="2026-12-05T16:00:00Z",
+            html_url=f"https://github.com/Beykus-Y/Jarvis-Core/releases/tag/{TAG_V1}",
+        )
+    )
+    req = app_obj.runtime.self_update.create_update_request("latest")
+    update_id = req["update_id"]
+    token = req["confirm_url"].split("token=")[1]
+
+    with TestClient(app_obj.app) as client:
+        # GET confirmation page
+        get_resp = client.get(f"/oauth/update-confirm?id={update_id}&token={token}")
+        assert get_resp.status_code == 200
+        assert TAG_V1 in get_resp.text
+        assert COMMIT_NEW in get_resp.text
+
+        # POST wrong password -> 403
+        bad_resp = client.post(
+            "/oauth/update-confirm",
+            data={"id": update_id, "token": token, "action": "approve", "password": "wrong"},
+        )
+        assert bad_resp.status_code == 403
+
+        # POST right password -> 200 and queues request
+        ok_resp = client.post(
+            "/oauth/update-confirm",
+            data={"id": update_id, "token": token, "action": "approve", "password": "RouteSecret123!"},
+        )
+        assert ok_resp.status_code == 200
+        assert "approved" in ok_resp.text.lower()
+        assert (settings.data_dir / "update-requests" / f"{update_id}.json").is_file()
+        assert httpx2 is not None

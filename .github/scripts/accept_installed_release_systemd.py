@@ -38,6 +38,8 @@ APP_CANDIDATE_ARTIFACT = "jarvis-core-offline-{commit}.tar.zst"
 UPDATER_CANDIDATE_ARTIFACT = "jarvis-core-updater-runtime-{commit}.tar.zst"
 UPDATER_MODULES = (
     "apply_adapter.py",
+    "auto_updater.py",
+    "bootstrap_install.py",
     "offline_bundle_import.py",
     "offline_owner_handoff.py",
     "operator_config.py",

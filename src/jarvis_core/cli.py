@@ -70,6 +70,18 @@ def _build_parser() -> argparse.ArgumentParser:
     init_db.add_argument("--data-dir", help="State directory")
     init_db.add_argument("--db-path", help="SQLite path")
 
+    init_maint = subparsers.add_parser("init-maintenance", help="Initialize maintenance gate state before first boot")
+    init_maint.add_argument("--data-dir", help="State directory")
+    init_maint.add_argument("--mode", choices=("normal", "health_only"), default="health_only")
+
+    prov_token = subparsers.add_parser(
+        "provision-maintenance-token",
+        help="Provision a local jarvis.maintenance OAuth access token for the updater",
+    )
+    prov_token.add_argument("--data-dir", help="State directory")
+    prov_token.add_argument("--db-path", help="SQLite path")
+    prov_token.add_argument("--ttl-days", type=int, default=3650, help="Token lifetime in days")
+
     info = subparsers.add_parser("info", help="Show local configuration and non-sensitive counters")
     info.add_argument("--data-dir", help="State directory")
     info.add_argument("--db-path", help="SQLite path")
@@ -180,6 +192,65 @@ def main(argv: list[str] | None = None) -> int:
         version = database.scalar("PRAGMA user_version")
         database.close()
         print(f"SQLite ready: {settings.database_path} (schema version {version})")
+        return 0
+
+    if args.command == "init-maintenance":
+        from .maintenance import MaintenanceGate
+
+        base = Settings.from_env()
+        data_dir = Path(args.data_dir).expanduser() if args.data_dir else base.data_dir
+        gate = MaintenanceGate(data_dir / "maintenance.sqlite3")
+        initial_generation = 1 if args.mode == "health_only" else 0
+        state = gate.initialize(initial_mode=args.mode, initial_generation=initial_generation)
+        print(json.dumps(state, sort_keys=True))
+        return 0
+
+    if args.command == "provision-maintenance-token":
+        import hashlib
+        import secrets
+        import time
+
+        from .auth import MAINTENANCE_SCOPE, READ_SCOPE
+        from .timeutil import isoformat, utcnow
+
+        base = Settings.from_env()
+        settings = replace(
+            base,
+            data_dir=Path(args.data_dir).expanduser() if args.data_dir else base.data_dir,
+            db_path=Path(args.db_path).expanduser() if args.db_path else None,
+        )
+        database = Database(settings.database_path)
+        database.open()
+        try:
+            raw_token = secrets.token_urlsafe(36)
+            token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+            grant_id = f"maint_{secrets.token_hex(8)}"
+            now_iso = isoformat(utcnow())
+            expires_at = time.time() + max(1, int(args.ttl_days)) * 86400
+            with database.transaction():
+                database.execute(
+                    "UPDATE oauth_access_tokens SET revoked_at=? "
+                    "WHERE client_id='local-updater' AND revoked_at IS NULL",
+                    (now_iso,),
+                )
+                database.execute(
+                    "INSERT INTO oauth_access_tokens("
+                    "token_hash, grant_id, client_id, scopes_json, resource, subject, created_at, expires_at"
+                    ") VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        token_hash,
+                        grant_id,
+                        "local-updater",
+                        json.dumps([READ_SCOPE, MAINTENANCE_SCOPE]),
+                        settings.public_mcp_url,
+                        "local-updater",
+                        now_iso,
+                        expires_at,
+                    ),
+                )
+        finally:
+            database.close()
+        sys.stdout.write(raw_token + "\n")
         return 0
 
     if args.command == "info":

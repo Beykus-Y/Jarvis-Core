@@ -23,6 +23,7 @@ from .capabilities import (
 from .config import Settings
 from .maintenance import MaintenanceError, MaintenanceFenced
 from .runtime import JarvisRuntime
+from .self_update import register_update_confirm_route
 from .server import register_event_methods, register_tools
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ INSTRUCTIONS = (
 class OAuthMaintenanceFence:
     """Serialize OAuth write endpoints with maintenance transitions."""
 
-    _WRITE_PATHS = {"/authorize", "/token", "/register", "/revoke", "/oauth/login"}
+    _WRITE_PATHS = {"/authorize", "/token", "/register", "/revoke", "/oauth/login", "/oauth/update-confirm"}
 
     def __init__(self, app: Any, runtime: JarvisRuntime) -> None:
         self.app = app
@@ -132,6 +133,7 @@ def create_application(settings: Settings) -> JarvisApplication:
     register_tools(mcp, runtime)
     register_agent_tools(mcp, runtime)
     register_event_methods(mcp, runtime)
+    register_update_confirm_route(mcp, runtime.self_update)
     if runtime.oauth_provider is not None:
         register_login_route(mcp, runtime.oauth_provider)
 

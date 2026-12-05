@@ -15,6 +15,7 @@ from .db import Database
 from .events import PRINCIPAL_LOCAL, EventService
 from .maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from .secrets import SecretBox
+from .self_update import SelfUpdateManager
 from .tasks import TaskService
 from .update_events import (
     UPDATE_DELIVERY_LEDGER_NAME,
@@ -51,11 +52,13 @@ class JarvisRuntime:
         )
         self.tasks = TaskService(self.db, self.events, settings, maintenance=self.maintenance)
         self.agents = AgentControlService(settings, self.db, self.events, self.maintenance)
+        self.self_update = SelfUpdateManager(settings)
         self._started = False
         self._db_open = False
         self._started_monotonic: float | None = None
         self._maintenance_background_started = False
         self._delivery_worker_started = False
+        self._outbox_task: asyncio.Task[None] | None = None
         self._maintenance_state = {"mode": "unknown", "generation": None, "updated_at": None}
         self._maintenance_lock = asyncio.Lock()
 
@@ -88,6 +91,11 @@ class JarvisRuntime:
     async def stop(self) -> None:
         if not self._started:
             return
+        if self._outbox_task is not None:
+            self._outbox_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._outbox_task
+            self._outbox_task = None
         if self._maintenance_background_started:
             await self.tasks.shutdown()
             await self.events.stop_worker()
@@ -108,9 +116,22 @@ class JarvisRuntime:
             await self.import_update_outbox()
             await self.events.start_worker()
             self._delivery_worker_started = True
+            if self._outbox_task is None or self._outbox_task.done():
+                self._outbox_task = asyncio.create_task(self._poll_update_outbox_loop())
         if resume_tasks:
             await self.tasks.resume_pending()
         self._maintenance_background_started = True
+
+    async def _poll_update_outbox_loop(self) -> None:
+        """Periodically import terminal update outcomes written after resume."""
+        while True:
+            await asyncio.sleep(5.0)
+            try:
+                await self.import_update_outbox()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - background poll must not crash runtime
+                logger.debug("Periodic update outbox poll failed", exc_info=True)
 
     async def import_update_outbox(self) -> int:
         """Import fixed-root updater outcomes only while ordinary writes are admitted."""

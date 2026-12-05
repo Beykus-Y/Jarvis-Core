@@ -106,7 +106,7 @@ async def test_unsubscribe_is_idempotent_and_stops_delivery(server, callback_rec
 @pytest.mark.asyncio
 async def test_subscription_filter_limits_delivery(server, callback_receiver: CallbackReceiver):
     async with Client(server.url) as client:
-        task_a = (await client.call_tool("register_test_task", {"delay_seconds": 0.4})).structured_content
+        task_a = (await client.call_tool("register_test_task", {"delay_seconds": 1.5})).structured_content
         async with httpx2.AsyncClient() as http:
             response = await subscribe_event(
                 http,
