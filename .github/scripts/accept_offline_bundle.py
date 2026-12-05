@@ -18,7 +18,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -28,19 +30,20 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 # sys.path. Import the existing verifier/installer from this exact checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from deploy.updater.apply_adapter import ZstdReleaseInstaller
+from deploy.updater.offline_bundle_import import main as import_bundle_candidate
+from deploy.updater.offline_owner_handoff import main as finalize_bundle_candidate
 from deploy.updater.update_runner import (
     APPROVAL_NAME,
     APPROVAL_SIGNATURE_NAME,
     MANIFEST_NAME,
     MANIFEST_SIGNATURE_NAME,
+    MAX_ARTIFACT_BYTES,
     CIJob,
     CIRun,
-    MAX_ARTIFACT_BYTES,
     ReleaseVerifier,
     RunnerPaths,
 )
-from deploy.updater.apply_adapter import ZstdReleaseInstaller
-
 
 REQUIRED_JOBS = ("test (3.10)", "test (3.12)", "package-candidate")
 REQUIRED_BUNDLE_JOB = "bundle-install-acceptance"
@@ -82,6 +85,108 @@ def _sha256_file(path: Path) -> str:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _exercise_owner_handoff(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> dict[str, object]:
+    """Exercise the two existing offline components against this run's bundle.
+
+    Owner trust and CI state here are temporary fixtures. The real workflow
+    artifact/evidence are inputs, but this test does not authorize a release.
+    """
+    expected_name = f"jarvis-core-offline-{commit}.tar.zst"
+    artifact = artifact_dir / expected_name
+    digest = _sha256_file(artifact)
+    work = Path(tempfile.mkdtemp(prefix="jarvis-owner-handoff-", dir="/tmp"))
+    work.chmod(0o700)
+    try:
+        drop, inbox, keys = (work / name for name in ("drop", "inbox", "keys"))
+        for path in (drop, inbox, keys):
+            path.mkdir(mode=0o700)
+        shutil.copyfile(artifact, drop / expected_name)
+        shutil.copyfile(artifact_dir / "candidate-evidence.json", drop / "candidate-evidence.json")
+        (drop / expected_name).chmod(0o400)
+        (drop / "candidate-evidence.json").chmod(0o400)
+
+        key = Ed25519PrivateKey.generate()
+        public_path, private_path = keys / "owner.pub", keys / "owner.key"
+        _write(
+            public_path,
+            key.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            ),
+            0o644,
+        )
+        _write(
+            private_path,
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ),
+            0o400,
+        )
+
+        output = StringIO()
+        with redirect_stdout(output):
+            imported = import_bundle_candidate(
+                [commit, str(run_id), str(attempt), digest],
+                drop_root=drop,
+                staging_root=inbox,
+                owner_uid=os.getuid(),
+            )
+        if imported != 0:
+            raise RuntimeError("offline bundle importer rejected the current run artifact")
+        candidate_id = json.loads(output.getvalue())["candidate_id"]
+        confirmations = iter([commit, digest, f"APPROVE {commit} {digest} CI {run_id}/{attempt}"])
+        output = StringIO()
+        with redirect_stdout(output):
+            finalized = finalize_bundle_candidate(
+                [candidate_id],
+                staging_root=inbox,
+                public_key_path=public_path,
+                private_key_path=private_path,
+                owner_uid=os.getuid(),
+                input_fn=lambda _prompt: next(confirmations),
+            )
+        if finalized != 0:
+            raise RuntimeError("offline owner handoff rejected the current run artifact")
+        stage_id = json.loads(output.getvalue().splitlines()[-1])["stage"]
+
+        pinned_key = work / "pinned-owner.pub"
+        _write(pinned_key, public_path.read_bytes(), 0o400)
+        ci_run = CIRun(
+            run_id=run_id,
+            repository="Beykus-Y/Jarvis-Core",
+            workflow_name="CI",
+            head_sha=commit,
+            status="completed",
+            conclusion="success",
+            attempt=attempt,
+            jobs=tuple(CIJob(name, "completed", "success") for name in (*REQUIRED_JOBS, REQUIRED_BUNDLE_JOB)),
+        )
+        verified = ReleaseVerifier(
+            RunnerPaths(
+                stage_root=inbox,
+                pinned_public_key=pinned_key,
+                expected_root_uid=os.getuid(),
+                expected_stage_uid=os.getuid(),
+                approval_state_root=work / "approval-state",
+                update_outbox_root=work / "outbox",
+                github_actions_token=work / "unused-token",
+            ),
+            ci_client=_FixtureCI(ci_run),
+        ).verify(stage_id)
+        return {
+            "result": "passed",
+            "artifact_sha256": verified.artifact_sha256,
+            "candidate_id": candidate_id,
+            "stage_id": stage_id,
+            "owner_key": "ephemeral fixture only",
+            "ci_client": "fixture only; no live Actions request",
+            "apply_enabled": False,
+        }
+    finally:
+        shutil.rmtree(work, onerror=_remove_readonly)
 
 
 def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
@@ -229,6 +334,7 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
         )
         if result.returncode or "usage:" not in result.stdout.lower():
             raise RuntimeError("installed tar.zst CLI did not start successfully")
+        print(json.dumps({"owner_handoff_bridge": _exercise_owner_handoff(artifact_dir, commit, run_id, attempt)}, sort_keys=True))
         print(
             json.dumps(
                 {

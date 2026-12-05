@@ -218,6 +218,20 @@ def test_ci_tar_zst_import_owner_finalize_and_strict_verifier_round_trip(tmp_pat
     assert verified.artifact_path.read_bytes() == bundle
 
 
+def test_existing_bundle_acceptance_bridges_candidate_to_owner_verifier(tmp_path):
+    drop, _inbox, _keys, _bundle, digest = _stage_input(tmp_path)
+    accept_script = Path(__file__).resolve().parents[1] / ".github/scripts/accept_offline_bundle.py"
+    bridge = runpy.run_path(str(accept_script))["_exercise_owner_handoff"]
+
+    result = bridge(drop, COMMIT, RUN_ID, ATTEMPT)
+
+    assert result["result"] == "passed"
+    assert result["artifact_sha256"] == digest
+    assert result["owner_key"] == "ephemeral fixture only"
+    assert result["ci_client"] == "fixture only; no live Actions request"
+    assert result["apply_enabled"] is False
+
+
 def test_import_rejects_wrong_digest_sha_and_replay_without_publishing(tmp_path, capsys):
     drop, inbox, _keys, _bundle, digest = _stage_input(tmp_path)
     assert import_main([COMMIT, str(RUN_ID), str(ATTEMPT), "0" * 64], drop_root=drop, staging_root=inbox) == 2
