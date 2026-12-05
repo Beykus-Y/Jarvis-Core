@@ -16,12 +16,13 @@ MAX_FRAME = 4096
 RPC_TIMEOUT_SECONDS = 75
 
 
-def socket_path(data_dir: Path) -> Path:
+def socket_path(data_dir: Path) -> Path | bytes:
     candidate = data_dir / SOCKET_NAME
     if len(os.fsencode(candidate)) < 100:
         return candidate
     digest = hashlib.sha256(os.fsencode(os.path.abspath(data_dir))).hexdigest()[:24]
-    return Path("/tmp") / f"jarvis-core-{os.getuid()}" / f"{digest}.sock"
+    # Abstract AF_UNIX sockets avoid pathname limits and PrivateTmp isolation.
+    return f"\0jarvis-core-{os.getuid()}-{digest}".encode()
 
 
 def request_sync(data_dir: Path, project: str, branch: str) -> dict[str, Any]:
@@ -37,7 +38,7 @@ def request_sync(data_dir: Path, project: str, branch: str) -> dict[str, Any]:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(RPC_TIMEOUT_SECONDS)
-            client.connect(str(path))
+            client.connect(path if isinstance(path, bytes) else str(path))
             client.sendall(payload)
             response = bytearray()
             while len(response) <= MAX_FRAME:

@@ -176,16 +176,12 @@ class AgentSupervisor:
 
     async def _start_git_sync_server(self) -> None:
         path = self._git_sync_socket
-        fallback_dir = path.parent != self.settings.data_dir
+        if isinstance(path, bytes):
+            self._git_sync_server = await asyncio.start_unix_server(
+                self._handle_git_sync_request, path=path, limit=MAX_FRAME + 1
+            )
+            return
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        if fallback_dir:
-            parent_info = path.parent.lstat()
-            if (
-                not stat.S_ISDIR(parent_info.st_mode)
-                or parent_info.st_uid != os.getuid()
-                or parent_info.st_mode & 0o077
-            ):
-                raise RuntimeError("refusing unsafe fallback project-sync socket directory")
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -204,10 +200,11 @@ class AgentSupervisor:
         if server is not None:
             server.close()
             await server.wait_closed()
-        with suppress(FileNotFoundError):
-            info = self._git_sync_socket.lstat()
-            if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
-                self._git_sync_socket.unlink()
+        if isinstance(self._git_sync_socket, Path):
+            with suppress(FileNotFoundError):
+                info = self._git_sync_socket.lstat()
+                if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
+                    self._git_sync_socket.unlink()
 
     async def _handle_git_sync_request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         response: dict[str, Any] = {"ok": False, "evidence": None, "error": "invalid_request"}
