@@ -2,10 +2,11 @@
 set -euo pipefail
 
 # Initial bootstrap installer for Jarvis Core (Ubuntu 22.04, Python 3.10, x86_64, systemd).
+# Uses existing GitHub CLI (gh) authentication for private repository Beykus-Y/Jarvis-Core.
+#
 # Usage:
-#   sudo bash bootstrap-install.sh <RELEASE_TAG>
-# Example:
-#   sudo bash bootstrap-install.sh v0.2.1
+#   gh release download v0.2.2 --repo Beykus-Y/Jarvis-Core --pattern bootstrap-install.sh --dir /tmp --clobber
+#   sudo bash /tmp/bootstrap-install.sh v0.2.2
 
 REPO="Beykus-Y/Jarvis-Core"
 TAG="${1:-}"
@@ -19,18 +20,43 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-command -v curl >/dev/null 2>&1 || { echo "ERROR: curl is required" >&2; exit 1; }
+command -v gh >/dev/null 2>&1 || {
+  echo "ERROR: GitHub CLI (gh) is required for private repository access." >&2
+  echo "Install it on Ubuntu 22.04 and authenticate: gh auth login --hostname github.com --scopes repo" >&2
+  exit 1
+}
 command -v zstd >/dev/null 2>&1 || { echo "ERROR: zstd is required (sudo apt-get install -y zstd)" >&2; exit 1; }
 test -x /usr/bin/python3.10 || { echo "ERROR: /usr/bin/python3.10 is required" >&2; exit 1; }
 
+# Detect existing gh authentication (root first, then SUDO_USER so no re-login is needed).
+GH_RUNNER=()
+if gh auth status >/dev/null 2>&1 && gh repo view "$REPO" --json name >/dev/null 2>&1; then
+  GH_RUNNER=(gh)
+elif [ -n "${SUDO_USER:-}" ] && sudo -u "$SUDO_USER" gh auth status >/dev/null 2>&1 \
+  && sudo -u "$SUDO_USER" gh repo view "$REPO" --json name >/dev/null 2>&1; then
+  GH_RUNNER=(sudo -u "$SUDO_USER" gh)
+else
+  echo "ERROR: GitHub CLI (gh) is not authenticated or cannot access private repository ${REPO}." >&2
+  echo "Please authenticate once as your user (or root) and re-run:" >&2
+  echo "  gh auth login --hostname github.com --scopes repo" >&2
+  exit 1
+fi
+
 WORK="$(mktemp -d /tmp/jarvis-bootstrap.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
+if [ -n "${SUDO_USER:-}" ] && [ "${GH_RUNNER[0]}" = "sudo" ]; then
+  chown "$SUDO_USER" "$WORK"
+fi
+chmod 0700 "$WORK"
 
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
-
-echo "[1/4] Downloading SHA256SUMS and bootstrap_install.py for ${TAG}..."
-curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${WORK}/SHA256SUMS"
-curl -fsSL "${BASE_URL}/bootstrap_install.py" -o "${WORK}/bootstrap_install.py"
+echo "[1/4] Downloading release ${TAG} artifacts from ${REPO} via gh..."
+"${GH_RUNNER[@]}" release download "$TAG" \
+  --repo "$REPO" \
+  --pattern "SHA256SUMS" \
+  --pattern "bootstrap_install.py" \
+  --pattern "jarvis-core-offline-*.tar.zst" \
+  --pattern "jarvis-core-updater-runtime-*.tar.zst" \
+  --dir "$WORK"
 
 APP_BUNDLE="$(awk '/jarvis-core-offline-[a-f0-9]{40}\.tar\.zst$/ {print $2}' "${WORK}/SHA256SUMS" | tr -d '*')"
 UPDATER_BUNDLE="$(awk '/jarvis-core-updater-runtime-[a-f0-9]{40}\.tar\.zst$/ {print $2}' "${WORK}/SHA256SUMS" | tr -d '*')"
@@ -43,12 +69,21 @@ COMMIT="$(echo "$APP_BUNDLE" | sed -E 's/^jarvis-core-offline-([a-f0-9]{40})\.ta
 APP_SHA="$(awk -v f="$APP_BUNDLE" '$2 == f || $2 == "*"f {print $1}' "${WORK}/SHA256SUMS")"
 UPDATER_SHA="$(awk -v f="$UPDATER_BUNDLE" '$2 == f || $2 == "*"f {print $1}' "${WORK}/SHA256SUMS")"
 
-echo "[2/4] Downloading ${APP_BUNDLE} and ${UPDATER_BUNDLE}..."
-curl -fsSL "${BASE_URL}/${APP_BUNDLE}" -o "${WORK}/${APP_BUNDLE}"
-curl -fsSL "${BASE_URL}/${UPDATER_BUNDLE}" -o "${WORK}/${UPDATER_BUNDLE}"
-
-echo "[3/4] Verifying SHA-256 checksums..."
+echo "[2/4] Verifying SHA-256 checksums..."
 (cd "$WORK" && sha256sum -c --ignore-missing SHA256SUMS)
+
+echo "[3/4] Provisioning existing gh auth for jarvis-core and root updater (never logged)..."
+ROOT_SECRET_DIR="${WORK}/root-secrets"
+install -d -o root -g root -m 0700 "$ROOT_SECRET_DIR"
+GH_TOKEN_TMP="${ROOT_SECRET_DIR}/gh-token"
+umask 0377
+"${GH_RUNNER[@]}" auth token > "$GH_TOKEN_TMP"
+umask 0022
+if [ ! -s "$GH_TOKEN_TMP" ]; then
+  echo "ERROR: Could not read active GitHub token from gh auth token." >&2
+  echo "Ensure gh is authenticated with 'gh auth login --hostname github.com --scopes repo'." >&2
+  exit 1
+fi
 
 echo "[4/4] Running bootstrap installer for commit ${COMMIT}..."
 /usr/bin/python3.10 "${WORK}/bootstrap_install.py" \
@@ -56,4 +91,5 @@ echo "[4/4] Running bootstrap installer for commit ${COMMIT}..."
   --updater-bundle "${WORK}/${UPDATER_BUNDLE}" \
   --commit "${COMMIT}" \
   --app-sha256 "${APP_SHA}" \
-  --updater-sha256 "${UPDATER_SHA}"
+  --updater-sha256 "${UPDATER_SHA}" \
+  --github-token-file "${GH_TOKEN_TMP}"

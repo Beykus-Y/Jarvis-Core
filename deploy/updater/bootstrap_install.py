@@ -97,6 +97,10 @@ class BootstrapPaths:
     def maintenance_token_file(self) -> Path:
         return self.updater_config_dir / "maintenance-token"
 
+    @property
+    def github_token_file(self) -> Path:
+        return self.updater_config_dir / "github-read-token"
+
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -214,7 +218,13 @@ def atomic_symlink(target: Path, link_path: Path) -> None:
             tmp_link.unlink(missing_ok=True)
 
 
-def write_secret_file(path: Path, content: str, *, mode: int = 0o400) -> None:
+def write_secret_file(
+    path: Path,
+    content: str,
+    *,
+    mode: int = 0o400,
+    gid: int | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".secret-", dir=path.parent)
     tmp_path = Path(tmp_name)
@@ -222,6 +232,8 @@ def write_secret_file(path: Path, content: str, *, mode: int = 0o400) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
             handle.flush()
+            if gid is not None and os.geteuid() == 0:
+                os.fchown(handle.fileno(), 0, gid)
             os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
@@ -548,6 +560,7 @@ def run_bootstrap(
     commit: str,
     expected_app_sha256: str | None = None,
     expected_updater_sha256: str | None = None,
+    github_token_source: Path | None = None,
     paths: BootstrapPaths | None = None,
     system_python: Path = Path("/usr/bin/python3.10"),
     host: str = "127.0.0.1",
@@ -637,8 +650,22 @@ def run_bootstrap(
     atomic_symlink(new_updater_dir, paths.updater_current_link)
 
     # 4. Prepare updater directories with strict permissions.
+    # /etc/jarvis-core-updater is 0750 root:jarvis-control so jarvis-core can read
+    # ONLY github-read-token (0440 root:jarvis-control), while maintenance-token
+    # remains 0400 root:root and jarvis-exec has zero access to either.
     paths.updater_config_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(paths.updater_config_dir, 0o700)
+    if control_gid is not None and os.geteuid() == 0:
+        os.chown(paths.updater_config_dir, 0, control_gid)
+        os.chmod(paths.updater_config_dir, 0o750)
+    else:
+        os.chmod(paths.updater_config_dir, 0o750)
+    if github_token_source is not None:
+        if not github_token_source.is_file() or github_token_source.is_symlink():
+            raise BootstrapError("Provided GitHub token source file is invalid")
+        gh_token = github_token_source.read_text(encoding="utf-8").strip()
+        if not gh_token:
+            raise BootstrapError("Provided GitHub token source file is empty")
+        write_secret_file(paths.github_token_file, gh_token + "\n", mode=0o440, gid=control_gid)
     paths.updater_state_root.mkdir(parents=True, exist_ok=True)
     os.chmod(paths.updater_state_root, 0o755)
     paths.update_outbox_dir.mkdir(parents=True, exist_ok=True)
@@ -789,6 +816,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--commit", required=True)
     parser.add_argument("--app-sha256", default=None)
     parser.add_argument("--updater-sha256", default=None)
+    parser.add_argument(
+        "--github-token-file",
+        type=Path,
+        default=None,
+        help="Optional root-readable file containing active gh auth token for private repo access",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
@@ -802,6 +835,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             commit=args.commit,
             expected_app_sha256=args.app_sha256,
             expected_updater_sha256=args.updater_sha256,
+            github_token_source=args.github_token_file,
             host=args.host,
             port=args.port,
         )

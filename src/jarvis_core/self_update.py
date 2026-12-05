@@ -28,6 +28,8 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import tempfile
 import time
 from collections import deque
@@ -50,6 +52,11 @@ logger = logging.getLogger(__name__)
 
 GITHUB_REPOSITORY = "Beykus-Y/Jarvis-Core"
 GITHUB_API_HOST = "api.github.com"
+GITHUB_READ_TOKEN_FILE = Path("/etc/jarvis-core-updater/github-read-token")
+GH_AUTH_HELP = (
+    "GitHub CLI (gh) is not authenticated for private repository Beykus-Y/Jarvis-Core. "
+    "Authenticate with 'gh auth login' (with 'repo' scope) and re-run bootstrap-install.sh."
+)
 ALLOWED_DOWNLOAD_HOSTS = frozenset(
     {
         "github.com",
@@ -162,13 +169,80 @@ def parse_sha256sums(text: str) -> dict[str, str]:
     return sums
 
 
-class GitHubReleaseSource:
-    """Read-only GitHub Releases lookup for the fixed Jarvis-Core repository."""
+def _read_github_token(token_file: Path | None) -> str | None:
+    if token_file is None or not token_file.is_file() or token_file.is_symlink():
+        return None
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
 
-    def __init__(self, *, timeout_seconds: float = 15.0) -> None:
+
+def _gh_subprocess_env(token_file: Path | None) -> dict[str, str]:
+    env = os.environ.copy()
+    token = _read_github_token(token_file)
+    if token:
+        env["GH_TOKEN"] = token
+    env.setdefault("GH_PROMPT_DISABLED", "1")
+    return env
+
+
+class GitHubReleaseSource:
+    """Read-only GitHub Releases lookup for the fixed Jarvis-Core repository.
+
+    Prefers GitHub CLI (``gh api`` and ``gh release download``) so private
+    repositories work seamlessly with existing ``gh`` authentication or the
+    bootstrap-provisioned read token at ``/etc/jarvis-core-updater/github-read-token``.
+    """
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 20.0,
+        token_file: Path | None = GITHUB_READ_TOKEN_FILE,
+        gh_bin: str | None = None,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
+        self.token_file = token_file
+        self._gh_bin = gh_bin
+
+    def _resolve_gh(self) -> str | None:
+        if self._gh_bin is not None:
+            return self._gh_bin or None
+        return shutil.which("gh")
+
+    def _run_gh(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+        gh = self._resolve_gh()
+        if not gh:
+            raise SelfUpdateError("GitHub CLI (gh) is not installed")
+        try:
+            proc = subprocess.run(
+                [gh, *args],
+                env=_gh_subprocess_env(self.token_file),
+                capture_output=True,
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SelfUpdateError("Unable to reach GitHub Releases via gh CLI") from exc
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip().lower()
+            if any(hint in stderr for hint in ("not logged into", "authentication", "401", "403", "404", "not found")):
+                raise SelfUpdateError(GH_AUTH_HELP)
+            raise SelfUpdateError("GitHub CLI release lookup failed")
+        return proc
 
     def _get_json(self, api_path: str) -> Any:
+        if self._resolve_gh():
+            proc = self._run_gh(["api", "-H", "Accept: application/vnd.github+json", api_path])
+            if len(proc.stdout) > MAX_GITHUB_JSON_BYTES:
+                raise SelfUpdateError("GitHub release metadata exceeded size limit")
+            try:
+                return json.loads(proc.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise SelfUpdateError("GitHub Releases API returned invalid JSON") from exc
+
         url = f"https://{GITHUB_API_HOST}{api_path}"
         raw = _https_get_bytes(
             url,
@@ -180,6 +254,30 @@ class GitHubReleaseSource:
             return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SelfUpdateError("GitHub Releases API returned invalid JSON") from exc
+
+    def _download_sums(self, tag: str, fallback_url: str) -> str:
+        if self._resolve_gh():
+            with tempfile.TemporaryDirectory(prefix="jarvis-gh-sums-") as tmp:
+                self._run_gh(
+                    [
+                        "release",
+                        "download",
+                        tag,
+                        "--repo",
+                        GITHUB_REPOSITORY,
+                        "--pattern",
+                        "SHA256SUMS",
+                        "--dir",
+                        tmp,
+                    ]
+                )
+                sums_path = Path(tmp) / "SHA256SUMS"
+                if not sums_path.is_file() or sums_path.stat().st_size > MAX_SUMS_BYTES:
+                    raise SelfUpdateError(f"Release {tag} SHA256SUMS is missing or oversized")
+                return sums_path.read_text(encoding="utf-8")
+
+        sums_raw = _https_get_bytes(fallback_url, timeout=self.timeout_seconds, max_bytes=MAX_SUMS_BYTES)
+        return sums_raw.decode("utf-8")
 
     def _candidate_from_release(self, release: Mapping[str, Any]) -> ReleaseCandidate:
         tag = str(release.get("tag_name") or "").strip()
@@ -214,8 +312,8 @@ class GitHubReleaseSource:
         if not sums_url:
             raise SelfUpdateError(f"Release {tag} is missing SHA256SUMS")
 
-        sums_raw = _https_get_bytes(sums_url, timeout=self.timeout_seconds, max_bytes=MAX_SUMS_BYTES)
-        sums = parse_sha256sums(sums_raw.decode("utf-8"))
+        sums_text = self._download_sums(tag, sums_url)
+        sums = parse_sha256sums(sums_text)
         app_sha = sums.get(app_name)
         if not app_sha:
             raise SelfUpdateError(f"SHA256SUMS for release {tag} does not include {app_name}")
