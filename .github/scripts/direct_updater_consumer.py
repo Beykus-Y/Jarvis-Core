@@ -23,10 +23,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN_FILE = ROOT / "tests/fixtures/producer-consumer-a150781.json"
+PIN_FILE = ROOT / "tests/fixtures/producer-consumer-3e96492.json"
 EXPECTED_REPOSITORY = "Beykus-Y/Jarvis-Core"
-EXPECTED_SHA = "a1507815c03b3a5ac230db2ec2959b11f70925e6"
-EXPECTED_RUN_ID = 47512625271
+EXPECTED_SHA = "3e96492dadada12bbdc14a7f41fe0b7175722dc6"
+EXPECTED_RUN_ID = 47522112123
 EXPECTED_ATTEMPT = 1
 EXPECTED_JOBS = frozenset(
     {
@@ -39,25 +39,25 @@ EXPECTED_JOBS = frozenset(
 )
 EXPECTED_ARTIFACTS = {
     "offline_bundle": {
-        "id": 15929418807,
+        "id": 15932864044,
         "name": f"jarvis-core-offline-candidate-{EXPECTED_SHA}",
-        "zip_sha256": "557b3232531bd5a56de012e0e6763fad03de45474948c15f6ff56e073624d9ff",
-        "size_bytes": 16750929,
-        "expires_at": "2026-12-19T11:08:49Z",
+        "zip_sha256": "4cb476402b0f2cbccac58054e53237638a5e855109ea789103cb26631ab8daed",
+        "size_bytes": 16751615,
+        "expires_at": "2026-12-19T12:57:44Z",
     },
     "updater_runtime": {
-        "id": 15929631651,
+        "id": 15933122984,
         "name": f"jarvis-core-updater-runtime-{EXPECTED_SHA}",
-        "zip_sha256": "0bf373ec8ebd0a08248b57123ee70ecb547d10b698dc7d4cb6efa57f90a79378",
-        "size_bytes": 9513264,
-        "expires_at": "2026-12-19T11:08:46Z",
+        "zip_sha256": "67119c3aebbd3d644ddfe2c9afe75798145235c4748c445a900299f88e6e7d79",
+        "size_bytes": 9513270,
+        "expires_at": "2026-12-19T12:57:42Z",
     },
     "candidate_metadata": {
-        "id": 15930095699,
+        "id": 15933142871,
         "name": f"jarvis-core-candidate-{EXPECTED_SHA}",
-        "zip_sha256": "ca91841e676bb152d63a1410f1e09ebe225347d46b822549856964770b0eebb6",
+        "zip_sha256": "3fba32dc9456ee07e3d463c0da2ba328187c4ccf8ec0bac4f2d3c264cc3c8e99",
         "size_bytes": 127887,
-        "expires_at": "2026-12-19T11:08:48Z",
+        "expires_at": "2026-12-19T12:57:44Z",
     },
 }
 MAX_ARTIFACT_ZIP_BYTES = 32 * 1024 * 1024

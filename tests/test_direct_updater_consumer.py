@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github/scripts"))
 
 import direct_updater_consumer as consumer  # noqa: E402
 
-FIXTURE = Path(__file__).parent / "fixtures/producer-consumer-a150781.json"
+FIXTURE = Path(__file__).parent / "fixtures/producer-consumer-3e96492.json"
 
 
 def test_consumer_fixture_pins_one_completed_exact_producer_and_artifact_set():
