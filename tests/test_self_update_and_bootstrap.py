@@ -540,3 +540,120 @@ def test_update_confirm_http_route_roundtrip(tmp_path: Path):
         assert "approved" in ok_resp.text.lower()
         assert (settings.data_dir / "update-requests" / f"{update_id}.json").is_file()
         assert httpx2 is not None
+
+
+def test_gh_cli_private_repo_lookup_and_download(tmp_path: Path):
+    from deploy.updater.auto_updater import AutoUpdateError, download_release_asset
+    from jarvis_core.self_update import GitHubReleaseSource, SelfUpdateError
+
+    bundle_name = f"jarvis-core-offline-{COMMIT_NEW}.tar.zst"
+    bundle_bytes = b"private-release-bundle-payload"
+    bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
+
+    token_file = tmp_path / "github-read-token"
+    token_file.write_text("gho_fake_private_token_value\n", encoding="utf-8")
+    os.chmod(token_file, 0o400)
+
+    fake_gh = tmp_path / "fake-gh"
+    fake_gh.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+if os.environ.get("GH_TOKEN") != "gho_fake_private_token_value":
+    sys.stderr.write("not logged into any GitHub hosts\\n")
+    sys.exit(1)
+
+args = sys.argv[1:]
+if args[0] == "api":
+    print(json.dumps({{
+        "tag_name": "{TAG_V1}",
+        "published_at": "2026-12-05T16:00:00Z",
+        "html_url": "https://github.com/Beykus-Y/Jarvis-Core/releases/tag/{TAG_V1}",
+        "assets": [
+            {{"name": "{bundle_name}", "browser_download_url": "https://github.com/Beykus-Y/Jarvis-Core/releases/download/{TAG_V1}/{bundle_name}"}},
+            {{"name": "SHA256SUMS", "browser_download_url": "https://github.com/Beykus-Y/Jarvis-Core/releases/download/{TAG_V1}/SHA256SUMS"}},
+        ],
+    }}))
+    sys.exit(0)
+
+if args[:2] == ["release", "download"]:
+    dir_idx = args.index("--dir")
+    pat_idx = args.index("--pattern")
+    out_dir = Path(args[dir_idx + 1])
+    pattern = args[pat_idx + 1]
+    if pattern == "SHA256SUMS":
+        (out_dir / "SHA256SUMS").write_text("{bundle_sha}  {bundle_name}\\n", encoding="utf-8")
+    elif pattern == "{bundle_name}":
+        (out_dir / "{bundle_name}").write_bytes({bundle_bytes!r})
+    sys.exit(0)
+
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+
+    # 1. SelfUpdate GitHubReleaseSource resolves private release via gh api + gh release download
+    source = GitHubReleaseSource(token_file=token_file, gh_bin=str(fake_gh))
+    candidate = source.resolve_release("latest")
+    assert candidate.tag == TAG_V1
+    assert candidate.commit == COMMIT_NEW
+    assert candidate.asset_sha256 == bundle_sha
+
+    # 2. Missing auth produces a clear actionable instruction (and never leaks tokens)
+    unauth_source = GitHubReleaseSource(token_file=tmp_path / "missing-token", gh_bin=str(fake_gh))
+    with pytest.raises(SelfUpdateError, match="gh auth login"):
+        unauth_source.resolve_release("latest")
+
+    # 3. auto_updater download_release_asset downloads private asset via gh release download
+    downloaded = download_release_asset(
+        tag=TAG_V1,
+        asset_name=bundle_name,
+        dest_path=tmp_path / "out" / bundle_name,
+        token_file=token_file,
+        gh_bin=str(fake_gh),
+    )
+    assert downloaded.read_bytes() == bundle_bytes
+
+    # 4. auto_updater unauthenticated produces clear error
+    with pytest.raises(AutoUpdateError, match="gh auth login"):
+        download_release_asset(
+            tag=TAG_V1,
+            asset_name=bundle_name,
+            dest_path=tmp_path / "out2" / bundle_name,
+            token_file=tmp_path / "missing-token",
+            gh_bin=str(fake_gh),
+        )
+
+
+def test_bootstrap_provisions_github_token_with_0440_and_maintenance_0400(tmp_path: Path, monkeypatch):
+    paths = _make_bootstrap_paths(tmp_path)
+    app_bundle = _make_fake_app_bundle(tmp_path / f"jarvis-core-offline-{COMMIT_NEW}.tar.zst")
+    updater_bundle = _make_fake_updater_bundle(
+        tmp_path / f"jarvis-core-updater-runtime-{COMMIT_NEW}.tar.zst", COMMIT_NEW
+    )
+    token_src = tmp_path / "gh-token-src"
+    token_src.write_text("gho_bootstrap_token_secret\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "deploy.updater.bootstrap_install.install_updater_runtime_bundle",
+        lambda _b, dest, **_kw: (dest.mkdir(parents=True, exist_ok=True), dest)[1],
+    )
+
+    result = run_bootstrap(
+        app_bundle=app_bundle,
+        updater_bundle=updater_bundle,
+        commit=COMMIT_NEW,
+        github_token_source=token_src,
+        paths=paths,
+        manage_systemd=False,
+        core_user=None,
+        health_hook=lambda _tok, _gen: {"ok": True},
+        resume_hook=lambda _tok, _gen: {"mode": "normal", "generation": 1},
+    )
+    assert result["status"] == "succeeded"
+    assert paths.github_token_file.read_text(encoding="utf-8").strip() == "gho_bootstrap_token_secret"
+    assert stat.S_IMODE(paths.github_token_file.stat().st_mode) == 0o440
+    assert stat.S_IMODE(paths.maintenance_token_file.stat().st_mode) == 0o400
+    assert "gho_bootstrap_token_secret" not in json.dumps(result)

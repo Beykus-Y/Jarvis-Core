@@ -172,9 +172,9 @@ jobs:
           SOURCE_SHA="$(git rev-parse HEAD)"
           NOTES="Jarvis Core release \`${RELEASE_TAG}\` (commit \`${SOURCE_SHA}\`) for Ubuntu 22.04 / Python 3.10 x86_64.
 
-          ### Initial installation over legacy c00413a
+          ### Initial installation over legacy c00413a (private repository via gh CLI)
           \`\`\`bash
-          curl -fsSL https://github.com/Beykus-Y/Jarvis-Core/releases/download/${RELEASE_TAG}/bootstrap-install.sh -o /tmp/bootstrap-install.sh
+          gh release download ${RELEASE_TAG} --repo Beykus-Y/Jarvis-Core --pattern bootstrap-install.sh --dir /tmp --clobber
           sudo bash /tmp/bootstrap-install.sh ${RELEASE_TAG}
           \`\`\`"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

@@ -20,6 +20,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -104,6 +105,16 @@ def _parse_iso(value: str) -> datetime:
     return datetime.fromisoformat(value).astimezone(timezone.utc)
 
 
+def _read_github_token(token_file: Path | None) -> str | None:
+    if token_file is None or not token_file.is_file() or token_file.is_symlink():
+        return None
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
 def download_release_asset(
     *,
     tag: str,
@@ -111,12 +122,64 @@ def download_release_asset(
     dest_path: Path,
     timeout: float = 120.0,
     max_bytes: int = MAX_BUNDLE_BYTES,
+    token_file: Path | None = None,
+    gh_bin: str | None = None,
 ) -> Path:
-    """Download one release asset from Beykus-Y/Jarvis-Core over HTTPS with strict host allowlist."""
+    """Download one release asset from Beykus-Y/Jarvis-Core.
+
+    Prefers GitHub CLI (``gh release download``) so private repositories work
+    with existing ``gh`` auth or ``/etc/jarvis-core-updater/github-read-token``.
+    """
     if not TAG_RE.fullmatch(tag):
         raise AutoUpdateError(f"Invalid release tag: {tag}")
     if "/" in asset_name or "\\" in asset_name or ".." in asset_name:
         raise AutoUpdateError(f"Invalid asset name: {asset_name}")
+
+    resolved_gh = gh_bin if gh_bin is not None else shutil.which("gh")
+    if resolved_gh:
+        env = os.environ.copy()
+        token = _read_github_token(token_file)
+        if token:
+            env["GH_TOKEN"] = token
+        env.setdefault("GH_PROMPT_DISABLED", "1")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="jarvis-gh-dl-", dir=dest_path.parent) as tmp_dl:
+            try:
+                proc = subprocess.run(
+                    [
+                        resolved_gh,
+                        "release",
+                        "download",
+                        tag,
+                        "--repo",
+                        REPOSITORY,
+                        "--pattern",
+                        asset_name,
+                        "--dir",
+                        tmp_dl,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise AutoUpdateError(f"gh release download timed out or failed for {asset_name}") from exc
+            if proc.returncode != 0:
+                stderr = proc.stderr.decode("utf-8", errors="replace").strip().lower()
+                if any(hint in stderr for hint in ("not logged into", "authentication", "401", "403", "404")):
+                    raise AutoUpdateError(
+                        "GitHub CLI (gh) is not authenticated for private repository Beykus-Y/Jarvis-Core. "
+                        "Authenticate with 'gh auth login' (repo scope) and re-run bootstrap-install.sh."
+                    )
+                raise AutoUpdateError(f"gh release download failed for {asset_name} (exit {proc.returncode})")
+            downloaded = Path(tmp_dl) / asset_name
+            if not downloaded.is_file() or downloaded.is_symlink():
+                raise AutoUpdateError(f"gh release download did not produce expected asset {asset_name}")
+            if downloaded.stat().st_size > max_bytes:
+                raise AutoUpdateError(f"Downloaded asset {asset_name} exceeded max size")
+            os.replace(downloaded, dest_path)
+            return dest_path
 
     current = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{asset_name}"
     for _ in range(5):
@@ -348,7 +411,12 @@ def apply_confirmed_request(
         core_uid, core_gid = pw.pw_uid, pw.pw_gid
 
     downloader = hooks.download_asset or (
-        lambda t, name, dst: download_release_asset(tag=t, asset_name=name, dest_path=dst)
+        lambda t, name, dst: download_release_asset(
+            tag=t,
+            asset_name=name,
+            dest_path=dst,
+            token_file=paths.github_token_file,
+        )
     )
 
     health_flags = {
