@@ -20,6 +20,7 @@ from ..errors import (
 from ..events import EventService
 from ..maintenance import MaintenanceGate
 from ..timeutil import parse_iso, utcnow
+from .git_sync import ProjectGitSync, project_sync_lock, validate_remote_branch
 from .opencode import OpenCodeAdapter
 from .publisher import AgentEventPublisher
 from .readiness import freshness, resource_evidence
@@ -303,6 +304,25 @@ class AgentControlService:
 
     # ------------------------------------------------------------------- tasks
 
+    def _existing_task_response(
+        self,
+        task_id: str,
+        fingerprint: str,
+        legacy_fingerprint: str,
+        *,
+        allow_legacy_retry: bool,
+    ) -> dict[str, Any] | None:
+        existing = self.repository.get_if_exists(task_id)
+        if existing is None:
+            return None
+        is_legacy_retry = allow_legacy_retry and existing["request_hash"] == legacy_fingerprint
+        if existing["request_hash"] != fingerprint and not is_legacy_retry:
+            raise AgentTaskConflict(f"Task ID already exists with different input: {task_id}")
+        view = self._view(existing)
+        view["idempotent"] = True
+        view["created"] = False
+        return view
+
     def start(
         self,
         *,
@@ -317,6 +337,7 @@ class AgentControlService:
         worktree: str | None = None,
         base_ref: str | None = None,
         expected_base_sha: str | None = None,
+        remote_branch: str | None = None,
     ) -> dict[str, Any]:
         if executor != "opencode":
             raise ExecutorUnavailable(f"Unknown executor: {executor}")
@@ -338,8 +359,15 @@ class AgentControlService:
         project_path = resolve_project(self.settings, project)
         task_id = validate_task_id(task_id) if task_id else "agent_" + uuid.uuid4().hex[:20]
         explicit_base_ref = base_ref is not None
+        explicit_remote_branch = remote_branch is not None
         if base_ref is not None:
             base_ref = validate_branch(base_ref)
+        if remote_branch is not None:
+            remote_branch = validate_remote_branch(remote_branch)
+            if base_ref is not None:
+                raise AgentValidationError("provide either base_ref or remote_branch, not both")
+        elif base_ref is not None and base_ref.startswith("refs/remotes/origin/"):
+            remote_branch = validate_remote_branch(base_ref.removeprefix("refs/remotes/origin/"))
         base_ref = base_ref or "HEAD"
         if expected_base_sha is not None and not re.fullmatch(r"[0-9a-fA-F]{40,64}", expected_base_sha):
             raise AgentValidationError("expected_base_sha must be a full hexadecimal commit SHA")
@@ -361,47 +389,73 @@ class AgentControlService:
                 **request_fields,
                 "base_ref": base_ref,
                 "expected_base_sha": expected_base_sha.lower() if expected_base_sha else None,
+                **({"remote_branch": remote_branch} if explicit_remote_branch else {}),
             }
         )
-        existing = self.repository.get_if_exists(task_id)
-        if existing is not None:
-            is_legacy_retry = (
-                not explicit_base_ref and expected_base_sha is None and existing["request_hash"] == legacy_fingerprint
+        allow_legacy_retry = not explicit_base_ref and not explicit_remote_branch and expected_base_sha is None
+        existing_response = self._existing_task_response(
+            task_id,
+            fingerprint,
+            legacy_fingerprint,
+            allow_legacy_retry=allow_legacy_retry,
+        )
+        if existing_response is not None:
+            return existing_response
+        with (
+            self.maintenance.admission(),
+            project_sync_lock(self.settings.data_dir / "agent-git-locks", project),
+        ):
+            existing_response = self._existing_task_response(
+                task_id,
+                fingerprint,
+                legacy_fingerprint,
+                allow_legacy_retry=allow_legacy_retry,
             )
-            if existing["request_hash"] != fingerprint and not is_legacy_retry:
-                raise AgentTaskConflict(f"Task ID already exists with different input: {task_id}")
-            view = self._view(existing)
-            view["idempotent"] = True
-            view["created"] = False
-            return view
-        try:
-            resolved = subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    f"safe.directory={project_path}",
-                    "-C",
-                    str(project_path),
-                    "rev-parse",
-                    "--verify",
-                    f"{base_ref}^{{commit}}",
-                ],
-                cwd=project_path,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise AgentValidationError("base ref could not be resolved") from exc
-        if resolved.returncode != 0:
-            raise AgentValidationError(f"base ref does not resolve to a commit: {base_ref}")
-        base_sha = resolved.stdout.strip().lower()
-        if expected_base_sha and base_sha != expected_base_sha.lower():
-            raise AgentValidationError(
-                f"base ref mismatch: {base_ref} resolved to {base_sha}, expected {expected_base_sha.lower()}"
-            )
-        with self.maintenance.admission():
+            if existing_response is not None:
+                return existing_response
+            sync_evidence = None
+            if remote_branch is not None:
+                sync = ProjectGitSync().sync(project_path, remote_branch)
+                if sync["result"] != "synced":
+                    raise AgentValidationError(
+                        "remote branch fetch was not confirmed: "
+                        f"before_sha={sync['before_sha']} after_sha={sync['after_sha']} "
+                        f"result={sync['result']} reason={sync['reason']}"
+                    )
+                sync_evidence = sync
+                base_ref = f"refs/remotes/origin/{remote_branch}"
+            try:
+                resolved = subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        f"safe.directory={project_path}",
+                        "-C",
+                        str(project_path),
+                        "rev-parse",
+                        "--verify",
+                        f"{base_ref}^{{commit}}",
+                    ],
+                    cwd=project_path,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise AgentValidationError("base ref could not be resolved") from exc
+            if resolved.returncode != 0:
+                raise AgentValidationError(f"base ref does not resolve to a commit: {base_ref}")
+            base_sha = resolved.stdout.strip().lower()
+            if expected_base_sha and base_sha != expected_base_sha.lower():
+                detail = f"base ref mismatch: {base_ref} resolved to {base_sha}, expected {expected_base_sha.lower()}"
+                if sync_evidence is not None:
+                    detail += (
+                        "; fetch evidence: "
+                        f"before_sha={sync_evidence['before_sha']} after_sha={sync_evidence['after_sha']} "
+                        f"result={sync_evidence['result']} reason={sync_evidence['reason']}"
+                    )
+                raise AgentValidationError(detail)
             row, created = self.repository.create(
                 task_id=task_id,
                 run_id="run_" + uuid.uuid4().hex[:20],
@@ -423,7 +477,19 @@ class AgentControlService:
         view = self._view(row)
         view["idempotent"] = not created
         view["created"] = created
+        if sync_evidence is not None:
+            view["git_sync"] = sync_evidence
         return view
+
+    def sync_project(self, *, project: str, branch: str) -> dict[str, Any]:
+        project_path = resolve_project(self.settings, project)
+        branch = validate_remote_branch(branch)
+        with (
+            self.maintenance.admission(),
+            project_sync_lock(self.settings.data_dir / "agent-git-locks", project),
+        ):
+            result = ProjectGitSync().sync(project_path, branch)
+        return {"project": project, "branch": branch, **result}
 
     def status(self, task_id: str) -> dict[str, Any]:
         row = self.repository.get(task_id)
