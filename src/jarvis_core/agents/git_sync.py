@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import subprocess
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -41,7 +42,7 @@ def validate_remote_branch(branch: str) -> str:
 
 
 @contextmanager
-def project_sync_lock(lock_root: Path, project: str) -> Iterator[None]:
+def project_sync_lock(lock_root: Path, project: str, *, timeout_seconds: float | None = None) -> Iterator[None]:
     """Serialize sync and task admission across processes without touching a worktree."""
     lock_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_name = hashlib.sha256(project.encode("utf-8")).hexdigest() + ".lock"
@@ -51,7 +52,18 @@ def project_sync_lock(lock_root: Path, project: str) -> Iterator[None]:
         0o600,
     )
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout_seconds is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise AgentValidationError("project sync is busy") from None
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         yield
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)

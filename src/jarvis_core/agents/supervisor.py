@@ -239,7 +239,7 @@ class AgentSupervisor:
 
     def _sync_project_with_lease(self, project: str, project_path: Path, branch: str) -> dict[str, Any]:
         # Lock first; never hold the SQLite admission transaction across IPC/fetch.
-        with project_sync_lock(self.settings.data_dir / "agent-git-locks", project):
+        with project_sync_lock(self.settings.data_dir / "agent-git-locks", project, timeout_seconds=5):
             token = self.maintenance.start_background_activity("project_sync", allow_draining=False)
             try:
                 return ProjectGitSync().sync(project_path, branch)

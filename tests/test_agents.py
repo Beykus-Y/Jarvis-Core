@@ -1191,7 +1191,7 @@ async def test_mcp_sync_and_remote_task_fetch_exact_branch_without_touching_dirt
                 "tool": "sync_project",
                 "supported": True,
                 "transport": "supervisor_unix_socket",
-                "timeout_seconds": 40,
+                "timeout_seconds": 75,
             }
             wrong_sha = await client.call_tool(
                 "start_agent_task",
@@ -1464,3 +1464,16 @@ def test_git_sync_reports_post_fetch_failure_and_cleans_temporary_ref(project_ro
         ).returncode
         == 0
     )
+
+
+def test_project_sync_lock_has_optional_bounded_wait(tmp_path: Path):
+    from jarvis_core.agents.git_sync import project_sync_lock
+    from jarvis_core.errors import AgentValidationError
+
+    root = tmp_path / "sync-locks"
+    with (
+        project_sync_lock(root, "demo"),
+        pytest.raises(AgentValidationError, match="project sync is busy"),
+        project_sync_lock(root, "demo", timeout_seconds=0.01),
+    ):
+        raise AssertionError("contended lock unexpectedly acquired")

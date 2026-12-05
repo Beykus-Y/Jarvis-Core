@@ -12,7 +12,7 @@ from ..errors import AgentValidationError
 
 SOCKET_NAME = "agent-git-sync.sock"
 MAX_FRAME = 4096
-RPC_TIMEOUT_SECONDS = 40
+RPC_TIMEOUT_SECONDS = 75
 
 
 def socket_path(data_dir: Path) -> Path:

@@ -95,7 +95,7 @@ class AgentControlService:
                 "tool": "sync_project",
                 "supported": True,
                 "transport": "supervisor_unix_socket",
-                "timeout_seconds": 40,
+                "timeout_seconds": 75,
             },
             "executors": [
                 {
