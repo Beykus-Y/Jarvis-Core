@@ -1416,6 +1416,76 @@ async def test_mcp_parallel_sync_requests_are_serialized_per_project(
         await runtime.stop()
 
 
+def test_git_sync_preserves_trusted_ssh_identity_and_rejects_arbitrary_commands(
+    project_root: Path, tmp_path: Path, monkeypatch
+):
+    from jarvis_core.agents.git_sync import ProjectGitSync
+
+    remote = tmp_path / "ssh-config.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    project = project_root / "demo"
+    _git(project, "branch", "-M", "DEV")
+    _git(project, "remote", "add", "origin", str(remote))
+    _git(project, "push", "-u", "origin", "DEV")
+    subprocess.run(["git", "--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/DEV"], check=True)
+
+    # Preserve the configured identity only after strict argv validation.
+    marker = tmp_path / "untrusted-command-ran"
+    _git(
+        project,
+        "config",
+        "core.sshCommand",
+        "ssh -i /var/lib/jarvis-core/home/.ssh/id_ed25519 "
+        "-F /etc/ssh/ssh_config -o UserKnownHostsFile=/etc/ssh/known_hosts -o BatchMode=no",
+    )
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+
+    original_run = ProjectGitSync._run
+    fetch_envs: list[str] = []
+
+    def observe_fetch(project_path, args, **kwargs):
+        if args and args[0] == "fetch":
+            fetch_envs.append(kwargs["env"]["GIT_SSH_COMMAND"])
+        return original_run(project_path, args, **kwargs)
+
+    monkeypatch.setattr(ProjectGitSync, "_run", staticmethod(observe_fetch))
+    result = ProjectGitSync().sync(project, "DEV")
+    assert result["result"] == "synced", result
+    assert fetch_envs == [
+        "ssh -oBatchMode=yes -i /var/lib/jarvis-core/home/.ssh/id_ed25519 "
+        "-F /etc/ssh/ssh_config -o UserKnownHostsFile=/etc/ssh/known_hosts"
+    ]
+    assert not marker.exists()
+
+    # A service-level GIT_SSH_COMMAND takes precedence and preserves its
+    # allowlisted identity arguments.
+    monkeypatch.setenv(
+        "GIT_SSH_COMMAND",
+        "ssh -i /trusted/runtime_key -o UserKnownHostsFile=/trusted/known_hosts",
+    )
+    second = ProjectGitSync().sync(project, "DEV")
+    assert second["result"] == "synced", second
+    assert fetch_envs[-1] == ("ssh -oBatchMode=yes -i /trusted/runtime_key -o UserKnownHostsFile=/trusted/known_hosts")
+
+    # Shell wrappers and command-executing OpenSSH options from repository
+    # config fail closed; they are never passed to Git or logged.
+    monkeypatch.delenv("GIT_SSH_COMMAND")
+    fetch_count = len(fetch_envs)
+    for untrusted in (f"sh -c touch {marker}", f"ssh -oProxyCommand=touch\\ {marker}"):
+        _git(project, "config", "core.sshCommand", untrusted)
+        rejected = ProjectGitSync().sync(project, "DEV")
+        assert rejected == {
+            "before_sha": result["after_sha"],
+            "after_sha": result["after_sha"],
+            "result": "failed",
+            "reason": "ssh_configuration_invalid",
+        }
+        assert len(fetch_envs) == fetch_count
+    assert not marker.exists()
+
+
 def test_git_sync_reports_post_fetch_failure_and_cleans_temporary_ref(project_root: Path, tmp_path: Path, monkeypatch):
     from jarvis_core.agents.git_sync import ProjectGitSync
 
