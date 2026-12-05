@@ -27,8 +27,11 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 # Direct script execution puts `.github/scripts`, not the checkout root, on
-# sys.path. Import the existing verifier/installer from this exact checkout.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+# sys.path. Bind only this harness process to the exact checked-out source.
+# The installed CLI below runs in a child process with PYTHONPATH removed.
+CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(CHECKOUT_ROOT / "src"))
+sys.path.insert(0, str(CHECKOUT_ROOT))
 
 from deploy.updater.apply_adapter import ZstdReleaseInstaller
 from deploy.updater.offline_bundle_import import main as import_bundle_candidate
@@ -319,6 +322,7 @@ def accept(artifact_dir: Path, commit: str, run_id: int, attempt: int) -> None:
         ):
             raise RuntimeError("installed bundle does not expose its fixed CLI/runtime")
         env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
         env["PATH"] = f"{Path(runtime_python).parent}:{env.get('PATH', '')}"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         result = subprocess.run(
