@@ -6,7 +6,6 @@ on:
     paths:
       - "deploy/updater/**"
       - ".github/workflows/updater-systemd-fixture.yml"
-      - ".github/scripts/probe_actions_read.py"
   workflow_dispatch:
 
 permissions:
@@ -23,7 +22,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      actions: read
       contents: read
     steps:
       - name: Checkout fixture source
@@ -44,14 +42,6 @@ jobs:
         run: |
           env -u PYTHONPATH "$(command -v python)" -c \
             'from deploy.updater.systemd_fixture import _require_checkout_working_directory; print(_require_checkout_working_directory())'
-
-      - name: Probe existing workflow token for exact Actions read access
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python .github/scripts/probe_actions_read.py | tee "$RUNNER_TEMP/actions-read-probe.json"
-          cat "$RUNNER_TEMP/actions-read-probe.json" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run disposable systemd cutover fixture
         working-directory: ${{ github.workspace }}
