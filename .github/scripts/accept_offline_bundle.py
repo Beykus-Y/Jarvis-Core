@@ -158,6 +158,20 @@ def _safe_verifier_failure_diagnostic(stderr: str) -> str:
         ("already been consumed", "replay-rejected"),
     )
     normalized = stderr.lower()
+    fixture_stages = {
+        "owner-key-isolation",
+        "stage-inventory",
+        "release-verifier-valid-stage",
+        "replay-ledger-first-consume",
+        "replay-ledger-duplicate-consume",
+        "release-verifier-wrong-owner-negative",
+        "release-verifier-tampered-artifact-negative",
+    }
+    for stage in sorted(fixture_stages):
+        if f"uid-fixture-error=permission-denied;stage={stage}" in normalized:
+            return f"permission-denied:{stage}"
+        if f"uid-fixture-error=verification-rejected;stage={stage}" in normalized:
+            return f"verification-rejected:{stage}"
     for marker, diagnostic in allowed_markers:
         if marker in normalized:
             return diagnostic
