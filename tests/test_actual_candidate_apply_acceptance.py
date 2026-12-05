@@ -17,14 +17,17 @@ import runpy
 import shutil
 import signal
 import sqlite3
+import stat
 import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import pytest
+from acceptance_support import ConnectorSnapshotClient
 from conftest import TEST_SECRET, subscribe_event, wait_for
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -44,8 +47,6 @@ from deploy.updater.update_runner import (  # noqa: E402
     APPROVAL_SIGNATURE_NAME,
     MANIFEST_NAME,
     MANIFEST_SIGNATURE_NAME,
-    CIJob,
-    CIRun,
     ReleaseVerifier,
     ReplayLedger,
     RunnerPaths,
@@ -78,38 +79,6 @@ class FixtureMaintenanceTokenFactory:
 
 def _canonical(value: dict) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-
-
-class ConnectorSnapshotClient:
-    """Adapter for actual read-only connector data captured for this exact run."""
-
-    def __init__(self, path: Path):
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        assert raw["repository"] == "Beykus-Y/Jarvis-Core"
-        assert raw["workflow_name"] == "CI"
-        assert raw["id"] == TARGET_RUN_ID
-        assert raw["head_sha"] == TARGET_SHA
-        assert raw["status"] == "completed" and raw["conclusion"] == "success"
-        assert raw["attempt"] == TARGET_ATTEMPT
-        assert {job["name"] for job in raw["jobs"]} == REQUIRED_JOBS
-        assert all(
-            job["status"] == "completed" and job["conclusion"] == "success" and job["head_sha"] == TARGET_SHA
-            for job in raw["jobs"]
-        )
-        self.run = CIRun(
-            raw["id"],
-            "Beykus-Y/Jarvis-Core",
-            "CI",
-            raw["head_sha"],
-            raw["status"],
-            raw["conclusion"],
-            raw["attempt"],
-            tuple(CIJob(item["name"], item["status"], item["conclusion"]) for item in raw["jobs"]),
-        )
-
-    def get_run(self, run_id: int) -> CIRun:
-        assert run_id == TARGET_RUN_ID
-        return self.run
 
 
 def _make_signed_stage(root: Path, bundle: Path, ci: ConnectorSnapshotClient, scenario: str):
@@ -340,7 +309,51 @@ class ActualCandidateTarget:
 
     def record_outcome(self, outcome):
         self.calls.append("record_outcome")
-        self.outbox.record(outcome)
+        record = self.outbox.record(outcome)
+        # The test runner is deliberately unprivileged. The group fixture below
+        # validates the production 0440 record mode against synthetic identities.
+        record.chmod(0o440)
+
+
+def _install_disposable_control_group_reader(monkeypatch, outbox_root: Path) -> None:
+    """Check fixed reader-group semantics without modifying host accounts."""
+    import jarvis_core.update_events as update_events_module
+
+    reader_gid = 4200
+    worker_gid = 4300
+    runtime_uid = 1200
+    outbox_root.parent.mkdir(parents=True, exist_ok=True)
+    outbox_root.mkdir(mode=0o750, parents=True, exist_ok=True)
+    outbox_root.chmod(0o750)
+    directory_check = update_events_module._directory_accessible_by_runtime
+    file_check = update_events_module._file_accessible_by_runtime
+
+    def trusted_parent(info):
+        return (
+            info.st_uid == os.getuid()
+            and stat.S_ISDIR(info.st_mode)
+            and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        )
+
+    def directory_reader(info):
+        assert info.st_uid == os.getuid() and info.st_gid == os.getgid()
+        assert stat.S_IMODE(info.st_mode) == 0o750
+        simulated = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=reader_gid)
+        assert directory_check(simulated, euid=runtime_uid, groups={reader_gid})
+        assert not directory_check(simulated, euid=runtime_uid + 1, groups={worker_gid})
+        return True
+
+    def file_reader(info):
+        assert info.st_uid == os.getuid() and info.st_gid == os.getgid()
+        assert stat.S_IMODE(info.st_mode) == 0o440 and info.st_nlink == 1
+        simulated = SimpleNamespace(st_mode=stat.S_IFREG | 0o440, st_uid=0, st_gid=reader_gid, st_nlink=1)
+        assert file_check(simulated, euid=runtime_uid, groups={reader_gid})
+        assert not file_check(simulated, euid=runtime_uid + 1, groups={worker_gid})
+        return True
+
+    monkeypatch.setattr(update_events_module, "_parent_directory_trusted", trusted_parent)
+    monkeypatch.setattr(update_events_module, "_directory_accessible_by_runtime", directory_reader)
+    monkeypatch.setattr(update_events_module, "_file_accessible_by_runtime", file_reader)
 
 
 @pytest.mark.skipif(
@@ -363,13 +376,10 @@ def test_actual_official_candidate_success_and_rollback_emit_native_terminal(
     actions_json = Path(os.environ["JARVIS_ACCEPTANCE_ACTIONS_JSON"]).resolve(strict=True)
     bundle = Path(os.environ["JARVIS_ACCEPTANCE_BUNDLE"]).resolve(strict=True)
     assert hashlib.sha256(bundle.read_bytes()).hexdigest() == TARGET_BUNDLE_SHA256
-    ci = ConnectorSnapshotClient(actions_json)
-    # Disposable same-UID temp fixture; production's root/group trust checks
-    # remain untouched and are covered by the dedicated ownership tests.
-    monkeypatch.setattr(update_events_module, "_parent_directory_trusted", lambda _info: True)
-    monkeypatch.setattr(update_events_module, "_directory_accessible_by_runtime", lambda _info: True)
-    monkeypatch.setattr(update_events_module, "_file_accessible_by_runtime", lambda _info: True)
-    update_events_module.UPDATE_OUTBOX_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ci = ConnectorSnapshotClient(actions_json, expected_sha=TARGET_SHA)
+    # Synthetic numeric identities preserve and exercise the root:control
+    # group allow/deny contract; no host user or group is changed.
+    _install_disposable_control_group_reader(monkeypatch, update_events_module.UPDATE_OUTBOX_ROOT)
     server = server_factory(settings)
     runtime = server.application.runtime
 

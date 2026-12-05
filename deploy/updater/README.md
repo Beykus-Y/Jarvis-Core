@@ -58,6 +58,36 @@ SQLite snapshot; это rollback fixture, не вызов ApplyAdapter/ReleaseVe
 Здесь используется артефакт этого же workflow run через
 `actions/download-artifact`; workflow permissions остаются `contents: read`.
 
+Отдельный test_actual_candidate_apply_acceptance.py проверяет ReleaseVerifier
+через внутренний CIClient с внешним run/jobs снимком от read-only GitHub
+connector. Зафиксированный снимок — run 47509636544, attempt 2, SHA
+ce9cefecf939591aaf266d094293219a12b2bd94. Подписи manifest и одноразового
+approval создаются временным ключом только в тесте. На настоящих байтах
+официального bundle (sha256:5a0442ca5e71351dfc1ff5a3c476fe36167ebcb9100a3ce1402522ad539cda85)
+fixture проверяет success и forced rollback через ApplyAdapter, loopback MCP
+maintenance control и подписку на update.terminal, импорт terminal outcome
+штатным runtime и loopback webhook callback. Тест не обращается к GitHub API:
+CIClient принимает только этот фиксированный снимок, точный run id, attempt,
+SHA и полный набор успешных jobs.
+
+Это подтверждает адаптерный process fixture, но не прямой вызов
+jarvis-core-update --apply: production CLI создаёт live GitHubActionsClient
+самостоятельно. Тестовые signing key/approval не являются owner approval.
+Для outbox интеграция проверяет режимы 0750/0440 и allow/deny
+root:reader-group против worker через synthetic UID/GID; реальное kernel
+root:group ownership на отдельном UID этим unprivileged тестом не проверяется.
+Тест не управляет systemd и не меняет host groups. Существующие тесты отдельно
+проверяют метаданные reader-group и native update.terminal delivery.
+
+Будущий direct-apply acceptance должен состоять из двух запусков на одном exact
+SHA: producer завершается со всеми нужными CI jobs и публикует artifact;
+отдельный disposable consumer получает exact artifact ID/run producer,
+проверяет digest, подписывает одноразовое approval и вызывает установленный
+CLI. Consumer проверяет завершённый producer, а не собственный выполняющийся
+run. Граница пока открыта: hosted workflow имеет только contents: read, а
+GitHubActionsClient нужен Actions API read-доступ к завершённому run/jobs.
+Права workflow, production CLI и provisioning токенов этой работой не менялись.
+
 В Cloud нет systemd manager, поэтому native unit lifecycle доказывает только
 GitHub-hosted Ubuntu fixture после запуска соответствующего job. GitHub run
 на момент сборки ещё `in_progress`, а CI evidence и OAuth owner key здесь не
