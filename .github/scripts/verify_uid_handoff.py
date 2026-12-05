@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
-parser.add_argument("checkout_root", type=Path)
+parser.add_argument("runtime_root", type=Path)
 parser.add_argument("owner_uid", type=int)
 parser.add_argument("verifier_uid", type=int)
 parser.add_argument("commit")
@@ -51,7 +51,7 @@ if os.geteuid() != args.verifier_uid or args.owner_uid == args.verifier_uid or a
     raise SystemExit("fixture was not executed under distinct unprivileged identities")
 
 try:
-    sys.path[:0] = [str(args.checkout_root / "src"), str(args.checkout_root)]
+    sys.path[:0] = [str(args.runtime_root / "site-packages"), str(args.runtime_root)]
     from deploy.updater.update_runner import (
         CIJob,
         CIRun,

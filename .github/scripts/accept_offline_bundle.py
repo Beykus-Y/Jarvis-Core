@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -142,6 +143,53 @@ def _install_as_verifier(source: Path, target: Path, *, verifier_uid: int, verif
     )
 
 
+def _copy_runtime_tree(source: Path, destination: Path) -> None:
+    for directory, child_dirs, filenames in os.walk(source, followlinks=False):
+        for name in (*child_dirs, *filenames):
+            if (Path(directory) / name).is_symlink():
+                raise RuntimeError("verifier runtime source contains a symlink")
+    shutil.copytree(source, destination)
+
+
+def _prepare_verifier_runtime(source_root: Path) -> Path:
+    """Copy the smallest import runtime from this exact checkout and venv."""
+    runtime_root = source_root / "runtime"
+    site_packages = runtime_root / "site-packages"
+    updater = runtime_root / "deploy" / "updater"
+    site_packages.mkdir(parents=True, mode=0o700)
+    updater.mkdir(parents=True, mode=0o700)
+    shutil.copyfile(Path(__file__).resolve().with_name("verify_uid_handoff.py"), runtime_root / "verify_uid_handoff.py")
+    shutil.copyfile(CHECKOUT_ROOT / "deploy" / "updater" / "update_runner.py", updater / "update_runner.py")
+
+    for module_name in ("cryptography", "cffi", "pycparser", "_cffi_backend"):
+        spec = importlib.util.find_spec(module_name)
+        if spec is None:
+            raise RuntimeError("required verifier runtime dependency is unavailable")
+        if spec.submodule_search_locations:
+            package_source = Path(next(iter(spec.submodule_search_locations)))
+            _copy_runtime_tree(package_source, site_packages / module_name)
+        elif spec.origin and spec.origin not in {"built-in", "frozen"}:
+            source_file = Path(spec.origin)
+            if source_file.is_symlink() or not source_file.is_file():
+                raise RuntimeError("verifier runtime dependency is not a regular file")
+            shutil.copyfile(source_file, site_packages / source_file.name)
+        else:
+            raise RuntimeError("verifier runtime dependency has no copyable source")
+
+    # manylinux wheels may keep their bundled OpenSSL libraries beside the
+    # cryptography package. Copy only that dependency directory if present.
+    crypto_spec = importlib.util.find_spec("cryptography")
+    if crypto_spec is None or not crypto_spec.submodule_search_locations:
+        raise RuntimeError("cryptography runtime location is unavailable")
+    crypto_parent = Path(next(iter(crypto_spec.submodule_search_locations))).parent
+    bundled_libs = crypto_parent / "cryptography.libs"
+    if bundled_libs.exists():
+        if bundled_libs.is_symlink() or not bundled_libs.is_dir():
+            raise RuntimeError("cryptography runtime library directory is invalid")
+        _copy_runtime_tree(bundled_libs, site_packages / "cryptography.libs")
+    return runtime_root
+
+
 def _safe_verifier_failure_diagnostic(stderr: str) -> str:
     """Map child stderr to a fixed diagnostic without echoing paths or payloads."""
     allowed_markers = (
@@ -221,14 +269,18 @@ def _exercise_cross_uid_handoff(
 
     verifier_root = Path(tempfile.mkdtemp(prefix="jarvis-uid-verifier-", dir="/tmp"))
     verifier_root.chmod(0o700)
+    runtime_source = Path(tempfile.mkdtemp(prefix="jarvis-uid-runtime-", dir="/tmp"))
+    runtime_source.chmod(0o700)
     try:
+        source_runtime = _prepare_verifier_runtime(runtime_source)
         _sudo(["/bin/chown", f"{verifier.pw_uid}:{verifier.pw_gid}", str(verifier_root)])
         _sudo(["/bin/chmod", "0700", str(verifier_root)])
         stage_root = verifier_root / "stages"
         trust_root = verifier_root / "trust"
         state_root = verifier_root / "approval-state"
         outbox_root = verifier_root / "outbox"
-        for directory in (stage_root, trust_root, state_root, outbox_root):
+        runtime_root = verifier_root / "runtime"
+        for directory in (stage_root, trust_root, state_root, outbox_root, runtime_root):
             _sudo(
                 [
                     "/usr/bin/install",
@@ -242,6 +294,10 @@ def _exercise_cross_uid_handoff(
                     str(directory),
                 ]
             )
+        _sudo(["/usr/bin/cp", "-a", f"{source_runtime}/.", str(runtime_root)])
+        _sudo(["/bin/chown", "-R", f"{verifier.pw_uid}:{verifier.pw_gid}", str(runtime_root)])
+        _sudo(["/usr/bin/find", str(runtime_root), "-type", "d", "-exec", "/bin/chmod", "0555", "{}", "+"])
+        _sudo(["/usr/bin/find", str(runtime_root), "-type", "f", "-exec", "/bin/chmod", "0444", "{}", "+"])
         pinned_key = trust_root / "owner-public.pem"
         _sudo(
             [
@@ -336,17 +392,51 @@ def _exercise_cross_uid_handoff(
         _sudo(["/bin/chmod", "0400", str(tampered_artifact)])
         _sudo(["/bin/chmod", "0500", str(tampered_stage)])
 
-        verifier_script = Path(__file__).resolve().with_name("verify_uid_handoff.py")
+        verifier_script = runtime_root / "verify_uid_handoff.py"
+        python_runtime = Path(sys.base_prefix) / "bin" / "python3"
+        preflight_code = (
+            "import importlib, os, pathlib, sys; "
+            "root=pathlib.Path(sys.argv[1]); uid=int(sys.argv[2]); "
+            "assert os.geteuid()==uid; "
+            "sys.path[:0]=[str(root/'site-packages'),str(root)]; "
+            "[(root/p).read_bytes() for p in ('verify_uid_handoff.py','deploy/updater/update_runner.py')]; "
+            "importlib.import_module('cryptography'); "
+            "importlib.import_module('deploy.updater.update_runner'); "
+            "print('verifier-runtime-preflight=passed')"
+        )
+        preflight = subprocess.run(
+            [
+                "sudo",
+                "-u",
+                f"#{verifier.pw_uid}",
+                "--",
+                str(python_runtime),
+                "-I",
+                "-c",
+                preflight_code,
+                str(runtime_root),
+                str(verifier.pw_uid),
+            ],
+            cwd=verifier_root,
+            env=_fixture_subprocess_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if preflight.returncode or "verifier-runtime-preflight=passed" not in preflight.stdout:
+            raise RuntimeError("separate-UID verifier runtime preflight failed: stage=runtime-preflight")
         result = subprocess.run(
             [
                 "sudo",
                 "-u",
                 f"#{verifier.pw_uid}",
                 "--",
-                sys.executable,
+                str(python_runtime),
                 "-I",
                 str(verifier_script),
-                str(Path(__file__).resolve().parents[2]),
+                str(runtime_root),
                 str(owner_uid),
                 str(verifier.pw_uid),
                 commit,
@@ -363,7 +453,7 @@ def _exercise_cross_uid_handoff(
                 artifact_name,
                 artifact_sha256,
             ],
-            cwd=Path(__file__).resolve().parents[2],
+            cwd=verifier_root,
             env=_fixture_subprocess_env(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -395,6 +485,7 @@ def _exercise_cross_uid_handoff(
         return outcome
     finally:
         _sudo(["/bin/rm", "-rf", "--", str(verifier_root)], timeout=30)
+        shutil.rmtree(runtime_source, ignore_errors=True)
 
 
 def _exercise_owner_handoff(
