@@ -405,9 +405,25 @@ async def test_running_supervisor_closes_database_writer_after_health_only(setti
     process = asyncio.create_task(supervisor.run())
     try:
         deadline = asyncio.get_running_loop().time() + 5
-        while supervisor.db._connection is None and asyncio.get_running_loop().time() < deadline:
+        while asyncio.get_running_loop().time() < deadline:
+            monitor = supervisor._monitor_task
+            delivery = supervisor.events._worker
+            state = supervisor._state_task
+            if (
+                supervisor.db._connection is not None
+                and monitor is not None
+                and not monitor.done()
+                and delivery is not None
+                and not delivery.done()
+                and state is not None
+                and not state.done()
+            ):
+                break
             await asyncio.sleep(0.02)
         assert supervisor.db._connection is not None
+        assert supervisor._monitor_task is not None and not supervisor._monitor_task.done()
+        assert supervisor.events._worker is not None and not supervisor.events._worker.done()
+        assert supervisor._state_task is not None and not supervisor._state_task.done()
 
         result = await runtime.begin_maintenance(5)
         assert result["mode"] == "health_only"
