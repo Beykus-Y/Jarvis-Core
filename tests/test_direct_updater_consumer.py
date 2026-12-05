@@ -100,3 +100,59 @@ def test_zip_member_reader_rejects_unexpected_files_and_unbounded_expansion():
         pytest.raises(consumer.ConsumerInputError, match="unsafe or duplicate"),
     ):
         consumer._archive_bytes(archive, {"large"})
+
+
+@pytest.mark.parametrize("scenario", ["success", "forced_rollback"])
+def test_apply_invokes_only_the_selected_fixed_installed_scenario(tmp_path, monkeypatch, scenario):
+    cli = tmp_path / "releases" / consumer.EXPECTED_SHA / ".venv/bin/jarvis-core-update"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("fixture executable")
+    cli.chmod(0o500)
+    monkeypatch.setattr(consumer, "UPDATER_CLI_ROOT", tmp_path / "releases")
+    monkeypatch.setattr(consumer.os, "geteuid", lambda: 0)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    calls = []
+
+    class Completed:
+        returncode = 0
+        stdout = json.dumps({"status": consumer.SCENARIO_STATUS[scenario]})
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return Completed()
+
+    monkeypatch.setattr(consumer.subprocess, "run", fake_run)
+    inputs = consumer.ValidatedInputs(
+        consumer.EXPECTED_SHA,
+        consumer.EXPECTED_RUN_ID,
+        consumer.EXPECTED_ATTEMPT,
+        {},
+        tmp_path / "candidate.tar.zst",
+        "a" * 64,
+        {"success": "stage_success_0001", "forced_rollback": "stage_rollback_0001"},
+    )
+
+    result = consumer.apply_scenario(inputs, scenario)
+
+    assert result["status"] == consumer.SCENARIO_STATUS[scenario]
+    assert len(calls) == 1
+    assert calls[0][0] == [str(cli), "--apply", inputs.scenario_stages[scenario]]
+    assert calls[0][1]["timeout"] == 240
+
+
+def test_apply_refuses_non_root_before_cli_invocation(tmp_path, monkeypatch):
+    monkeypatch.setattr(consumer.os, "geteuid", lambda: 1000)
+    with pytest.raises(consumer.ConsumerExecutionBlocked, match="requires root"):
+        consumer.apply_scenario(
+            consumer.ValidatedInputs(
+                consumer.EXPECTED_SHA,
+                consumer.EXPECTED_RUN_ID,
+                consumer.EXPECTED_ATTEMPT,
+                {},
+                tmp_path / "candidate.tar.zst",
+                "a" * 64,
+                {"success": "stage_success_0001", "forced_rollback": "stage_rollback_0001"},
+            ),
+            "success",
+        )

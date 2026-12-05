@@ -22,15 +22,18 @@ run as its own producer evidence. Then run the preflight with the three ZIPs:
 ```
 
 Preflight prints `inputs_verified` and never starts an update. The optional
-`--apply` mode is restricted to a disposable GitHub-hosted Ubuntu runner and
-invokes only the fixed installed executable
+`--apply --scenario success` or `--apply --scenario forced_rollback` mode is
+restricted to a disposable GitHub-hosted Ubuntu runner and invokes only the
+fixed installed executable
 `/opt/jarvis-core-updater/releases/<sha>/.venv/bin/jarvis-core-update --apply`
-with two fixed stage IDs. Before using it, that runner must have the owner-signed
-stage installed, exact root-owned operator config and trust key provisioned,
-isolated temporary units/database, and the normal verifier's Actions:read
-credential. The updater still independently verifies the signature, CI run,
-maintenance fence, rollback and outbox. The driver does not bypass or modify
-those controls.
+with the pinned stage ID. Run both cases on separate clean disposable runners.
+Each needs its own owner-signed approval/stage, replay ledger, exact root-owned
+operator config and trust key, isolated temporary units/database, and the
+normal verifier's Actions:read credential. The rollback runner must be
+preconfigured to produce the expected health failure through its disposable
+target fixture. The updater still independently verifies the signature, CI
+run, maintenance fence, rollback and outbox. The driver does not bypass or
+modify those controls.
 
 The three artifact ZIP digests observed through the GitHub connector are:
 

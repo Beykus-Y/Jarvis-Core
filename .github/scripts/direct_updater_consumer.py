@@ -66,6 +66,7 @@ MAX_TOTAL_UNPACKED_BYTES = 40 * 1024 * 1024
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 STAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,95}$")
 SCENARIO_STATUS = {"success": "succeeded", "forced_rollback": "rolled_back"}
+UPDATER_CLI_ROOT = Path("/opt/jarvis-core-updater/releases")
 
 
 class ConsumerInputError(ValueError):
@@ -326,37 +327,30 @@ def validate_inputs(
     )
 
 
-def apply_scenarios(inputs: ValidatedInputs) -> list[dict[str, Any]]:
-    """Invoke only the installed fixed-path command, after all input checks."""
+def apply_scenario(inputs: ValidatedInputs, scenario: str) -> dict[str, Any]:
+    """Invoke one case on its own prepared disposable runner."""
+    if scenario not in SCENARIO_STATUS:
+        raise ConsumerExecutionBlocked("consumer scenario is not one of the two fixed cases")
     if os.geteuid() != 0:
         raise ConsumerExecutionBlocked("isolated consumer requires root to invoke jarvis-core-update --apply")
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ConsumerExecutionBlocked("apply consumer is restricted to a disposable GitHub-hosted runner")
-    cli = Path(f"/opt/jarvis-core-updater/releases/{inputs.commit}/.venv/bin/jarvis-core-update")
+    cli = UPDATER_CLI_ROOT / inputs.commit / ".venv/bin/jarvis-core-update"
     try:
         cli_info = cli.lstat()
     except OSError as exc:
         raise ConsumerExecutionBlocked("pinned installed updater CLI is unavailable") from exc
     if stat.S_ISLNK(cli_info.st_mode) or not stat.S_ISREG(cli_info.st_mode) or not os.access(cli, os.X_OK):
         raise ConsumerExecutionBlocked("pinned installed updater CLI is not a regular executable")
-    results: list[dict[str, Any]] = []
-    for scenario in ("success", "forced_rollback"):
-        command = [str(cli), "--apply", inputs.scenario_stages[scenario]]
-        completed = subprocess.run(
-            command, check=False, capture_output=True, text=True, timeout=240, env=os.environ.copy()
-        )
-        try:
-            result = json.loads(completed.stdout)
-        except json.JSONDecodeError as exc:
-            raise ConsumerExecutionBlocked(f"{scenario} CLI result was not a safe status object") from exc
-        if (
-            not isinstance(result, dict)
-            or result.get("status") != SCENARIO_STATUS[scenario]
-            or completed.returncode != 0
-        ):
-            raise ConsumerExecutionBlocked(f"{scenario} CLI did not reach its expected terminal status")
-        results.append(result)
-    return results
+    command = [str(cli), "--apply", inputs.scenario_stages[scenario]]
+    completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=240, env=os.environ.copy())
+    try:
+        result = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise ConsumerExecutionBlocked(f"{scenario} CLI result was not a safe status object") from exc
+    if not isinstance(result, dict) or result.get("status") != SCENARIO_STATUS[scenario] or completed.returncode != 0:
+        raise ConsumerExecutionBlocked(f"{scenario} CLI did not reach its expected terminal status")
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -365,9 +359,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--offline-bundle-zip", type=Path, required=True)
     parser.add_argument("--updater-runtime-zip", type=Path, required=True)
     parser.add_argument("--candidate-metadata-zip", type=Path, required=True)
-    parser.add_argument("--apply", action="store_true", help="run both fixed disposable consumer scenarios")
+    parser.add_argument("--apply", action="store_true", help="invoke one prepared disposable scenario")
+    parser.add_argument("--scenario", choices=tuple(SCENARIO_STATUS))
     args = parser.parse_args(argv)
     try:
+        if args.apply != (args.scenario is not None):
+            raise ConsumerInputError("--apply requires exactly one fixed --scenario")
         inputs = validate_inputs(
             args.evidence,
             {
@@ -377,14 +374,15 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
         if args.apply:
-            results = apply_scenarios(inputs)
+            result = apply_scenario(inputs, args.scenario)
             print(
                 json.dumps(
                     {
                         "status": "completed",
+                        "scenario": args.scenario,
                         "commit": inputs.commit,
                         "producer_run_id": inputs.producer_run_id,
-                        "results": results,
+                        "result": result,
                     },
                     sort_keys=True,
                 )
