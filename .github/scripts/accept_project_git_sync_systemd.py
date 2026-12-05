@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from jarvis_core.agents.git_sync_ipc import socket_path
+from jarvis_core.agents.git_sync_ipc import request_sync, socket_path
 from mcp import Client
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,6 +40,7 @@ def _systemd_run(
     writable: list[Path],
     env: dict[str, str],
     wait: bool = False,
+    check: bool = True,
     readonly_project: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     args = ["sudo", "-n", "systemd-run", "--unit", unit, "--property=Type=exec"]
@@ -62,7 +63,7 @@ def _systemd_run(
     args.extend(f"--setenv={key}={value}" for key, value in env.items())
     args.append("--")
     args.extend(command)
-    return _run(args, check=True, timeout=120 if wait else 30)
+    return _run(args, check=check, timeout=120 if wait else 30)
 
 
 def _wait_active(unit: str, expected: str, timeout: float = 15) -> None:
@@ -102,7 +103,9 @@ def _start_unit(*args, unit: str, **kwargs) -> None:
         raise RuntimeError(f"unit start failed: {exc}; diagnostics:\n{detail}") from exc
 
 
-async def _exercise(project: Path, state: Path, remote_sha: str, port: int, initial_sha: str) -> None:
+async def _exercise(
+    project: Path, publisher: Path, state: Path, remote_sha: str, port: int, initial_sha: str
+) -> None:
     async with Client(f"http://127.0.0.1:{port}/mcp") as client:
         info = await client.call_tool("get_server_info", {})
         capability = info.structured_content["execution"]["agent_runtime"]["project_sync"]
@@ -138,6 +141,15 @@ async def _exercise(project: Path, state: Path, remote_sha: str, port: int, init
         assert absent.is_error
         assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == remote_sha
 
+        # Advance the bare remote again after the explicit sync. The canonical
+        # start path must refresh a stale local tracking ref before queueing.
+        (publisher / "remote-second.txt").write_text("second remote advance\n", encoding="utf-8")
+        _run(["git", "-C", str(publisher), "add", "remote-second.txt"])
+        _run(["git", "-C", str(publisher), "commit", "-qm", "second remote advance"])
+        _run(["git", "-C", str(publisher), "push", "origin", "DEV"])
+        second_remote_sha = _git(publisher, "rev-parse", "HEAD")
+        assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == remote_sha
+
         accepted = await client.call_tool(
             "start_agent_task",
             {
@@ -148,11 +160,12 @@ async def _exercise(project: Path, state: Path, remote_sha: str, port: int, init
                 "task_id": "systemd-exact-base",
                 "branch": "jarvis/systemd-exact-base",
                 "base_ref": "refs/remotes/origin/DEV",
-                "expected_base_sha": remote_sha,
+                "expected_base_sha": second_remote_sha,
             },
         )
         assert not accepted.is_error, accepted.content
-        assert accepted.structured_content["base_sha"] == remote_sha
+        assert accepted.structured_content["base_sha"] == second_remote_sha
+        assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == second_remote_sha
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             status = await client.call_tool(
@@ -163,9 +176,76 @@ async def _exercise(project: Path, state: Path, remote_sha: str, port: int, init
                 break
             await asyncio.sleep(0.1)
         assert status.structured_content["status"] == "completed", status.structured_content
-        assert status.structured_content["base_sha"] == remote_sha
+        assert status.structured_content["base_sha"] == second_remote_sha
         assert _git(project, "rev-parse", "HEAD") == initial_sha
         assert _git(project, "status", "--porcelain") == ""
+
+
+def _assert_live_pathname_socket_has_single_owner(
+    project: Path,
+    worktrees: Path,
+    artifacts: Path,
+    base_env: dict[str, str],
+) -> None:
+    # A deliberately short state path exercises the filesystem socket branch;
+    # unlike /tmp, RUNNER_TEMP remains shared under PrivateTmp.
+    temp_base = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
+    with tempfile.TemporaryDirectory(prefix="jgs-", dir=temp_base) as temp:
+        state = Path(temp) / "s"
+        state.mkdir()
+        path = socket_path(state)
+        if isinstance(path, bytes):
+            raise RuntimeError(f"acceptance fixture expected a pathname socket, got abstract path for {state}")
+        env = dict(base_env)
+        env.update({"JARVIS_DATA_DIR": str(state), "JARVIS_DB_PATH": str(state / "jarvis.db")})
+        owner = "jarvis-path-socket-owner-fixture"
+        duplicate = "jarvis-path-socket-duplicate-fixture"
+        command = [sys.executable, "-m", "jarvis_core.cli", "supervisor", "--data-dir", str(state)]
+        try:
+            _start_unit(
+                command,
+                unit=owner,
+                project=project,
+                state=state,
+                writable=[state, project, worktrees, artifacts],
+                env=env,
+                readonly_project=False,
+            )
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not Path(path).is_socket():
+                time.sleep(0.1)
+            if not Path(path).is_socket():
+                raise RuntimeError("pathname git-sync socket did not become ready")
+            identity = (Path(path).stat().st_dev, Path(path).stat().st_ino)
+
+            duplicate_result = _systemd_run(
+                duplicate,
+                command,
+                project=project,
+                state=state,
+                writable=[state, project, worktrees, artifacts],
+                env=env,
+                wait=True,
+                check=False,
+                readonly_project=False,
+            )
+            if duplicate_result.returncode == 0:
+                raise AssertionError("second supervisor unexpectedly acquired the live state directory")
+            duplicate_log = _run(
+                ["sudo", "-n", "journalctl", "--no-pager", "-u", duplicate, "-n", "20"],
+                check=False,
+            ).stdout
+            if "already holds the lock" not in duplicate_log:
+                raise AssertionError(f"second supervisor did not fail on the process lock: {duplicate_log[-2000:]}")
+            if not Path(path).is_socket() or (Path(path).stat().st_dev, Path(path).stat().st_ino) != identity:
+                raise AssertionError("second supervisor removed or replaced the first supervisor's live socket")
+            response = request_sync(state, "demo", "DEV")
+            if response.get("result") != "synced":
+                raise AssertionError(f"original pathname socket did not remain usable: {response}")
+            if (Path(path).stat().st_dev, Path(path).stat().st_ino) != identity:
+                raise AssertionError("original pathname socket identity changed after RPC")
+        finally:
+            _run(["sudo", "-n", "systemctl", "stop", owner, duplicate], check=False, timeout=30)
 
 
 async def _assert_unavailable_supervisor_does_not_queue(port: int) -> None:
@@ -332,10 +412,14 @@ def main() -> None:
             assert _unit_property(supervisor, "ProtectSystem") == "strict"
             assert str(project) in _unit_property(supervisor, "ReadWritePaths")
             assert _unit_property(mcp, "User") == _unit_property(supervisor, "User")
-            asyncio.run(_exercise(project, state, remote_sha, port, initial_sha))
+            asyncio.run(_exercise(project, publisher, state, remote_sha, port, initial_sha))
         finally:
             _run(["sudo", "-n", "systemctl", "stop", mcp, supervisor], check=False, timeout=30)
-        print("systemd MCP read-only fence, supervisor sync, mismatch/unavailable rejection, and exact-base start passed")
+        _assert_live_pathname_socket_has_single_owner(project, worktrees, artifacts, env)
+        print(
+            "systemd MCP read-only fence, two-stage remote refresh, mismatch/unavailable rejection, "
+            "exact-base start, and pathname socket single-owner checks passed"
+        )
 
 
 if __name__ == "__main__":
