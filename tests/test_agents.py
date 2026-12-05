@@ -1521,13 +1521,17 @@ async def test_git_sync_shutdown_does_not_unlink_replaced_socket(agent_cfg, tmp_
     import socket
 
     path = tmp_path / "agent-git-sync.sock"
+    replacement_path = tmp_path / "replacement.sock"
     previous = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     previous.bind(str(path))
     identity = path.lstat()
-    previous.close()
-    path.unlink()
     replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    replacement.bind(str(path))
+    replacement.bind(str(replacement_path))
+    path.unlink()
+    replacement_path.rename(path)
+    replacement_identity = path.lstat()
+    assert (replacement_identity.st_dev, replacement_identity.st_ino) != (identity.st_dev, identity.st_ino)
+    previous.close()
 
     supervisor = AgentSupervisor(agent_cfg)
     supervisor._git_sync_socket = path
