@@ -145,8 +145,11 @@ stop the supervisor.
 | `expected_base_sha` | Optional exact commit SHA required before queueing |
 | `remote_branch` | Optional exact branch name from configured `origin`; fetched before the SHA check |
 
-`remote_branch` and `base_ref` are mutually exclusive. Remote fetch uses only the
-configured `origin`, the exact `refs/heads/<branch>` source, no tags or
+`remote_branch` and `base_ref` are mutually exclusive. The current orchestration
+form, `base_ref=refs/remotes/origin/<branch>`, also performs the same remote
+fetch. Other explicit `base_ref` values remain local refs and do not trigger
+network access. Remote fetch uses only the configured `origin`, the exact
+`refs/heads/<branch>` source, no tags or
 submodules, a 30-second timeout, and a temporary ref. The temporary ref is
 promoted to `refs/remotes/origin/<branch>` only if it is a fast-forward. A
 failed fetch or SHA check does not queue a task. The worktree is created later

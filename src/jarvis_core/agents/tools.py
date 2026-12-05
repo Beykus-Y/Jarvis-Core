@@ -95,9 +95,9 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             "perform a bounded fetch and SHA check before queueing. "
             "Only allowlisted projects and exact allowlisted models are accepted. The task runs "
             "in an isolated git worktree created from base_ref (default HEAD); expected_base_sha "
-            "can require an exact commit match. Set remote_branch to fetch that exact origin branch before "
-            "the expected SHA check; remote_branch and base_ref are mutually exclusive. Large logs/results "
-            "are retrieved separately. Write operation."
+            "can require an exact commit match. Set remote_branch or use canonical "
+            "base_ref=refs/remotes/origin/<branch> to fetch that exact origin branch before the SHA check; "
+            "other explicit base_ref values remain local. Large logs/results are retrieved separately. Write operation."
         ),
         annotations=WRITE_SAFE,
         meta=write_meta,

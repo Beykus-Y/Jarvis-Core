@@ -1176,7 +1176,7 @@ async def test_mcp_sync_and_remote_task_fetch_exact_branch_without_touching_dirt
                     "model": "opencode/test-model",
                     "prompt": "Must fail after fetching the requested branch.",
                     "task_id": "remote-sha-mismatch",
-                    "remote_branch": "DEV",
+                    "base_ref": "refs/remotes/origin/DEV",
                     "expected_base_sha": "0" * 40,
                 },
             )
@@ -1218,7 +1218,7 @@ async def test_mcp_sync_and_remote_task_fetch_exact_branch_without_touching_dirt
                     "prompt": "Use the verified remote SHA.",
                     "task_id": "remote-sha-accepted",
                     "branch": "jarvis/remote-sha-accepted",
-                    "remote_branch": "DEV",
+                    "base_ref": "refs/remotes/origin/DEV",
                     "expected_base_sha": remote_sha,
                 },
             )

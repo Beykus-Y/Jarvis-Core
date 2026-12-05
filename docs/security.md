@@ -165,7 +165,8 @@ SQLite с задержкой и генерацией события.
 project name и точный provider/model. Реальное исполнение происходит в
 отдельном worker-процессе под UID `jarvis-exec`, а не в MCP/supervisor.
 
-`sync_project` и `start_agent_task(remote_branch=...)` обращаются только к
+`sync_project` и `start_agent_task(remote_branch=...)` (либо с каноническим
+`base_ref=refs/remotes/origin/<branch>`) обращаются только к
 настроенному `origin` allowlist-проекта и одному проверенному имени branch.
 Fetch выполняется без интерактивного prompt, тегов и submodule; ref обновляется
 только после проверки fast-forward. Оба пути проходят maintenance admission и

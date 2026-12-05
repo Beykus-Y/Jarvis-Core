@@ -340,12 +340,15 @@ class AgentControlService:
         project_path = resolve_project(self.settings, project)
         task_id = validate_task_id(task_id) if task_id else "agent_" + uuid.uuid4().hex[:20]
         explicit_base_ref = base_ref is not None
+        explicit_remote_branch = remote_branch is not None
         if base_ref is not None:
             base_ref = validate_branch(base_ref)
         if remote_branch is not None:
             remote_branch = validate_remote_branch(remote_branch)
             if base_ref is not None:
                 raise AgentValidationError("provide either base_ref or remote_branch, not both")
+        elif base_ref is not None and base_ref.startswith("refs/remotes/origin/"):
+            remote_branch = validate_remote_branch(base_ref.removeprefix("refs/remotes/origin/"))
         base_ref = base_ref or "HEAD"
         if expected_base_sha is not None and not re.fullmatch(r"[0-9a-fA-F]{40,64}", expected_base_sha):
             raise AgentValidationError("expected_base_sha must be a full hexadecimal commit SHA")
@@ -367,7 +370,7 @@ class AgentControlService:
                 **request_fields,
                 "base_ref": base_ref,
                 "expected_base_sha": expected_base_sha.lower() if expected_base_sha else None,
-                **({"remote_branch": remote_branch} if remote_branch is not None else {}),
+                **({"remote_branch": remote_branch} if explicit_remote_branch else {}),
             }
         )
         with (
@@ -378,7 +381,7 @@ class AgentControlService:
             if existing is not None:
                 is_legacy_retry = (
                     not explicit_base_ref
-                    and remote_branch is None
+                    and not explicit_remote_branch
                     and expected_base_sha is None
                     and existing["request_hash"] == legacy_fingerprint
                 )
