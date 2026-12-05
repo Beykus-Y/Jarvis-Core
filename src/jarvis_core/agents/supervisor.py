@@ -13,6 +13,9 @@ import json
 import logging
 import os
 import signal
+import socket
+import stat
+import struct
 import subprocess
 import time
 from contextlib import suppress
@@ -26,6 +29,8 @@ from ..maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from ..secrets import SecretBox
 from ..timeutil import isoformat, parse_iso, utcnow
 from ..webhooks import WebhookPolicy, WebhookSender
+from .git_sync import ProjectGitSync, project_sync_lock, validate_remote_branch
+from .git_sync_ipc import MAX_FRAME, same_user, socket_path
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .publisher import AgentEventPublisher
 from .quota import normalize_snapshot, snapshot_from_limits, unknown_snapshot
@@ -83,6 +88,8 @@ class AgentSupervisor:
         self._last_models_update = 0.0
         self._available_models: list[str] | None = None
         self._spool_uids = allowed_spool_uids(settings.executor_user)
+        self._git_sync_server: asyncio.AbstractServer | None = None
+        self._git_sync_socket = socket_path(settings.data_dir)
 
     # --------------------------------------------------------------------- lifecycle
 
@@ -100,6 +107,7 @@ class AgentSupervisor:
         try:
             try:
                 self.maintenance.initialize()
+                await self._start_git_sync_server()
             except MaintenanceError:
                 logger.exception("Maintenance state unavailable during supervisor startup")
             while not self._stop.is_set():
@@ -157,6 +165,7 @@ class AgentSupervisor:
                     self._active[task["id"]] = worker
                 await asyncio.sleep(self.settings.supervisor_poll_seconds)
         finally:
+            await self._stop_git_sync_server()
             await self._shutdown_active()
             await self._stop_background()
             if database_open:
@@ -164,6 +173,78 @@ class AgentSupervisor:
             self._release_lock()
             logger.info("Agent supervisor stopped")
         return 0
+
+    async def _start_git_sync_server(self) -> None:
+        path = self._git_sync_socket
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                raise RuntimeError("refusing unsafe project-sync socket path")
+            path.unlink()
+        self._git_sync_server = await asyncio.start_unix_server(
+            self._handle_git_sync_request, path=str(path), limit=MAX_FRAME + 1
+        )
+        os.chmod(path, 0o600)
+
+    async def _stop_git_sync_server(self) -> None:
+        server, self._git_sync_server = self._git_sync_server, None
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+        with suppress(FileNotFoundError):
+            info = self._git_sync_socket.lstat()
+            if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
+                self._git_sync_socket.unlink()
+
+    async def _handle_git_sync_request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        response: dict[str, Any] = {"ok": False, "evidence": None, "error": "invalid_request"}
+        try:
+            sock = writer.get_extra_info("socket")
+            if sock is None or not hasattr(socket, "SO_PEERCRED"):
+                raise ValueError("peer credentials unavailable")
+            _pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if not same_user(uid):
+                raise ValueError("untrusted peer")
+            raw = await asyncio.wait_for(reader.readline(), timeout=2)
+            if not raw.endswith(b"\n") or len(raw) > MAX_FRAME:
+                raise ValueError("invalid frame")
+            request = json.loads(raw[:-1])
+            if not isinstance(request, dict) or set(request) != {"version", "action", "project", "branch"}:
+                raise ValueError("invalid request fields")
+            if request["version"] != 1 or request["action"] != "sync_project":
+                raise ValueError("unsupported request")
+            project, branch = request["project"], validate_remote_branch(request["branch"])
+            if not isinstance(project, str):
+                raise ValueError("invalid project")
+            project_path = resolve_project(self.settings, project)
+            evidence = await asyncio.to_thread(self._sync_project_with_lease, project, project_path, branch)
+            response = {"ok": True, "evidence": evidence, "error": None}
+        except (MaintenanceError, MaintenanceFenced):
+            response["error"] = "maintenance_fenced"
+        except Exception:  # noqa: BLE001 - RPC response never exposes paths or git diagnostics
+            logger.info("Rejected or failed bounded project sync request")
+        try:
+            writer.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+            await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+            with suppress(ConnectionError, OSError):
+                await writer.wait_closed()
+
+    def _sync_project_with_lease(self, project: str, project_path: Path, branch: str) -> dict[str, Any]:
+        # Lock first; never hold the SQLite admission transaction across IPC/fetch.
+        with project_sync_lock(self.settings.data_dir / "agent-git-locks", project):
+            token = self.maintenance.start_background_activity("project_sync", allow_draining=False)
+            try:
+                return ProjectGitSync().sync(project_path, branch)
+            finally:
+                self.maintenance.finish_worker_activity(token)
 
     async def _run_task_with_activity(self, task: dict[str, Any], token: str) -> None:
         try:

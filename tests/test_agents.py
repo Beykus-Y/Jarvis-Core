@@ -1159,16 +1159,40 @@ async def test_mcp_sync_and_remote_task_fetch_exact_branch_without_touching_dirt
 
     # This tracked local edit must survive fetch and must never be checked out.
     (project / "README.md").write_text("# local dirty content\n")
+    from jarvis_core.agents.git_sync import ProjectGitSync
+
+    git_paths = [project / ".git", *(project / ".git").rglob("*")]
+    original_modes = {path: path.stat().st_mode & 0o777 for path in git_paths}
+    try:
+        for path in sorted(git_paths, key=lambda item: len(item.parts)):
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        denied = ProjectGitSync().sync(project, "DEV")
+        assert denied["result"] == "failed"
+        assert denied["reason"] in {"fetch_rejected", "fetch_unavailable"}
+        assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == old_sha
+    finally:
+        for path, mode in sorted(original_modes.items(), key=lambda item: len(item[0].parts), reverse=True):
+            path.chmod(mode)
     cfg = agent_settings(settings, fake_opencode, project_root)
     run_count_file = settings.data_dir.parent / "remote-sync-opencode-runs.txt"
     fake_opencode.set_control(text="remote base accepted", sleep_seconds=0.05, run_count_file=str(run_count_file))
     runtime = JarvisRuntime(cfg)
     await runtime.start()
-    supervisor = AgentSupervisor(cfg)
-    supervisor_task = asyncio.create_task(supervisor.run())
+    supervisor = RunningSupervisor(cfg)
+    supervisor.start()
+    await wait_for(lambda: (cfg.data_dir / "agent-git-sync.sock").is_socket())
     server = server_factory(cfg)
     try:
         async with Client(server.url) as client:
+            info = await client.call_tool("get_server_info", {})
+            assert "sync_project" in info.structured_content["capabilities"]["tools"]
+            sync_capability = info.structured_content["execution"]["agent_runtime"]["project_sync"]
+            assert sync_capability == {
+                "tool": "sync_project",
+                "supported": True,
+                "transport": "supervisor_unix_socket",
+                "timeout_seconds": 40,
+            }
             wrong_sha = await client.call_tool(
                 "start_agent_task",
                 {
@@ -1255,8 +1279,7 @@ async def test_mcp_sync_and_remote_task_fetch_exact_branch_without_touching_dirt
             assert _git(project, "rev-parse", "refs/remotes/origin/DEV") == remote_sha
     finally:
         server.stop()
-        supervisor._stop.set()
-        await asyncio.wait_for(supervisor_task, timeout=15)
+        supervisor.stop()
         await runtime.stop()
 
 
@@ -1286,6 +1309,22 @@ async def test_mcp_sync_project_is_blocked_by_maintenance_and_does_not_fetch(
     await runtime.start()
     server = server_factory(cfg)
     try:
+        async with Client(server.url) as client:
+            unavailable = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
+            assert unavailable.is_error
+            assert "supervisor is unavailable" in unavailable.content[0].text
+            not_queued = await client.call_tool(
+                "start_agent_task",
+                {
+                    "project": "demo",
+                    "model": "opencode/test-model",
+                    "prompt": "Supervisor absence must not queue work.",
+                    "task_id": "missing-supervisor-sync",
+                    "remote_branch": "DEV",
+                },
+            )
+            assert not_queued.is_error
+            assert runtime.agents.repository.get_if_exists("missing-supervisor-sync") is None
         runtime.maintenance.begin_drain()
         async with Client(server.url) as client:
             result = await client.call_tool("sync_project", {"project": "demo", "branch": "DEV"})
@@ -1345,6 +1384,8 @@ async def test_mcp_parallel_sync_requests_are_serialized_per_project(
     cfg = agent_settings(settings, fake_opencode, project_root)
     runtime = JarvisRuntime(cfg)
     await runtime.start()
+    supervisor = AgentSupervisor(cfg)
+    supervisor_task = asyncio.create_task(supervisor.run())
     server = server_factory(cfg)
     try:
         async with Client(server.url) as client:
@@ -1370,6 +1411,8 @@ async def test_mcp_parallel_sync_requests_are_serialized_per_project(
         assert missing.structured_content["reason"] == "fetch_rejected"
     finally:
         server.stop()
+        supervisor._stop.set()
+        await asyncio.wait_for(supervisor_task, timeout=15)
         await runtime.stop()
 
 

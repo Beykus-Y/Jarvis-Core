@@ -147,6 +147,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             "get_task_event_delivery",
             "list_agent_executors",
             "list_agent_models",
+            "sync_project",
             "start_agent_task",
             "get_agent_task_status",
             "get_agent_task_result",

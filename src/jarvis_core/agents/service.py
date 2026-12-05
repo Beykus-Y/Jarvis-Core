@@ -18,9 +18,10 @@ from ..errors import (
     ProjectNotAllowed,
 )
 from ..events import EventService
-from ..maintenance import MaintenanceGate
+from ..maintenance import MaintenanceFenced, MaintenanceGate
 from ..timeutil import parse_iso, utcnow
-from .git_sync import ProjectGitSync, project_sync_lock, validate_remote_branch
+from .git_sync import project_sync_lock, validate_remote_branch
+from .git_sync_ipc import request_sync
 from .opencode import OpenCodeAdapter
 from .publisher import AgentEventPublisher
 from .readiness import freshness, resource_evidence
@@ -83,13 +84,19 @@ class AgentControlService:
                     "isolation": self._isolation(),
                     "capabilities": self.adapter.describe(),
                 }
-            ]
+            ],
         }
 
     def runtime_info(self) -> dict[str, Any]:
         """Safe advertised runtime details without host paths or account names."""
         executors = self.list_executors()["executors"]
         return {
+            "project_sync": {
+                "tool": "sync_project",
+                "supported": True,
+                "transport": "supervisor_unix_socket",
+                "timeout_seconds": 40,
+            },
             "executors": [
                 {
                     key: entry[key]
@@ -106,7 +113,7 @@ class AgentControlService:
                     if key in entry
                 }
                 for entry in executors
-            ]
+            ],
         }
 
     def list_models(self, executor: str = "opencode") -> dict[str, Any]:
@@ -401,9 +408,25 @@ class AgentControlService:
         )
         if existing_response is not None:
             return existing_response
+        sync_evidence = None
+        synced_sha = None
+        if remote_branch is not None:
+            if self.maintenance.status().get("mode") != "normal":
+                raise MaintenanceFenced("project sync is fenced by maintenance")
+            sync_evidence = request_sync(self.settings.data_dir, project, remote_branch)
+            if sync_evidence["result"] != "synced":
+                raise AgentValidationError(
+                    "remote branch fetch was not confirmed: "
+                    f"before_sha={sync_evidence['before_sha']} after_sha={sync_evidence['after_sha']} "
+                    f"result={sync_evidence['result']} reason={sync_evidence['reason']}"
+                )
+            synced_sha = sync_evidence["after_sha"]
+            if not isinstance(synced_sha, str) or not re.fullmatch(r"[0-9a-f]{40,64}", synced_sha):
+                raise AgentValidationError("project sync supervisor returned an invalid commit SHA")
+            base_ref = f"refs/remotes/origin/{remote_branch}"
         with (
-            self.maintenance.admission(),
             project_sync_lock(self.settings.data_dir / "agent-git-locks", project),
+            self.maintenance.admission(),
         ):
             existing_response = self._existing_task_response(
                 task_id,
@@ -413,40 +436,53 @@ class AgentControlService:
             )
             if existing_response is not None:
                 return existing_response
-            sync_evidence = None
-            if remote_branch is not None:
-                sync = ProjectGitSync().sync(project_path, remote_branch)
-                if sync["result"] != "synced":
-                    raise AgentValidationError(
-                        "remote branch fetch was not confirmed: "
-                        f"before_sha={sync['before_sha']} after_sha={sync['after_sha']} "
-                        f"result={sync['result']} reason={sync['reason']}"
+            if synced_sha is not None:
+                base_sha = synced_sha
+                try:
+                    resolved = subprocess.run(
+                        [
+                            "git",
+                            "-c",
+                            f"safe.directory={project_path}",
+                            "-C",
+                            str(project_path),
+                            "cat-file",
+                            "-e",
+                            f"{base_sha}^{{commit}}",
+                        ],
+                        cwd=project_path,
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
                     )
-                sync_evidence = sync
-                base_ref = f"refs/remotes/origin/{remote_branch}"
-            try:
-                resolved = subprocess.run(
-                    [
-                        "git",
-                        "-c",
-                        f"safe.directory={project_path}",
-                        "-C",
-                        str(project_path),
-                        "rev-parse",
-                        "--verify",
-                        f"{base_ref}^{{commit}}",
-                    ],
-                    cwd=project_path,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise AgentValidationError("base ref could not be resolved") from exc
-            if resolved.returncode != 0:
-                raise AgentValidationError(f"base ref does not resolve to a commit: {base_ref}")
-            base_sha = resolved.stdout.strip().lower()
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise AgentValidationError("confirmed base commit is unavailable") from exc
+                if resolved.returncode != 0:
+                    raise AgentValidationError("confirmed base commit is unavailable")
+            else:
+                try:
+                    resolved = subprocess.run(
+                        [
+                            "git",
+                            "-c",
+                            f"safe.directory={project_path}",
+                            "-C",
+                            str(project_path),
+                            "rev-parse",
+                            "--verify",
+                            f"{base_ref}^{{commit}}",
+                        ],
+                        cwd=project_path,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise AgentValidationError("base ref could not be resolved") from exc
+                if resolved.returncode != 0:
+                    raise AgentValidationError(f"base ref does not resolve to a commit: {base_ref}")
+                base_sha = resolved.stdout.strip().lower()
             if expected_base_sha and base_sha != expected_base_sha.lower():
                 detail = f"base ref mismatch: {base_ref} resolved to {base_sha}, expected {expected_base_sha.lower()}"
                 if sync_evidence is not None:
@@ -482,13 +518,11 @@ class AgentControlService:
         return view
 
     def sync_project(self, *, project: str, branch: str) -> dict[str, Any]:
-        project_path = resolve_project(self.settings, project)
+        resolve_project(self.settings, project)
         branch = validate_remote_branch(branch)
-        with (
-            self.maintenance.admission(),
-            project_sync_lock(self.settings.data_dir / "agent-git-locks", project),
-        ):
-            result = ProjectGitSync().sync(project_path, branch)
+        if self.maintenance.status().get("mode") != "normal":
+            raise MaintenanceFenced("project sync is fenced by maintenance")
+        result = request_sync(self.settings.data_dir, project, branch)
         return {"project": project, "branch": branch, **result}
 
     def status(self, task_id: str) -> dict[str, Any]:
