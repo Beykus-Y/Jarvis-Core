@@ -652,7 +652,29 @@ asyncio.run(main())
     env = os.environ.copy()
     env["JARVIS_ACCEPTANCE_TEST_PASSWORD"] = TEST_PASSWORD
     try:
-        _run([str(app_release / ".venv/bin/python"), str(probe)], timeout=45, env=env)
+        result = _run(
+            [str(app_release / ".venv/bin/python"), str(probe)],
+            check=False,
+            timeout=45,
+            env=env,
+        )
+        if result.returncode:
+            allowed_prefixes = (
+                "AssertionError:",
+                "ModuleNotFoundError:",
+                "ImportError:",
+                "TimeoutError:",
+                "ConnectionError:",
+            )
+            diagnostic = next(
+                (line.strip() for line in result.stderr.splitlines() if line.strip().startswith(allowed_prefixes)),
+                "probe-child-failed-without-allowlisted-diagnostic",
+            )
+            if len(diagnostic) > 160:
+                diagnostic = diagnostic[:160]
+            raise RuntimeError(
+                f"installed-release OAuth/MCP probe failed; exit={result.returncode}; diagnostic={diagnostic}"
+            )
     finally:
         probe.unlink(missing_ok=True)
 
