@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -16,7 +17,11 @@ RPC_TIMEOUT_SECONDS = 75
 
 
 def socket_path(data_dir: Path) -> Path:
-    return data_dir / SOCKET_NAME
+    candidate = data_dir / SOCKET_NAME
+    if len(os.fsencode(candidate)) < 100:
+        return candidate
+    digest = hashlib.sha256(os.fsencode(os.path.abspath(data_dir))).hexdigest()[:24]
+    return Path("/tmp") / f"jarvis-core-{os.getuid()}" / f"{digest}.sock"
 
 
 def request_sync(data_dir: Path, project: str, branch: str) -> dict[str, Any]:

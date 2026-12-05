@@ -176,7 +176,16 @@ class AgentSupervisor:
 
     async def _start_git_sync_server(self) -> None:
         path = self._git_sync_socket
+        fallback_dir = path.parent != self.settings.data_dir
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if fallback_dir:
+            parent_info = path.parent.lstat()
+            if (
+                not stat.S_ISDIR(parent_info.st_mode)
+                or parent_info.st_uid != os.getuid()
+                or parent_info.st_mode & 0o077
+            ):
+                raise RuntimeError("refusing unsafe fallback project-sync socket directory")
         try:
             info = path.lstat()
         except FileNotFoundError:
