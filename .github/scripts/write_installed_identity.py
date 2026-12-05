@@ -8,7 +8,10 @@ import re
 import subprocess
 from pathlib import Path
 
-import tomllib
+try:  # Python 3.11+
+    import tomllib
+except ModuleNotFoundError:  # Ubuntu 22.04 release builder uses Python 3.10.
+    import tomli as tomllib
 
 REPOSITORY = "Beykus-Y/Jarvis-Core"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
