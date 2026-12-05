@@ -310,3 +310,31 @@ def test_cli_entrypoint_runs_rollback_then_success_and_verifies_recovery(tmp_pat
         assert db.execute("SELECT value FROM direct_apply_canary WHERE singleton=1").fetchone() == ("baseline-canary",)
     assert {item["data"]["status"] for item in callback_holder[0].deliveries.values()} == {"rolled_back", "succeeded"}
     assert json.loads(capsys.readouterr().out)["status"] == "passed"
+
+
+def test_systemd_guard_accepts_running_and_degraded_only_with_manager_api():
+    from types import SimpleNamespace
+
+    for state, exit_code in (("running", 0), ("degraded", 1)):
+        probe = acceptance._validate_systemd_manager_probe(
+            SimpleNamespace(stdout=state + "\n", returncode=exit_code),
+            SimpleNamespace(stdout="257\n", returncode=0),
+        )
+        assert probe == {"state": state, "manager_api": "reachable", "manager_version": "257"}
+
+    for state, exit_code in (("starting", 0), ("offline", 1), ("unknown", 1)):
+        assert (
+            acceptance._validate_systemd_manager_probe(
+                SimpleNamespace(stdout=state + "\n", returncode=exit_code),
+                SimpleNamespace(stdout="257\n", returncode=0),
+            )
+            is None
+        )
+
+    assert (
+        acceptance._validate_systemd_manager_probe(
+            SimpleNamespace(stdout="degraded\n", returncode=1),
+            SimpleNamespace(stdout="", returncode=1),
+        )
+        is None
+    )

@@ -72,8 +72,50 @@ def _load_runtime_fixture():
     return module
 
 
-def _assert_runner_workspace(fixture) -> None:
-    """Require the actual hosted checkout/temp layout, not just spoofable env flags."""
+def _validate_systemd_manager_probe(state_result, api_result) -> dict[str, str] | None:
+    """Accept only running/degraded with a successful systemd Manager API probe."""
+    state = state_result.stdout.strip()
+    expected_codes = {"running": 0, "degraded": 1}
+    api_version = api_result.stdout.strip()
+    if (
+        state not in expected_codes
+        or state_result.returncode != expected_codes[state]
+        or api_result.returncode != 0
+        or not api_version
+    ):
+        return None
+    return {"state": state, "manager_api": "reachable", "manager_version": api_version}
+
+
+def _assert_systemd_manager(fixture) -> dict[str, str]:
+    """Require an operational manager; don't mistake the aggregate degraded bit for a dead API."""
+    state_result = fixture._run(
+        ["/usr/bin/systemctl", "is-system-running"],
+        check=False,
+        timeout=10,
+    )
+    api_result = fixture._run(
+        ["/usr/bin/systemctl", "show", "--property=Version", "--value"],
+        check=False,
+        timeout=10,
+    )
+    probe = _validate_systemd_manager_probe(state_result, api_result)
+    safe_state = state_result.stdout.strip()
+    if safe_state not in {"running", "degraded"}:
+        safe_state = "unknown"
+    print(
+        "disposable systemd preflight: "
+        f"state={safe_state} manager_api={'reachable' if probe else 'unavailable'}"
+        f" manager_version={probe['manager_version'] if probe else 'unknown'}",
+        flush=True,
+    )
+    if probe is None:
+        raise consumer.ConsumerExecutionBlocked("disposable systemd manager/API is not operational")
+    return probe
+
+
+def _assert_runner_workspace(fixture) -> dict[str, str]:
+    """Require a fresh hosted checkout, systemd API, and exact runner temp layout."""
     fixture._assert_runner()
     workspace = Path(os.environ.get("GITHUB_WORKSPACE", "")).resolve(strict=True)
     runner_temp = Path(os.environ.get("RUNNER_TEMP", "")).resolve(strict=True)
@@ -86,16 +128,7 @@ def _assert_runner_workspace(fixture) -> None:
         or not (workspace / ".git").exists()
     ):
         raise consumer.ConsumerExecutionBlocked("runner workspace is not the expected disposable GitHub checkout")
-    manager = subprocess.run(
-        ["/usr/bin/systemctl", "is-system-running"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if manager.returncode != 0 or manager.stdout.strip() != "running":
-        raise consumer.ConsumerExecutionBlocked("disposable runner systemd manager is not fully running")
+    return _assert_systemd_manager(fixture)
 
 
 def _preflight_disposable(inputs: consumer.ValidatedInputs, fixture=None):

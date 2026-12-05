@@ -6,6 +6,7 @@ on:
     paths:
       - "deploy/updater/**"
       - ".github/workflows/updater-systemd-fixture.yml"
+      - "tests/disposable_direct_apply_acceptance.py"
   workflow_dispatch:
 
 permissions:
@@ -42,6 +43,23 @@ jobs:
         run: |
           env -u PYTHONPATH "$(command -v python)" -c \
             'from deploy.updater.systemd_fixture import _require_checkout_working_directory; print(_require_checkout_working_directory())'
+
+      - name: Verify direct-apply bootstrap preflight without a GitHub token
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_WORKSPACE,RUNNER_TEMP \
+            "$(command -v python)" - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd() / "tests"))
+          import direct_updater_consumer as consumer
+          import disposable_direct_apply_acceptance as acceptance
+          from pathlib import Path
+          sample = consumer.ValidatedInputs("a" * 40, 1, 1, {}, Path("/tmp/unused-bundle"), "b" * 64, {})
+          acceptance._preflight_disposable(sample)
+          print("direct-apply bootstrap preflight passed; no token, apply, or writes used")
+          PY
 
       - name: Run disposable systemd cutover fixture
         working-directory: ${{ github.workspace }}
