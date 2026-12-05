@@ -476,6 +476,7 @@ def _unit_contents() -> None:
 def _create_accounts_and_state(app_release: Path) -> None:
     _run(["/usr/sbin/groupadd", "--system", "jarvis-worker"])
     _run(["/usr/sbin/groupadd", "--system", "jarvis-core"])
+    _run(["/usr/sbin/groupadd", "--system", "jarvis-control"])
     _run(
         [
             "/usr/sbin/useradd",
@@ -484,7 +485,7 @@ def _create_accounts_and_state(app_release: Path) -> None:
             "--gid",
             "jarvis-core",
             "--groups",
-            "jarvis-worker",
+            "jarvis-worker,jarvis-control",
             "--shell",
             "/usr/sbin/nologin",
             "jarvis-core",
