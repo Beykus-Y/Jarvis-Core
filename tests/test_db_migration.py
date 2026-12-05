@@ -79,3 +79,28 @@ def test_concurrent_v4_to_v5_migration_is_serialized(tmp_path: Path):
     columns = {row[1] for row in check.execute("PRAGMA table_info(agent_tasks)")}
     assert {"base_ref", "base_sha"} <= columns
     check.close()
+
+
+@pytest.mark.parametrize("journal_mode", ["WAL", "DELETE"])
+def test_read_only_open_preserves_restored_journal_mode(tmp_path: Path, journal_mode: str):
+    path = tmp_path / f"restored-{journal_mode.lower()}.sqlite"
+    connection = sqlite3.connect(path)
+    actual = connection.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0].upper()
+    connection.execute("CREATE TABLE restored(value INTEGER)")
+    connection.execute("INSERT INTO restored VALUES(42)")
+    connection.commit()
+    connection.close()
+    assert actual == journal_mode
+
+    db = Database(path)
+    db.open(read_only=True)
+    assert db.connection.execute("PRAGMA journal_mode").fetchone()[0].upper() == journal_mode
+    assert db.scalar("SELECT value FROM restored") == 42
+    with pytest.raises(sqlite3.OperationalError):
+        db.execute("INSERT INTO restored VALUES(43)")
+    db.close()
+
+    check = sqlite3.connect(path)
+    assert check.execute("PRAGMA journal_mode").fetchone()[0].upper() == journal_mode
+    assert check.execute("SELECT COUNT(*) FROM restored").fetchone()[0] == 1
+    check.close()

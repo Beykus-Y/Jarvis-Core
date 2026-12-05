@@ -18,6 +18,7 @@ from ..errors import (
     ProjectNotAllowed,
 )
 from ..events import EventService
+from ..maintenance import MaintenanceGate
 from ..timeutil import parse_iso, utcnow
 from .opencode import OpenCodeAdapter
 from .publisher import AgentEventPublisher
@@ -40,10 +41,17 @@ from .util import (
 
 
 class AgentControlService:
-    def __init__(self, settings: Settings, db: Database, events: EventService) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        events: EventService,
+        maintenance: MaintenanceGate | None = None,
+    ) -> None:
         self.settings = settings
         self.db = db
         self.events = events
+        self.maintenance = maintenance or MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
         self.repository = AgentRepository(db)
         self.publisher = AgentEventPublisher(db, events, self.repository)
         self.adapter = OpenCodeAdapter(settings)
@@ -393,24 +401,25 @@ class AgentControlService:
             raise AgentValidationError(
                 f"base ref mismatch: {base_ref} resolved to {base_sha}, expected {expected_base_sha.lower()}"
             )
-        row, created = self.repository.create(
-            task_id=task_id,
-            run_id="run_" + uuid.uuid4().hex[:20],
-            request_hash=fingerprint,
-            project=project,
-            project_path=str(project_path),
-            executor=executor,
-            provider=provider,
-            model=model,
-            reasoning=reasoning,
-            subscription=subscription,
-            prompt=prompt,
-            timeout_seconds=timeout,
-            branch=branch,
-            worktree=worktree,
-            base_ref=base_ref,
-            base_sha=base_sha,
-        )
+        with self.maintenance.admission():
+            row, created = self.repository.create(
+                task_id=task_id,
+                run_id="run_" + uuid.uuid4().hex[:20],
+                request_hash=fingerprint,
+                project=project,
+                project_path=str(project_path),
+                executor=executor,
+                provider=provider,
+                model=model,
+                reasoning=reasoning,
+                subscription=subscription,
+                prompt=prompt,
+                timeout_seconds=timeout,
+                branch=branch,
+                worktree=worktree,
+                base_ref=base_ref,
+                base_sha=base_sha,
+            )
         view = self._view(row)
         view["idempotent"] = not created
         view["created"] = created
@@ -490,9 +499,10 @@ class AgentControlService:
         }
 
     def cancel(self, task_id: str) -> dict[str, Any]:
-        row = self.repository.request_cancel(task_id)
-        if row["status"] == "cancelled" and not row["terminal_event_emitted"]:
-            self.publisher.emit_terminal(row)
+        with self.maintenance.admission():
+            row = self.repository.request_cancel(task_id)
+            if row["status"] == "cancelled" and not row["terminal_event_emitted"]:
+                self.publisher.emit_terminal(row)
         return self._view(row)
 
     # ----------------------------------------------------------------- internals

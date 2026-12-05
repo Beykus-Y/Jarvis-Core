@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "source": {
+    "run_url": "https://api.github.com/repos/Beykus-Y/Jarvis-Core/actions/runs/47509636544",
+    "jobs_url": "https://api.github.com/repos/Beykus-Y/Jarvis-Core/actions/runs/47509636544/jobs",
+    "read_method": "GitHub read-only connector",
+    "observed_at": "2026-12-05T10:52:39Z"
+  },
+  "run": {
+    "id": 47509636544,
+    "repository": "Beykus-Y/Jarvis-Core",
+    "workflow_name": "CI",
+    "head_sha": "ce9cefecf939591aaf266d094293219a12b2bd94",
+    "status": "completed",
+    "conclusion": "success",
+    "attempt": 2
+  },
+  "jobs": [
+    {"id": 145643033336, "run_id": 47509636544, "name": "test (3.10)", "status": "completed", "conclusion": "success"},
+    {"id": 145643034853, "run_id": 47509636544, "name": "test (3.12)", "status": "completed", "conclusion": "success"},
+    {"id": 145643392200, "run_id": 47509636544, "name": "package-candidate", "status": "completed", "conclusion": "success"},
+    {"id": 145644014909, "run_id": 47509636544, "name": "bundle-install-acceptance", "status": "completed", "conclusion": "success"},
+    {"id": 145644092242, "run_id": 47509636544, "name": "installed-runtime-systemd-acceptance", "status": "completed", "conclusion": "success"}
+  ]
+}

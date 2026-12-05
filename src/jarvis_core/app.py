@@ -21,7 +21,9 @@ from .capabilities import (
     OAuthDiscoveryMiddleware,
 )
 from .config import Settings
+from .maintenance import MaintenanceError, MaintenanceFenced
 from .runtime import JarvisRuntime
+from .self_update import register_update_confirm_route
 from .server import register_event_methods, register_tools
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,27 @@ INSTRUCTIONS = (
     "separate supervisor process and are inspected with the agent task tools. Authorization uses OAuth "
     "when enabled."
 )
+
+
+class OAuthMaintenanceFence:
+    """Serialize OAuth write endpoints with maintenance transitions."""
+
+    _WRITE_PATHS = {"/authorize", "/token", "/register", "/revoke", "/oauth/login", "/oauth/update-confirm"}
+
+    def __init__(self, app: Any, runtime: JarvisRuntime) -> None:
+        self.app = app
+        self.runtime = runtime
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("path") not in self._WRITE_PATHS:
+            await self.app(scope, receive, send)
+            return
+        try:
+            async with self.runtime.maintenance.async_admission():
+                await self.app(scope, receive, send)
+        except (MaintenanceFenced, MaintenanceError):
+            response = JSONResponse({"error": "maintenance_fenced"}, status_code=503)
+            await response(scope, receive, send)
 
 
 @dataclass
@@ -110,6 +133,7 @@ def create_application(settings: Settings) -> JarvisApplication:
     register_tools(mcp, runtime)
     register_agent_tools(mcp, runtime)
     register_event_methods(mcp, runtime)
+    register_update_confirm_route(mcp, runtime.self_update)
     if runtime.oauth_provider is not None:
         register_login_route(mcp, runtime.oauth_provider)
 
@@ -155,4 +179,5 @@ def create_application(settings: Settings) -> JarvisApplication:
             path="/authorize",
             issuer=settings.public_base_url.rstrip("/") + "/",
         )
+        app = OAuthMaintenanceFence(app, runtime)
     return JarvisApplication(settings=settings, runtime=runtime, mcp=mcp, app=app)

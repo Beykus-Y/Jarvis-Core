@@ -234,5 +234,6 @@ Then use an authenticated MCP client:
 - Do not put `MemoryMax=2G`/`CPUQuota=200%` on each worker service.
 - Worktrees/artifacts are retained for inspection; cleanup is a later stage.
 
-See `UPGRADE-0.2.md` for the exact backup, migration, atomic switch and rollback
-procedure.
+`UPGRADE-0.2.md` is the historical rc2 procedure (v3→v4). For current candidate
+planning, v4→v5 migration evidence, and rollback limits, see
+`../docs/UPDATE-PREPARE.md`.

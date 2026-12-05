@@ -1,0 +1,12 @@
+# Periodic fallback trigger for Jarvis Core independent auto-updater.
+
+[Unit]
+Description=Periodic check for queued Jarvis Core update requests
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+Unit=jarvis-core-updater.service
+
+[Install]
+WantedBy=timers.target

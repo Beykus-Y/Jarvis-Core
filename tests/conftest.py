@@ -94,6 +94,14 @@ def settings(tmp_path: Path) -> Settings:
     )
 
 
+@pytest.fixture(autouse=True)
+def test_only_update_outbox_root(tmp_path: Path, monkeypatch):
+    """Keep tests from ever reading a host updater outbox."""
+    import jarvis_core.update_events as update_events_module
+
+    monkeypatch.setattr(update_events_module, "UPDATE_OUTBOX_ROOT", tmp_path / "update-outbox")
+
+
 @pytest.fixture
 def server_factory():
     running: list[RunningServer] = []

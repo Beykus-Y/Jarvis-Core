@@ -18,7 +18,7 @@ Wants=network-online.target
 Type=simple
 User=jarvis-core
 Group=jarvis-core
-SupplementaryGroups=jarvis-worker
+SupplementaryGroups=jarvis-worker jarvis-control
 WorkingDirectory=/opt/jarvis-core-current
 EnvironmentFile=/etc/jarvis-core/jarvis.env
 Environment=PYTHONDONTWRITEBYTECODE=1

@@ -1,0 +1,11 @@
+# Watches /var/lib/jarvis-core/update-requests for owner-confirmed update requests.
+
+[Unit]
+Description=Watch for owner-confirmed Jarvis Core update requests
+
+[Path]
+DirectoryNotEmpty=/var/lib/jarvis-core/update-requests
+Unit=jarvis-core-updater.service
+
+[Install]
+WantedBy=multi-user.target

@@ -63,6 +63,7 @@ async def test_modern_client_tools_lifecycle(server):
             "get_task_status",
             "get_task_result",
             "get_task_event_delivery",
+            "prepare_update",
             "list_agent_executors",
             "list_agent_models",
             "start_agent_task",
@@ -76,6 +77,11 @@ async def test_modern_client_tools_lifecycle(server):
         } <= set(tools)
         diagnostics_scheme = tools["get_task_event_delivery"].meta["securitySchemes"][0]
         assert diagnostics_scheme == {"type": "noauth"}
+        prepare_update_tool = tools["prepare_update"]
+        assert prepare_update_tool.annotations.read_only_hint is True
+        assert prepare_update_tool.annotations.destructive_hint is False
+        assert "begin_maintenance" not in tools
+        assert "resume_maintenance" not in tools
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"
@@ -86,8 +92,25 @@ async def test_modern_client_tools_lifecycle(server):
         assert info["capabilities"]["events"]["supported"] is True
         assert info["execution"]["real_ai_models"] is False
         assert info["execution"]["arbitrary_shell"] is False
+        assert "get_maintenance_status" in info["capabilities"]["tools"]
+        assert "begin_maintenance" not in info["capabilities"]["tools"]
+        assert "resume_maintenance" not in info["capabilities"]["tools"]
         assert "executors" in info["execution"]["agent_runtime"]
         assert "control_data_dir" not in str(info["execution"]["agent_runtime"])
+        assert "prepare_update" in info["capabilities"]["tools"]
+        update_plan = (
+            await client.call_tool(
+                "prepare_update",
+                {"commit": "a" * 40},
+            )
+        ).structured_content
+        assert update_plan["status"] == "blocked"
+        assert update_plan["ready_to_apply"] is False
+        assert update_plan["apply"]["implemented"] is False
+        assert update_plan["manifest"]["state"] == "missing"
+        assert update_plan["verified"]["ci"] == "not_performed"
+        rejected_plan = (await client.call_tool("prepare_update", {"commit": "DEV"})).structured_content
+        assert rejected_plan["status"] == "rejected"
         preflight = (
             await client.call_tool(
                 "get_agent_preflight",
@@ -187,11 +210,29 @@ async def test_events_list_contract(server):
     assert response.status_code == 200
     result = read_json(response)["result"]
     names = {event["name"] for event in result["events"]}
-    assert names == {"task.completed", "task.started", "task.failed", "task.cancelled", "task.interrupted"}
+    assert names == {
+        "task.completed",
+        "task.started",
+        "task.failed",
+        "task.cancelled",
+        "task.interrupted",
+        "update.terminal",
+    }
     completed = next(event for event in result["events"] if event["name"] == "task.completed")
     assert completed["delivery"] == ["webhook"]
     assert completed["inputSchema"]["additionalProperties"] is False
     assert "task_id" in completed["payloadSchema"]["properties"]
+    update = next(event for event in result["events"] if event["name"] == "update.terminal")
+    assert update["inputSchema"]["additionalProperties"] is False
+    assert set(update["payloadSchema"]["properties"]) == {
+        "update_id",
+        "commit",
+        "status",
+        "timestamps",
+        "health",
+        "rollback",
+    }
+    assert update["payloadSchema"]["additionalProperties"] is False
 
 
 @pytest.mark.asyncio
