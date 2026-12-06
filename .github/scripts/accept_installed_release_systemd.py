@@ -545,7 +545,7 @@ def _create_accounts_and_state(app_release: Path) -> None:
     _run(["/usr/bin/git", "init", "--quiet", str(project)])
     _run(["/usr/bin/git", "-C", str(project), "config", "user.email", "acceptance@invalid.local"])
     _run(["/usr/bin/git", "-C", str(project), "config", "user.name", "Disposable Acceptance"])
-    (project / "README.md").write_text("Disposable systemd MCP task fixture.\\n", encoding="utf-8")
+    (project / "README.md").write_text("Disposable systemd MCP task fixture.\n", encoding="utf-8")
     _run(["/usr/bin/git", "-C", str(project), "add", "README.md"])
     _run(["/usr/bin/git", "-C", str(project), "commit", "--quiet", "-m", "fixture"])
     for path in sorted(project.rglob("*"), key=lambda item: len(item.parts), reverse=True):
@@ -784,6 +784,11 @@ asyncio.run(main())
             timeout=45,
             env=env,
         )
+        if result.returncode == 0:
+            marker = "installed-runtime-mcp-task=completed task.started=recorded task.completed=recorded"
+            if marker not in result.stdout:
+                raise RuntimeError("installed-release MCP probe omitted its successful task evidence marker")
+            print(marker)
         if result.returncode:
             allowed_prefixes = (
                 "AssertionError:",
@@ -966,7 +971,7 @@ def accept(app_dir: Path, updater_dir: Path, commit: str, run_id: int, attempt: 
                     "updater_install_root": str(updater_release),
                     "app_release_root": str(app_release),
                     "systemd_services": "all three ExecStart commands and main process cwd resolved to installed official release",
-                    "mcp": "OAuth metadata and authenticated ping passed before and after rollback",
+                    "mcp": "OAuth metadata, authenticated ping, task.started/task.completed through a non-root two-UID installed worker, and post-rollback task all passed",
                     "forced_rollback": "failed release symlink and SQLite online backup restored on disposable VM",
                     "github_run_metadata": "unsigned same-run candidate evidence; run still in progress",
                     "owner_signature": "ephemeral CI fixture only; not a signed release/approval",
