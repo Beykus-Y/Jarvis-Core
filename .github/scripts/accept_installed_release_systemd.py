@@ -518,9 +518,8 @@ def _create_accounts_and_state(app_release: Path) -> None:
     shutil.chown(Path("/var/lib/jarvis-worker"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/home"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/tasks"), user="jarvis-exec", group="jarvis-worker")
-    # Match deploy/README.md: the control UID must traverse only the shared
-    # worker spool (the worker home remains private). StateDirectoryMode does
-    # not repair permissions on directories provisioned before systemd starts.
+    # Match deploy/README.md explicitly in this pre-created acceptance fixture:
+    # the control UID traverses the shared spool while the worker home stays private.
     Path("/var/lib/jarvis-worker").chmod(0o2770)
     Path("/var/lib/jarvis-worker/tasks").chmod(0o2770)
     shutil.chown(app_release.parent, user="root", group="jarvis-core")
