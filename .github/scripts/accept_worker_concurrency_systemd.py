@@ -267,9 +267,9 @@ def main() -> int:
         test_cgroup_validator_negative_cases()
 
         fd = os.open(SLICE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        slice_created = True
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write("[Unit]\nDescription=Disposable Jarvis worker acceptance slice\n\n[Slice]\nCPUQuota=200%\nMemoryMax=2G\nTasksMax=512\n")
-        slice_created = True
         command(["systemctl", "daemon-reload"])
         command(["systemctl", "start", SLICE_NAME])
         cgroup_path = command(["systemctl", "show", "--property=ControlGroup", "--value", SLICE_NAME])
