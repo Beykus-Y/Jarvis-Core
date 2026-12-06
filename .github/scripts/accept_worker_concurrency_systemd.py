@@ -363,8 +363,8 @@ def write_reservation_request_as_control(root: Path, request: dict) -> None:
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
     result = subprocess.run(
         [
-            "/usr/sbin/runuser",
-            "--preserve-environment",
+            "/usr/bin/sudo",
+            "--preserve-env=PYTHONPATH,LD_LIBRARY_PATH",
             "-u",
             CONTROL_USER,
             "--",
