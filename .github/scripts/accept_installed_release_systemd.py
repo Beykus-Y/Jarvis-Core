@@ -518,6 +518,10 @@ def _create_accounts_and_state(app_release: Path) -> None:
     shutil.chown(Path("/var/lib/jarvis-worker"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/home"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/tasks"), user="jarvis-exec", group="jarvis-worker")
+    # The control service reads the worker identity through its shared group.
+    # Match the documented installed-runtime directory contract, not mkdir's
+    # restrictive 0700 default.
+    Path("/var/lib/jarvis-worker").chmod(0o2770)
     shutil.chown(app_release.parent, user="root", group="jarvis-core")
     # Test-only OAuth material stays in this disposable VM and is never printed.
     password_hash = _run(
