@@ -660,12 +660,12 @@ async def main():
             assert not result.get('isError'), f'authenticated {name} returned a tool error'
             return result.get('structuredContent',{})
 
-        assert (await call_tool('ping',{},1)).get('status') == 'ok'
+        assert (await call_tool('ping',{},1)).get('status') == 'ok', 'authenticated ping did not report ok'
         fence = await call_tool('begin_maintenance',{'timeout_seconds':5},2)
         assert fence.get('mode') == 'health_only', 'fixture did not enter health-only maintenance'
         stopped = await asyncio.create_subprocess_exec('/usr/bin/systemctl','stop','jarvis-core-worker.service')
-        assert await stopped.wait() == 0
-        assert not os.path.exists('/var/lib/jarvis-worker/worker-identity.json')
+        assert await stopped.wait() == 0, 'fixture could not stop worker unit'
+        assert not os.path.exists('/var/lib/jarvis-worker/worker-identity.json'), 'worker identity remained after unit stop'
 
         async def restart_worker_after_delay():
             await asyncio.sleep(2)
@@ -676,10 +676,10 @@ async def main():
         started = time.monotonic()
         limits = await call_tool('get_agent_limits',{},3)
         elapsed = time.monotonic() - started
-        assert await restart == 0
+        assert await restart == 0, 'fixture could not restart worker unit'
         worker = limits.get('worker_runtime',{})
-        assert limits.get('resource_limits',{}).get('max_concurrency') == 2
-        assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2
+        assert limits.get('resource_limits',{}).get('max_concurrency') == 2, 'control slot count did not match fixture'
+        assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2, 'single MCP limits call did not return ready worker slots'
         assert 1.5 <= elapsed < 12, f'one limits call did not wait within the bounded client budget: {elapsed:.2f}s'
         resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
         assert resumed.get('mode') == 'normal', 'fixture could not resume after health-only probe'
