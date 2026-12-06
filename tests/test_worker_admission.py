@@ -134,6 +134,36 @@ def test_supervisor_rechecks_nonce_and_epoch_under_lock_before_database_claim(tm
     proof = supervisor._verified_task_reservation(task)
     assert proof is not None
 
+    # A worker restart between verification and claim invalidates the old epoch.
+    atomic_write_json(
+        root / "worker-identity.json",
+        {
+            "worker_epoch": "epoch_" + ("f" * 32),
+            "pid": os.getpid(),
+            "heartbeat_at": isoformat(utcnow()),
+            "max_concurrency": 2,
+            "cpu_limit": 2,
+            "memory_limit_mb": 2048,
+        },
+        root=root,
+        mode=0o660,
+    )
+    assert supervisor._claim_current_reservation(proof) is None
+    assert repository.get("task_01")["attempts"] == 0
+
+    atomic_write_json(
+        root / "worker-identity.json",
+        {
+            "worker_epoch": epoch,
+            "pid": os.getpid(),
+            "heartbeat_at": isoformat(utcnow()),
+            "max_concurrency": 2,
+            "cpu_limit": 2,
+            "memory_limit_mb": 2048,
+        },
+        root=root,
+        mode=0o660,
+    )
     # A revoke/renew between initial verification and claim must invalidate the proof.
     write_reservation_request(root, request, state="release")
     try:

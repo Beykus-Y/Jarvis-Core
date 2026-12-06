@@ -19,6 +19,21 @@ import time
 import uuid
 from pathlib import Path
 
+from worker_memory_admission_fixture import (
+    AdmissionEvidence,
+    SyntheticReserve,
+    assert_queued_without_provider_spawn,
+    assert_stale_reservation_did_not_spawn,
+    evidence_from_markers,
+)
+
+from jarvis_core.agents.worker_reservation import (
+    make_reservation_request,
+    read_reservation_ack,
+    read_reservation_request,
+    write_reservation_request,
+)
+
 TIMEOUT_SECONDS = 45
 SLICE_NAME = "jarvisworkers.slice"
 SLICE_FILE = Path("/run/systemd/system/jarvisworkers.slice")
@@ -212,7 +227,9 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
     source = root / "source"
     source.mkdir(mode=0o770)
     subprocess.run(["git", "init", "-q"], cwd=source, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=source, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "fixture@example.invalid"], cwd=source, check=True, capture_output=True
+    )
     subprocess.run(["git", "config", "user.name", "Concurrency fixture"], cwd=source, check=True, capture_output=True)
     (source / "README.md").write_text("temporary fixture source\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=source, check=True, capture_output=True)
@@ -248,6 +265,42 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
             "unit": f"jarvis-agent-{task_id}",
         }
         write_json(task_dir / "launch.json", spec)
+        # This fixture sizes fake, short-lived tasks only. Production retains
+        # the 768 MiB reservation default; this value is not a RAM recommendation.
+        request = make_reservation_request(
+            task_id=task_id,
+            run_id=spec["run_id"],
+            reservation_bytes=256 * 1024 * 1024,
+            ttl_seconds=30,
+        )
+        write_reservation_request(root, request)
+
+
+def test_scaffold_contract() -> None:
+    """Run the imported #41 assertions with synthetic evidence, never as live RAM proof."""
+    synthetic = SyntheticReserve(threshold_bytes=3, available_bytes=2)
+    if synthetic.sufficient:
+        raise RuntimeError("synthetic pressure fixture unexpectedly admitted another lane")
+    if not SyntheticReserve(threshold_bytes=3, available_bytes=3).sufficient:
+        raise RuntimeError("synthetic release fixture did not recover headroom")
+    assert_queued_without_provider_spawn(
+        AdmissionEvidence(
+            task_state="queued",
+            reservation_state="waiting",
+            task_claimed=False,
+            worker_started=False,
+            provider_started=False,
+        )
+    )
+    assert_stale_reservation_did_not_spawn(
+        AdmissionEvidence(
+            task_state="queued",
+            reservation_state="revoked",
+            task_claimed=False,
+            worker_started=False,
+            provider_started=False,
+        )
+    )
 
 
 def main() -> int:
@@ -264,12 +317,15 @@ def main() -> int:
         make_fake_opencode(fake)
         ids = ["accept-1", "accept-2", "accept-3", "accept-4"]
         prepare_tasks(root, fake, ids)
+        test_scaffold_contract()
         test_cgroup_validator_negative_cases()
 
         fd = os.open(SLICE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         slice_created = True
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write("[Unit]\nDescription=Disposable Jarvis worker acceptance slice\n\n[Slice]\nCPUQuota=200%\nMemoryMax=2G\nTasksMax=512\n")
+            handle.write(
+                "[Unit]\nDescription=Disposable Jarvis worker acceptance slice\n\n[Slice]\nCPUQuota=200%\nMemoryMax=2G\nTasksMax=512\n"
+            )
         command(["systemctl", "daemon-reload"])
         command(["systemctl", "start", SLICE_NAME])
         cgroup_path = command(["systemctl", "show", "--property=ControlGroup", "--value", SLICE_NAME])
@@ -290,7 +346,17 @@ def main() -> int:
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         Path(env["HOME"]).mkdir(mode=0o700)
-        args = ["systemd-run", "--quiet", "--collect", f"--unit={unit.removesuffix('.service')}", f"--slice={SLICE_NAME}", "--property=Type=simple", "--property=KillMode=control-group", "--property=Restart=no", "--property=TimeoutStopSec=40s"]
+        args = [
+            "systemd-run",
+            "--quiet",
+            "--collect",
+            f"--unit={unit.removesuffix('.service')}",
+            f"--slice={SLICE_NAME}",
+            "--property=Type=simple",
+            "--property=KillMode=control-group",
+            "--property=Restart=no",
+            "--property=TimeoutStopSec=40s",
+        ]
         args.extend(f"--setenv={key}={value}" for key, value in env.items())
         args.extend([sys.executable, "-m", "jarvis_core.cli", "agent-worker", "--worker-root", str(root)])
         if command(["systemctl", "show", "--property=LoadState", "--value", unit], check=False) == "loaded":
@@ -300,6 +366,7 @@ def main() -> int:
         control_group = command(["systemctl", "show", "--property=ControlGroup", "--value", unit])
 
         active_dir = root / "active"
+
         def parent_markers() -> list[Path]:
             return [path for path in active_dir.iterdir() if not path.name.endswith(".child")]
 
@@ -315,14 +382,33 @@ def main() -> int:
         fourth = root / "tasks" / ids[3]
         if (fourth / "claimed").exists() or (fourth / "started.json").exists():
             raise RuntimeError("fourth task was claimed before a lane was released")
+        fourth_request = read_reservation_request(root, ids[3], allowed_uids={os.getuid()})
+        fourth_ack = (
+            read_reservation_ack(root, fourth_request, allowed_uids={os.getuid()})
+            if fourth_request is not None
+            else None
+        )
+        fourth_evidence = evidence_from_markers(
+            task_state="queued",
+            reservation_state=fourth_ack["state"] if fourth_ack is not None else "waiting",
+            task_id=ids[3],
+            task_dir=fourth,
+            active_dir=active_dir,
+        )
+        assert_queued_without_provider_spawn(fourth_evidence)
         worker_pid = int(command(["systemctl", "show", "--property=MainPID", "--value", unit]))
         task_pids = [int(path.read_text(encoding="ascii")) for path in parent_markers()]
         descendant_pids = [int((active_dir / f"{task_id}.child").read_text(encoding="ascii")) for task_id in ids[:3]]
+        cancelled_tree = {task_pids[0], descendant_pids[0]}
         check_limits(control_group, [worker_pid, *task_pids, *descendant_pids])
 
         # Free exactly one occupied slot through normal task cancellation.
         (root / "tasks" / ids[0] / "cancel").write_text("cancelled\n", encoding="ascii")
-        wait_for(lambda: read_json(root / "tasks" / ids[0] / "status.json").get("state") == "cancelled", "one task cancellation")
+        wait_for(
+            lambda: read_json(root / "tasks" / ids[0] / "status.json").get("state") == "cancelled",
+            "one task cancellation",
+        )
+        wait_for(lambda: not any(pid_is_running(pid) for pid in cancelled_tree), "cancelled process tree to exit")
         wait_for(lambda: (root / "active" / ids[3]).is_file(), "fourth task to enter the released slot")
         if not (fourth / "claimed").exists() or not (fourth / "started.json").exists():
             raise RuntimeError("fourth task entered a lane without a worker claim and start record")
@@ -330,7 +416,9 @@ def main() -> int:
         if not all((active_dir / task_id).is_file() for task_id in survivors):
             raise RuntimeError("cancelling one task stopped a neighboring task")
         survivor_pids = [int((active_dir / task_id).read_text(encoding="ascii")) for task_id in survivors]
-        survivor_children = [int((active_dir / f"{task_id}.child").read_text(encoding="ascii")) for task_id in survivors]
+        survivor_children = [
+            int((active_dir / f"{task_id}.child").read_text(encoding="ascii")) for task_id in survivors
+        ]
         if not all(pid_is_running(pid) for pid in [*survivor_pids, *survivor_children]):
             raise RuntimeError("a neighboring fake OpenCode process exited during cancellation")
         check_limits(control_group, [worker_pid, *survivor_pids, *survivor_children])
@@ -338,11 +426,16 @@ def main() -> int:
         for task_id in survivors:
             (root / "release" / task_id).touch()
         wait_for(
-            lambda: all(read_json(root / "tasks" / task_id / "status.json").get("state") == "completed" for task_id in survivors),
+            lambda: all(
+                read_json(root / "tasks" / task_id / "status.json").get("state") == "completed" for task_id in survivors
+            ),
             "all remaining tasks to complete",
         )
+        wait_for(lambda: not list(active_dir.iterdir()), "all fake process markers to be reaped")
         print("PASS: 3 fake OpenCode processes and their descendants ran under one root-slice limit")
         print("PASS: fourth task was unclaimed until release; cancelling one lane left peer processes alive")
+        print("PASS: current reservation ACKs admitted the first three; #41 pressure/stale assertions passed")
+        print("NOTE: 256 MiB reservation is fixture-only for tiny fake processes; production default remains 768 MiB")
         print("NOTE: memory.max confirms the configured ceiling, not available RAM or headroom")
         return 0
     finally:
@@ -362,4 +455,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as exc:  # safe, bounded harness diagnostics; no child stderr dumps
         print(f"FAIL: {type(exc).__name__}: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from None

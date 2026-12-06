@@ -12,11 +12,12 @@ import pytest
 
 from jarvis_core.agents import worker as worker_module
 from jarvis_core.agents.worker import AgentWorker, UsageLimitsObservation, WorkerConfig
-from jarvis_core.agents.worker_memory import WorkerSliceMemory
+from jarvis_core.agents.worker_memory import WorkerMemoryUnavailable, WorkerSliceMemory
 from jarvis_core.agents.worker_protocol import build_spec
 from jarvis_core.agents.worker_reservation import (
     make_reservation_request,
     read_reservation_ack,
+    read_reservation_request,
     write_reservation_request,
 )
 from jarvis_core.config import Settings
@@ -298,6 +299,31 @@ def test_worker_waits_for_headroom_and_rechecks_before_spawn(tmp_path, monkeypat
     status = json.loads((task_dir / "status.json").read_text(encoding="utf-8"))
     assert status["state"] == "deferred"
     assert status["stop_reason"] == "worker_memory_pressure"
+    assert not (task_dir / "started.json").exists()
+
+
+def test_worker_rejects_unknown_memory_observation_without_claim_or_spawn(tmp_path, monkeypatch):
+    worker_root = tmp_path / "worker"
+    (worker_root / "worktrees").mkdir(parents=True)
+    task_dir = _write_launch(
+        worker_root,
+        "agent_unknown_memory",
+        _fake_opencode(tmp_path / "fake-opencode.py"),
+        reservation_bytes=128 * 1024 * 1024,
+    )
+    worker = AgentWorker(WorkerConfig(worker_root=worker_root, home=str(tmp_path / "home"), max_concurrency=2))
+    worker._control_uid = os.stat(worker_root).st_uid
+
+    def unavailable():
+        raise WorkerMemoryUnavailable("fixture observation unavailable")
+
+    monkeypatch.setattr(worker_module, "read_worker_slice_memory", unavailable)
+    worker._service_reservations()
+    request = read_reservation_request(worker_root, "agent_unknown_memory", allowed_uids={os.getuid()})
+    assert request is not None
+    ack = read_reservation_ack(worker_root, request, allowed_uids={os.getuid()})
+    assert ack is not None and ack["state"] == "rejected" and ack["reason"] == "memory_unknown"
+    assert not (task_dir / "claimed").exists()
     assert not (task_dir / "started.json").exists()
 
 

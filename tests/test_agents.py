@@ -239,7 +239,7 @@ async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_iden
     runtime = JarvisRuntime(cfg)
     await runtime.start()
     try:
-        assert runtime.agents.limits()["resource_limits"]["worker"]["status"] == "unknown"
+        assert runtime.agents.limits()["worker_runtime"]["status"] == "unknown"
         identity = {
             "worker_epoch": "epoch_" + ("a" * 32),
             "pid": os.getpid(),
@@ -249,7 +249,7 @@ async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_iden
             "memory_limit_mb": 2048,
         }
         atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
-        worker = runtime.agents.limits()["resource_limits"]["worker"]
+        worker = runtime.agents.limits()["worker_runtime"]
         assert worker["status"] == "ready"
         assert worker["max_concurrency"] == 2
         assert worker["evidence"] == "worker_reported_configuration"
@@ -257,7 +257,7 @@ async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_iden
 
         identity["heartbeat_at"] = "2000-01-01T00:00:00+00:00"
         atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
-        assert runtime.agents.limits()["resource_limits"]["worker"]["status"] == "stale"
+        assert runtime.agents.limits()["worker_runtime"]["status"] == "stale"
     finally:
         await runtime.stop()
 

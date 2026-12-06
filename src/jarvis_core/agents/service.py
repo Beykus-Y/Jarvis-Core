@@ -183,6 +183,7 @@ class AgentControlService:
             entry["reset_at"] = None
         projects = self._project_names()
         active = len(self.repository.list_active())
+        worker_runtime = self._worker_runtime_limits()
         return {
             "resource_limits": {
                 "cpu_limit": self.settings.agent_cpu_limit,
@@ -195,7 +196,7 @@ class AgentControlService:
                     "evidence": "configured",
                     "scope": "control_and_supervisor_processes",
                 },
-                "worker": self._worker_runtime_limits(),
+                "worker": worker_runtime,
                 "scope": "configured_shared_budget",
                 "verification": "declared_not_measured",
                 "worker_shared_usage": {"status": "unknown", "measured_at": None},
@@ -211,6 +212,7 @@ class AgentControlService:
                 "max_seconds": self.settings.agent_max_timeout_seconds,
             },
             "active_tasks": active,
+            "worker_runtime": worker_runtime,
             "available_slots": max(0, self.settings.agent_max_concurrency - active),
             "supervisor_running": not stale,
             "executor_freshness": freshness_info,

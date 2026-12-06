@@ -72,12 +72,16 @@ change only one process, force-kill a running task, or use an MCP-provided shell
 or arbitrary systemd command to switch slots.
 
 The systemd acceptance workflow runs only on a disposable GitHub-hosted Ubuntu
-22.04 runner with a local fake OpenCode executable. It validates that three
+22.04 runner with a local fake OpenCode executable and the real worker
+reservation request/ACK and pre-spawn checks. It validates that three
 actual fake OpenCode processes and their child processes belong to the same
 `/jarvisworkers.slice`, a fourth spec remains unclaimed until a lane frees,
 cancellation leaves neighboring process trees alive, and terminal statuses
-arrive. It separately checks rejection of the wrong sibling path, CPU above
-budget, and memory above budget. The observed `memory.max` is a configured
-ceiling; the fake fixture does not prove free RAM or real-world RAM headroom.
-The jobs use real temporary Git worktrees. It does not exercise a live
-provider, production host, or the full MCP request path.
+arrive. Its 256 MiB reservation is fixture-only for tiny fake processes; the
+production default remains 768 MiB. It separately checks rejection of the
+wrong sibling path, CPU above budget, and memory above budget. The observed
+`memory.max` is a configured ceiling; this fake workload does not prove free
+RAM or real-world RAM headroom. The jobs use real temporary Git worktrees. The
+separate MCP integration test checks completed events; the systemd fixture
+does not exercise a live provider, production host, or the full MCP request
+path.
