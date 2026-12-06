@@ -9,8 +9,10 @@ local fake OpenCode tasks. It never contacts a provider or a deployed service.
 
 from __future__ import annotations
 
+import grp
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -31,7 +33,6 @@ from jarvis_core.agents.worker_reservation import (
     make_reservation_request,
     read_reservation_ack,
     read_reservation_request,
-    write_reservation_request,
 )
 
 TIMEOUT_SECONDS = 45
@@ -40,6 +41,9 @@ SLICE_FILE = Path("/run/systemd/system/jarvisworkers.slice")
 CGROUP_PATH = "/jarvisworkers.slice"
 CGROUP_SLICE = Path("/sys/fs/cgroup/jarvisworkers.slice")
 MAX_MEMORY_BYTES = 2 * 1024**3
+CONTROL_USER = "jarvis-core"
+WORKER_USER = "jarvis-exec"
+WORKER_GROUP = "jarvis-worker"
 
 
 def command(args: list[str], *, timeout: int = 15, check: bool = True) -> str:
@@ -283,7 +287,86 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
             reservation_bytes=256 * 1024 * 1024,
             ttl_seconds=30,
         )
-        write_reservation_request(root, request)
+        write_reservation_request_as_control(root, request)
+
+
+def prepare_service_accounts() -> tuple[int, int, int]:
+    """Create the same distinct local identities as the installed unit fixture."""
+    for user in (CONTROL_USER, WORKER_USER):
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            continue
+        raise RuntimeError("fixed acceptance user already exists; refusing account collision")
+    try:
+        grp.getgrnam(WORKER_GROUP)
+    except KeyError:
+        pass
+    else:
+        raise RuntimeError("fixed acceptance group already exists; refusing group collision")
+
+    subprocess.run(["/usr/sbin/groupadd", "--system", WORKER_GROUP], check=True, capture_output=True)
+    subprocess.run(["/usr/sbin/groupadd", "--system", CONTROL_USER], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "/usr/sbin/useradd",
+            "--system",
+            "--no-create-home",
+            "--gid",
+            CONTROL_USER,
+            "--groups",
+            WORKER_GROUP,
+            "--shell",
+            "/usr/sbin/nologin",
+            CONTROL_USER,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "/usr/sbin/useradd",
+            "--system",
+            "--no-create-home",
+            "--gid",
+            WORKER_GROUP,
+            "--shell",
+            "/usr/sbin/nologin",
+            WORKER_USER,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    control_uid = pwd.getpwnam(CONTROL_USER).pw_uid
+    worker_uid = pwd.getpwnam(WORKER_USER).pw_uid
+    worker_gid = grp.getgrnam(WORKER_GROUP).gr_gid
+    if control_uid == worker_uid or worker_gid not in os.getgrouplist(CONTROL_USER, pwd.getpwnam(CONTROL_USER).pw_gid):
+        raise RuntimeError("acceptance did not create distinct control and worker identities")
+    return control_uid, worker_uid, worker_gid
+
+
+def write_reservation_request_as_control(root: Path, request: dict) -> None:
+    """Write protocol records as the fixed supervisor account, not root."""
+    source_root = Path(__file__).resolve().parents[2] / "src"
+    writer = (
+        "import json,sys; from pathlib import Path; "
+        "from jarvis_core.agents.worker_reservation import write_reservation_request; "
+        "write_reservation_request(Path(sys.argv[1]), json.load(sys.stdin))"
+    )
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "PYTHONPATH": str(source_root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    subprocess.run(
+        ["/usr/sbin/runuser", "-u", CONTROL_USER, "--", sys.executable, "-c", writer, str(root)],
+        input=json.dumps(request),
+        text=True,
+        env=env,
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
 
 
 def test_scaffold_contract() -> None:
@@ -315,18 +398,25 @@ def test_scaffold_contract() -> None:
 
 def main() -> int:
     require_disposable_runner()
+    control_uid, worker_uid, worker_gid = prepare_service_accounts()
     token = uuid.uuid4().hex[:10]
     unit = f"jarvis-worker-acceptance-{token}.service"
     root = Path(tempfile.mkdtemp(prefix="jarvis-worker-acceptance-", dir="/tmp"))
+    shutil.chown(root, user=WORKER_USER, group=WORKER_GROUP)
+    root.chmod(0o2770)
     slice_created = False
     worker_started = False
     try:
         for name in ("active", "release"):
             (root / name).mkdir(mode=0o770)
+        if root.stat().st_gid != worker_gid:
+            raise RuntimeError("worker spool root does not inherit the fixed shared group")
         fake = root / "fake-opencode"
         make_fake_opencode(fake)
         ids = ["accept-1", "accept-2", "accept-3", "accept-4"]
         prepare_tasks(root, fake, ids)
+        if any((root / "tasks" / task_id / "reservation-request.json").stat().st_uid != control_uid for task_id in ids):
+            raise RuntimeError("reservation requests were not written by the fixed control account")
         test_scaffold_contract()
         test_cgroup_validator_negative_cases()
 
@@ -352,10 +442,10 @@ def main() -> int:
             "JARVIS_WORKER_CANCEL_GRACE_SECONDS": "10",
             "JARVIS_WORKER_CPU_LIMIT": "2",
             "JARVIS_WORKER_MEMORY_LIMIT_MB": "2048",
-            "JARVIS_CONTROL_UID": "0",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         Path(env["HOME"]).mkdir(mode=0o700)
+        shutil.chown(env["HOME"], user=WORKER_USER, group=WORKER_GROUP)
         args = [
             "systemd-run",
             "--quiet",
@@ -363,6 +453,9 @@ def main() -> int:
             f"--unit={unit.removesuffix('.service')}",
             f"--slice={SLICE_NAME}",
             "--property=Type=simple",
+            f"--property=User={WORKER_USER}",
+            f"--property=Group={WORKER_GROUP}",
+            f"--property=SupplementaryGroups={WORKER_GROUP}",
             "--property=KillMode=control-group",
             "--property=Restart=no",
             "--property=TimeoutStopSec=40s",
@@ -387,14 +480,17 @@ def main() -> int:
             and all((root / "tasks" / task_id / "started.json").exists() for task_id in ids[:3]),
             "three live tasks",
         )
+        request_owners = {(root / "tasks" / task_id / "reservation-request.json").stat().st_uid for task_id in ids[:3]}
+        if request_owners != {control_uid}:
+            raise RuntimeError("reservation requests were not written by the fixed control account")
         if (active_dir / ids[3]).exists() or (active_dir / f"{ids[3]}.child").exists():
             raise RuntimeError("fourth task started before a lane was released")
         fourth = root / "tasks" / ids[3]
         if (fourth / "claimed").exists() or (fourth / "started.json").exists():
             raise RuntimeError("fourth task was claimed before a lane was released")
-        fourth_request = read_reservation_request(root, ids[3], allowed_uids={os.getuid()})
+        fourth_request = read_reservation_request(root, ids[3], allowed_uids={control_uid})
         fourth_ack = (
-            read_reservation_ack(root, fourth_request, allowed_uids={os.getuid()})
+            read_reservation_ack(root, fourth_request, allowed_uids={worker_uid})
             if fourth_request is not None
             else None
         )
@@ -407,6 +503,8 @@ def main() -> int:
         )
         assert_queued_without_provider_spawn(fourth_evidence)
         worker_pid = int(command(["systemctl", "show", "--property=MainPID", "--value", unit]))
+        if Path(f"/proc/{worker_pid}").stat().st_uid != worker_uid:
+            raise RuntimeError("worker service did not run under the fixed executor account")
         # Directory iteration order is not task order. Pair each OpenCode PID
         # with its own descendant marker so cancellation checks cannot mistake
         # a still-running neighbor for the cancelled task (or vice versa).
@@ -455,6 +553,7 @@ def main() -> int:
             "all remaining tasks to complete",
         )
         wait_for(lambda: not list(active_dir.iterdir()), "all fake process markers to be reaped")
+        print("PASS: fixed control UID wrote reservations and fixed executor UID admitted three lanes")
         print("PASS: 3 fake OpenCode processes and their descendants ran under one root-slice limit")
         print("PASS: fourth task was unclaimed until release; cancelling one lane left peer processes alive")
         print("PASS: current reservation ACKs admitted the first three; #41 pressure/stale assertions passed")
