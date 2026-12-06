@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -34,14 +34,14 @@ def _request(*, now=None):
         run_id="run_01",
         reservation_bytes=768 * 1024 * 1024,
         ttl_seconds=15,
-        now=now or datetime.now(UTC),
+        now=now or datetime.now(timezone.utc),
         nonce="nonce_" + ("a" * 32),
     )
 
 
 def test_request_ack_round_trip_is_scoped_to_task_run_nonce_and_owner(tmp_path):
     root = _spool(tmp_path)
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
     request = _request(now=now)
     write_reservation_request(root, request)
 
@@ -86,7 +86,7 @@ def test_spool_paths_reject_symlinked_task_directory(tmp_path):
 
 def test_expired_request_ack_and_replayed_nonce_are_not_admissible(tmp_path):
     root = _spool(tmp_path)
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
     request = _request(now=now)
     write_reservation_request(root, request)
     write_reservation_ack(
@@ -109,7 +109,7 @@ def test_expired_request_ack_and_replayed_nonce_are_not_admissible(tmp_path):
 
 def test_renewal_keeps_task_token_but_invalidates_old_ack(tmp_path):
     root = _spool(tmp_path)
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
     request = _request(now=now)
     write_reservation_request(root, request)
     write_reservation_ack(
@@ -137,7 +137,7 @@ def test_renewal_keeps_task_token_but_invalidates_old_ack(tmp_path):
 
 def test_release_ack_and_headroom_recovery_are_explicit_not_task_failures(tmp_path):
     root = _spool(tmp_path)
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
     request = _request(now=now)
     release_request = {**request, "state": "release"}
     write_reservation_request(root, request, state="release")
@@ -190,7 +190,7 @@ def test_single_slot_uses_no_reservation_handshake():
 
 def test_claim_reserved_task_matches_exact_queued_task_and_run_transactionally(tmp_path):
     root = _spool(tmp_path)
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
     request = _request(now=now)
     write_reservation_request(root, request)
     write_reservation_ack(
