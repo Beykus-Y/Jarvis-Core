@@ -680,6 +680,16 @@ async def main():
         assert limits.get('resource_limits',{}).get('max_concurrency') == 2
         assert worker.get('status') == 'ready', f'worker readiness reason={worker.get("reason_code", "missing")}'
         assert worker.get('max_concurrency') == 2
+        os.chmod('/var/lib/jarvis-worker',0o700)
+        try:
+            hidden = await call_tool('get_agent_limits',{},54)
+            hidden_worker = hidden.get('worker_runtime',{})
+            assert hidden_worker.get('status') == 'unknown'
+            assert hidden_worker.get('reason_code') == 'worker_identity_unavailable_or_invalid'
+        finally:
+            os.chmod('/var/lib/jarvis-worker',0o2770)
+        restored = await call_tool('get_agent_limits',{},55)
+        assert restored.get('worker_runtime',{}).get('status') == 'ready'
         resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
         assert resumed.get('mode') == 'normal', 'fixture could not resume after health-only probe'
         print('installed-release-oauth-metadata=passed authenticated-mcp-ping=passed health-only-get-agent-limits=ready-slots-2')
