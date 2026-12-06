@@ -135,6 +135,43 @@ def test_renewal_keeps_task_token_but_invalidates_old_ack(tmp_path):
         renew_reservation_request(request, now=now + timedelta(seconds=16))
 
 
+def test_late_ack_cannot_overwrite_renewed_or_revoked_request(tmp_path):
+    root = _spool(tmp_path)
+    now = datetime.now(timezone.utc)
+    old_request = _request(now=now)
+    write_reservation_request(root, old_request)
+    renewed = renew_reservation_request(old_request, now=now + timedelta(seconds=5))
+    write_reservation_request(root, renewed)
+
+    assert not write_reservation_ack(
+        root,
+        old_request,
+        state="reserved",
+        reason="within_budget",
+        worker_epoch="epoch_" + ("b" * 32),
+        memory_current_bytes=1,
+        memory_max_bytes=2 * 1024 * 1024 * 1024,
+        total_reserved_bytes=0,
+        pressure_threshold_bytes=2 * 1024 * 1024 * 1024,
+    )
+    assert read_reservation_ack(root, renewed, allowed_uids={os.getuid()}) is None
+
+    write_reservation_request(root, renewed, state="release")
+    assert not write_reservation_ack(
+        root,
+        renewed,
+        state="reserved",
+        reason="within_budget",
+        worker_epoch="epoch_" + ("b" * 32),
+        memory_current_bytes=1,
+        memory_max_bytes=2 * 1024 * 1024 * 1024,
+        total_reserved_bytes=0,
+        pressure_threshold_bytes=2 * 1024 * 1024 * 1024,
+    )
+    released = {**renewed, "state": "release"}
+    assert read_reservation_ack(root, released, allowed_uids={os.getuid()}) is None
+
+
 def test_release_ack_and_headroom_recovery_are_explicit_not_task_failures(tmp_path):
     root = _spool(tmp_path)
     now = datetime.now(timezone.utc)

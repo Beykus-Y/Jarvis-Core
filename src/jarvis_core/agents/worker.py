@@ -34,6 +34,7 @@ from .worker_reservation import (
     DEFAULT_RESERVATION_BYTES,
     read_reservation_ack,
     read_reservation_request,
+    reservation_guard,
     reservation_required,
     verify_reservation,
     write_reservation_ack,
@@ -203,12 +204,20 @@ class AgentWorker:
         self._stop.set()
 
     def _write_worker_identity(self) -> None:
-        atomic_write_json(
-            self.worker_root / "worker-identity.json",
-            {"worker_epoch": self._worker_epoch, "pid": os.getpid(), "heartbeat_at": _now()},
-            root=self.worker_root,
-            mode=0o660,
-        )
+        with reservation_guard(self.worker_root):
+            atomic_write_json(
+                self.worker_root / "worker-identity.json",
+                {
+                    "worker_epoch": self._worker_epoch,
+                    "pid": os.getpid(),
+                    "heartbeat_at": _now(),
+                    "max_concurrency": self.config.max_concurrency,
+                    "cpu_limit": self.config.cpu_limit,
+                    "memory_limit_mb": self.config.memory_limit_mb,
+                },
+                root=self.worker_root,
+                mode=0o660,
+            )
         self._identity_updated = time.monotonic()
 
     def _refresh_worker_identity(self) -> None:
@@ -217,10 +226,11 @@ class AgentWorker:
 
     def _remove_worker_identity(self) -> None:
         path = self.worker_root / "worker-identity.json"
-        identity = read_json(path, root=self.worker_root, allowed_uids={os.getuid()}, max_bytes=1024)
-        if identity is not None and identity.get("worker_epoch") == self._worker_epoch:
-            with suppress(OSError):
-                path.unlink()
+        with reservation_guard(self.worker_root):
+            identity = read_json(path, root=self.worker_root, allowed_uids={os.getuid()}, max_bytes=1024)
+            if identity is not None and identity.get("worker_epoch") == self._worker_epoch:
+                with suppress(OSError):
+                    path.unlink()
 
     def _service_reservations(self) -> None:
         if self._control_uid is None:
@@ -351,6 +361,35 @@ class AgentWorker:
         if self._control_uid is None:
             return False
         return self._reservation_for(directory) is not None
+
+    def _worker_identity_is_current(self) -> bool:
+        identity = read_json(
+            self.worker_root / "worker-identity.json",
+            root=self.worker_root,
+            allowed_uids={os.getuid()},
+            max_bytes=1024,
+        )
+        return (
+            identity is not None
+            and identity.get("worker_epoch") == self._worker_epoch
+            and identity.get("pid") == os.getpid()
+            and identity.get("max_concurrency") == self.config.max_concurrency
+        )
+
+    def _has_memory_headroom(self, request: dict[str, Any]) -> bool:
+        """Fail closed before spawn without publishing a second, stale ACK."""
+        try:
+            memory = read_worker_slice_memory()
+        except WorkerMemoryUnavailable:
+            return False
+        reserved = self._reserved_bytes(excluding=request["task_id"])
+        threshold = memory.maximum_bytes - self.config.memory_safety_margin_bytes
+        return decide_additional_lanes(
+            memory,
+            reserved_bytes=reserved,
+            reservation_per_lane_bytes=request["reservation_bytes"],
+            pressure_threshold_bytes=threshold,
+        ).allowed
 
     def _run_lane(self) -> None:
         while True:
@@ -552,9 +591,16 @@ class AgentWorker:
             if reservation_request is None:
                 process = subprocess.Popen(**spawn_kwargs)
             else:
-                with self._reservation_lock:
+                with self._reservation_lock, reservation_guard(self.worker_root):
                     fresh_request = self._reservation_for(directory)
-                    if fresh_request is None or not self._evaluate_reservation(fresh_request):
+                    if (
+                        fresh_request is None
+                        or fresh_request != reservation_request
+                        or not self._worker_identity_is_current()
+                        or self._stop.is_set()
+                        or _read_cancel(self.worker_root, cancel_path)
+                        or not self._has_memory_headroom(fresh_request)
+                    ):
                         self._write_admission_deferred(directory, "worker_memory_pressure")
                         return True
                     process = subprocess.Popen(**spawn_kwargs)

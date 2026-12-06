@@ -44,7 +44,14 @@ def test_supervisor_waits_for_current_worker_ack_then_verifies_exact_task_and_ru
     epoch = "epoch_" + ("w" * 32)
     atomic_write_json(
         root / "worker-identity.json",
-        {"worker_epoch": epoch, "pid": os.getpid(), "heartbeat_at": isoformat(utcnow())},
+        {
+            "worker_epoch": epoch,
+            "pid": os.getpid(),
+            "heartbeat_at": isoformat(utcnow()),
+            "max_concurrency": 2,
+            "cpu_limit": 2,
+            "memory_limit_mb": 2048,
+        },
         root=root,
         mode=0o660,
     )
@@ -73,6 +80,69 @@ def test_supervisor_rejects_old_epoch_or_stale_worker_identity(tmp_path):
     supervisor = _supervisor(tmp_path)
     task = {"id": "task_01", "run_id": "run_01", "status": "queued", "cancel_requested": 0}
     assert supervisor._verified_task_reservation(task) is None
+
+
+def test_supervisor_rechecks_nonce_and_epoch_under_lock_before_database_claim(tmp_path):
+    supervisor = _supervisor(tmp_path)
+    supervisor.db.open()
+    repository = AgentRepository(supervisor.db)
+    repository.create(
+        task_id="task_01",
+        run_id="run_01",
+        request_hash="hash",
+        project="demo",
+        project_path=str(tmp_path),
+        executor="opencode",
+        provider="opencode",
+        model="opencode/test-model",
+        reasoning=None,
+        subscription="fixture",
+        prompt="fixture only",
+        timeout_seconds=30,
+        branch=None,
+        worktree=None,
+    )
+    root = supervisor.settings.worker_root
+    assert root is not None
+    epoch = "epoch_" + ("e" * 32)
+    atomic_write_json(
+        root / "worker-identity.json",
+        {
+            "worker_epoch": epoch,
+            "pid": os.getpid(),
+            "heartbeat_at": isoformat(utcnow()),
+            "max_concurrency": 2,
+            "cpu_limit": 2,
+            "memory_limit_mb": 2048,
+        },
+        root=root,
+        mode=0o660,
+    )
+    task = repository.get("task_01")
+    request = supervisor._ensure_task_reservation(task)
+    write_reservation_ack(
+        root,
+        request,
+        state="reserved",
+        reason="within_budget",
+        worker_epoch=epoch,
+        memory_current_bytes=1,
+        memory_max_bytes=2 * 1024 * 1024 * 1024,
+        total_reserved_bytes=0,
+        pressure_threshold_bytes=1920 * 1024 * 1024,
+    )
+    proof = supervisor._verified_task_reservation(task)
+    assert proof is not None
+
+    # A revoke/renew between initial verification and claim must invalidate the proof.
+    write_reservation_request(root, request, state="release")
+    try:
+        assert supervisor._claim_current_reservation(proof) is None
+        current = repository.get("task_01")
+        assert current["status"] == "queued"
+        assert current["attempts"] == 0
+    finally:
+        supervisor.db.close()
     request = supervisor._reservations[task["id"]]
     root = supervisor.settings.worker_root
     assert root is not None
@@ -93,6 +163,9 @@ def test_supervisor_rejects_old_epoch_or_stale_worker_identity(tmp_path):
             "worker_epoch": "epoch_" + ("n" * 32),
             "pid": os.getpid(),
             "heartbeat_at": "2000-01-01T00:00:00+00:00",
+            "max_concurrency": 2,
+            "cpu_limit": 2,
+            "memory_limit_mb": 2048,
         },
         root=root,
         mode=0o660,

@@ -7,8 +7,13 @@ headroom immediately before spawn.
 
 from __future__ import annotations
 
+import errno
+import fcntl
+import os
 import re
 import secrets
+import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -55,6 +60,56 @@ _ACK_FIELDS = {
 }
 _ACK_STATES = {"reserved", "rejected", "released"}
 _REASONS = {"within_budget", "memory_pressure", "memory_unknown", "cancelled", "stale_request"}
+
+
+@contextmanager
+def reservation_guard(root: Path):
+    """Serialize control/worker reservation transitions on a protected spool lock.
+
+    The lock directory is not writable by the shared executor group, so a worker
+    can acquire the lock but cannot replace its inode to bypass serialization.
+    """
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+        raise OSError(errno.EINVAL, "unsafe worker root")
+    lock_dir = root / ".reservation-lock"
+    try:
+        os.mkdir(lock_dir, 0o2750)
+        os.chown(lock_dir, -1, root_info.st_gid)
+    except FileExistsError:
+        pass
+    info = lock_dir.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or stat.S_ISLNK(info.st_mode)
+        or info.st_gid != root_info.st_gid
+        or stat.S_IMODE(info.st_mode) & 0o027
+    ):
+        raise PermissionError(errno.EACCES, "unsafe reservation lock directory")
+    lock_path = lock_dir / "lock"
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o660)
+        os.fchown(fd, -1, root_info.st_gid)
+        os.fchmod(fd, 0o660)
+    except FileExistsError:
+        fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        lock_info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(lock_info.st_mode)
+            or lock_info.st_nlink != 1
+            or lock_info.st_gid != root_info.st_gid
+            or stat.S_IMODE(lock_info.st_mode) & 0o007
+            or stat.S_IMODE(lock_info.st_mode) & 0o060 != 0o060
+        ):
+            raise PermissionError(errno.EACCES, "unsafe reservation lock file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -124,7 +179,8 @@ def write_reservation_request(root: Path, request: dict[str, Any], *, state: str
         if state not in {"reserve", "release"}:
             raise ValueError("invalid reservation request state")
         payload["state"] = state
-    atomic_write_json(_request_path(root, payload["task_id"]), payload, root=root, mode=0o660)
+    with reservation_guard(root):
+        atomic_write_json(_request_path(root, payload["task_id"]), payload, root=root, mode=0o660)
 
 
 def read_reservation_request(
@@ -155,7 +211,7 @@ def write_reservation_ack(
     memory_max_bytes: int | None,
     total_reserved_bytes: int | None = None,
     pressure_threshold_bytes: int | None = None,
-) -> None:
+) -> bool:
     if (
         not _valid_request(request)
         or state not in _ACK_STATES
@@ -195,7 +251,17 @@ def write_reservation_ack(
         "total_reserved_bytes": total_reserved_bytes,
         "pressure_threshold_bytes": pressure_threshold_bytes,
     }
-    atomic_write_json(_ack_path(root, request["task_id"]), payload, root=root, mode=0o660)
+    with reservation_guard(root):
+        current = secure_read_json(
+            root,
+            _request_path(root, request["task_id"]),
+            allowed_uids={root.stat().st_uid},
+            max_bytes=4096,
+        )
+        if current != request:
+            return False
+        atomic_write_json(_ack_path(root, request["task_id"]), payload, root=root, mode=0o660)
+    return True
 
 
 def read_reservation_ack(

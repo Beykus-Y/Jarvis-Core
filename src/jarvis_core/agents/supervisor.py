@@ -64,6 +64,7 @@ from .worker_reservation import (
     read_reservation_ack,
     read_reservation_request,
     renew_reservation_request,
+    reservation_guard,
     reservation_required,
     verify_reservation,
     write_reservation_request,
@@ -192,7 +193,7 @@ class AgentSupervisor:
                     except Exception:
                         break
                     task = (
-                        self.repository.claim_reserved(reservation_proof)
+                        self._claim_current_reservation(reservation_proof)
                         if reservation_proof is not None
                         else self.repository.claim_next()
                     )
@@ -362,12 +363,30 @@ class AgentSupervisor:
             allowed_uids=self._spool_uids,
             max_bytes=1024,
         )
-        if identity is None or set(identity) != {"worker_epoch", "pid", "heartbeat_at"}:
+        if identity is None or set(identity) != {
+            "worker_epoch",
+            "pid",
+            "heartbeat_at",
+            "max_concurrency",
+            "cpu_limit",
+            "memory_limit_mb",
+        }:
             return None
         epoch, pid, heartbeat = identity.get("worker_epoch"), identity.get("pid"), identity.get("heartbeat_at")
         if not isinstance(epoch, str) or len(epoch) < 32 or not epoch.startswith("epoch_"):
             return None
         if type(pid) is not int or pid <= 0 or not isinstance(heartbeat, str):
+            return None
+        if (
+            type(identity["max_concurrency"]) is not int
+            or not 1 <= identity["max_concurrency"] <= 3
+            or type(identity["cpu_limit"]) is not int
+            or identity["cpu_limit"] < 1
+            or type(identity["memory_limit_mb"]) is not int
+            or identity["memory_limit_mb"] < 1
+        ):
+            return None
+        if identity["max_concurrency"] != self.settings.agent_max_concurrency:
             return None
         try:
             age = time.time() - parse_iso(heartbeat).timestamp()
@@ -385,15 +404,34 @@ class AgentSupervisor:
 
     def _verified_task_reservation(self, task: dict[str, Any]) -> VerifiedReservation | None:
         request = self._ensure_task_reservation(task)
-        identity = self._current_worker_identity()
-        if identity is None:
+        root = self.settings.worker_root
+        if root is None:
             return None
-        ack = read_reservation_ack(
-            self.settings.worker_root,  # type: ignore[arg-type]
-            request,
-            allowed_uids=self._spool_uids,
-        )
-        return verify_reservation(request, ack, expected_worker_epoch=identity["worker_epoch"])
+        with reservation_guard(root):
+            current = read_reservation_request(root, task["id"], allowed_uids=self._spool_uids)
+            if current != request:
+                return None
+            identity = self._current_worker_identity()
+            if identity is None:
+                return None
+            ack = read_reservation_ack(root, current, allowed_uids=self._spool_uids)
+            return verify_reservation(current, ack, expected_worker_epoch=identity["worker_epoch"])
+
+    def _claim_current_reservation(self, proof: VerifiedReservation) -> dict[str, Any] | None:
+        """Recheck request, ACK, and worker epoch under the shared transition lock."""
+        root = self.settings.worker_root
+        if root is None:
+            return None
+        with reservation_guard(root):
+            request = read_reservation_request(root, proof.task_id, allowed_uids=self._spool_uids)
+            identity = self._current_worker_identity()
+            if request is None or identity is None or identity["worker_epoch"] != proof.worker_epoch:
+                return None
+            ack = read_reservation_ack(root, request, allowed_uids=self._spool_uids)
+            current = verify_reservation(request, ack, expected_worker_epoch=identity["worker_epoch"])
+            if current != proof:
+                return None
+            return self.repository.claim_reserved(current)
 
     async def _release_stale_pending_reservations(self) -> None:
         for task_id in tuple(self._reservations):
