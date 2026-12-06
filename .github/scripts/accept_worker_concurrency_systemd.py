@@ -358,15 +358,19 @@ def write_reservation_request_as_control(root: Path, request: dict) -> None:
         "PYTHONPATH": str(source_root),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    subprocess.run(
+    if os.environ.get("LD_LIBRARY_PATH"):
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    result = subprocess.run(
         ["/usr/sbin/runuser", "-u", CONTROL_USER, "--", sys.executable, "-c", writer, str(root)],
         input=json.dumps(request),
         text=True,
         env=env,
-        check=True,
+        check=False,
         capture_output=True,
         timeout=10,
     )
+    if result.returncode:
+        raise RuntimeError(f"fixed control-account reservation writer failed; exit={result.returncode}")
 
 
 def test_scaffold_contract() -> None:
