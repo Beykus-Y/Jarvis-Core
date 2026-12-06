@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import stat
 import subprocess
 from pathlib import Path
 
@@ -11,8 +14,11 @@ from .util import (
     child_environment,
     ensure_shared_dir,
     make_tree_group_writable,
-    safe_child_path,
+    secure_atomic_write,
+    secure_read_json,
+    secure_read_text,
     validate_branch,
+    validate_task_id,
 )
 
 
@@ -28,6 +34,8 @@ class WorktreeManager:
         branch: str | None,
         worktree_label: str | None,
         base_sha: str | None,
+        retry_worktree: str | None = None,
+        run_id: str | None = None,
     ) -> tuple[Path, str, str]:
         project_path = project_path.resolve()
         env = child_environment()
@@ -54,9 +62,19 @@ class WorktreeManager:
             raise WorktreeError("project must be the git repository root")
 
         branch_name = validate_branch(branch) if branch else f"jarvis/{task_id}"
-        worktree_path = safe_child_path(self.settings.resolved_worktrees_root, task_id)
-        if worktree_path.exists():
-            raise WorktreeError(f"worktree path already exists for task {task_id}")
+        # Do not resolve the task leaf: an existing symlink there is a conflict,
+        # not authorization to adopt its target.
+        task_id = validate_task_id(task_id)
+        if task_id in {".", ".."}:
+            raise WorktreeError("task ID cannot name a parent or current directory")
+        worktree_path = self.settings.resolved_worktrees_root.resolve() / task_id
+        if os.path.lexists(worktree_path):
+            if run_id is None or retry_worktree != str(worktree_path) or base_sha is None:
+                raise WorktreeError(f"worktree path already exists for task {task_id}")
+            self._verify_retry(project_path, worktree_path, branch_name, base_sha.lower(), run_id, env)
+            return worktree_path, branch_name, base_sha.lower()
+        if retry_worktree is not None:
+            raise WorktreeError("prepared worktree is missing; refusing to recreate it on retry")
         ensure_shared_dir(worktree_path.parent, self.settings.executor_group)
         branch_check = subprocess.run(
             [
@@ -103,6 +121,20 @@ class WorktreeManager:
             base_sha = base_result.stdout.strip().lower()
         if len(base_sha) not in {40, 64} or any(ch not in "0123456789abcdef" for ch in base_sha.lower()):
             raise WorktreeError("verified base commit SHA is missing or invalid")
+        base_sha = base_sha.lower()
+        try:
+            verified = subprocess.run(
+                ["git", "-C", str(project_path), "rev-parse", "--verify", f"{base_sha}^{{commit}}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorktreeError("verified base commit is not available in this repository") from exc
+        if verified != base_sha:
+            raise WorktreeError("verified base commit does not match the requested SHA")
         argv = [
             "git",
             "-c",
@@ -134,4 +166,87 @@ class WorktreeManager:
         if self.settings.worker_isolated:
             ensure_shared_dir(worktree_path, self.settings.executor_group)
             make_tree_group_writable(worktree_path, self.settings.executor_group)
+        if run_id is not None:
+            self._remember(project_path, worktree_path, branch_name, base_sha, run_id)
         return worktree_path, branch_name, base_sha
+
+    def _record_root(self) -> Path:
+        # Only the control services can access data_dir; the shared worker
+        # cannot manufacture ownership or replace an existing record.
+        return self.settings.data_dir / "agent-worktree-ownership"
+
+    @staticmethod
+    def _identity(path: Path) -> dict[str, object]:
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise WorktreeError("prepared worktree is not a real directory")
+        link = secure_read_text(path, path / ".git", allowed_uids={os.getuid()}, max_bytes=4096)
+        if link is None or not link.startswith("gitdir: "):
+            raise WorktreeError("prepared worktree lacks a trusted Git link")
+        return {"device": info.st_dev, "inode": info.st_ino, "git_link": link}
+
+    def _record(self, project_path: Path, path: Path, branch: str, base_sha: str, run_id: str) -> dict[str, object]:
+        return {
+            "run_id": run_id,
+            "project": str(project_path),
+            "path": str(path),
+            "branch": branch,
+            "base_sha": base_sha,
+            **self._identity(path),
+        }
+
+    def _remember(self, project_path: Path, path: Path, branch: str, base_sha: str, run_id: str) -> None:
+        root = self._record_root()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        record = self._record(project_path, path, branch, base_sha, run_id)
+        secure_atomic_write(root, root / f"{path.name}.json", json.dumps(record).encode(), mode=0o600)
+
+    def _verify_retry(
+        self, project_path: Path, path: Path, branch: str, base_sha: str, run_id: str, env: dict[str, str]
+    ) -> None:
+        root = self._record_root()
+        record = secure_read_json(root, root / f"{path.name}.json", allowed_uids={os.getuid()}, max_bytes=8192)
+        if record is None or record != self._record(project_path, path, branch, base_sha, run_id):
+            raise WorktreeError("existing worktree is not owned by this run")
+        try:
+            registered = subprocess.run(
+                ["git", "-C", str(project_path), "worktree", "list", "--porcelain", "-z"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            ).stdout
+            expected = {f"worktree {path}", f"HEAD {base_sha}", f"branch refs/heads/{branch}"}
+            if not any(set(entry.split("\0")) == expected for entry in registered.strip("\0").split("\0\0")):
+                raise WorktreeError("prepared worktree registration, branch or base commit changed")
+            status_env = {
+                **env,
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_1": "safe.directory",
+                "GIT_CONFIG_VALUE_1": str(path),
+                "GIT_OPTIONAL_LOCKS": "0",
+            }
+            status = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-C",
+                    str(path),
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                    "--ignore-submodules=none",
+                ],
+                env=status_env,
+                capture_output=True,
+                timeout=30,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorktreeError("could not validate the prepared worktree") from exc
+        if status.stdout:
+            raise WorktreeError("prepared worktree has local modifications")

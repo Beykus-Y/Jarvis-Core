@@ -111,6 +111,10 @@ stop the supervisor.
   project **name**, never a path.
 - Every task gets an isolated git worktree under `JARVIS_WORKTREES_ROOT`; the
   worktree and task directory are group-shared with `jarvis-worker` (2770).
+  A worker's explicit pre-spawn admission deferral can reuse only that same
+  run's control-recorded worktree, with matching Git registration, branch,
+  exact base commit and a clean checkout. Existing or modified worktrees are
+  not adopted, reset or removed, and unknown process outcomes are not retried.
 - The **worker service** is a system unit and joins the system-level
   `jarvisworkers.slice`; that slice owns the one shared 2 CPU / 2 GiB budget.
   A slice with the same name under `systemctl --user` is a different cgroup

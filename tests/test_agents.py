@@ -810,7 +810,8 @@ async def test_parallel_tasks_complete_without_event_loss(
     observed_memory = WorkerSliceMemory(300 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
     monkeypatch.setattr(worker_module, "read_worker_slice_memory", lambda: observed_memory)
     monkeypatch.setattr(signal, "signal", lambda *_args: None)
-    fake_opencode.set_control(text="PARALLEL OK", sleep_seconds=0.3)
+    release_file = tmp_path / "release-parallel"
+    fake_opencode.set_control(text="PARALLEL OK", release_file=str(release_file))
     worker = AgentWorker(
         WorkerConfig(
             worker_root=worker_root,
@@ -824,15 +825,56 @@ async def test_parallel_tasks_complete_without_event_loss(
     )
     monkeypatch.setattr(worker, "_usage_limits", lambda *_args: UsageLimitsObservation("fixture", "unavailable", None))
     monkeypatch.setattr(worker, "_export_session", lambda *_args: False)
+    real_headroom = worker._has_memory_headroom
+    deferred = threading.Event()
+
+    def defer_once(request):
+        if request["task_id"] == "parallel-first" and not deferred.is_set():
+            deferred.set()
+            return False
+        return real_headroom(request)
+
+    monkeypatch.setattr(worker, "_has_memory_headroom", defer_once)
     worker_thread = threading.Thread(target=worker.run, daemon=True)
     worker_thread.start()
     runtime = JarvisRuntime(cfg)
     await runtime.start()
     supervisor = AgentSupervisor(cfg)
+
+    async def no_git_sync_socket():
+        # This test uses verified local HEAD, not project-sync RPC.
+        return None
+
+    monkeypatch.setattr(supervisor, "_start_git_sync_server", no_git_sync_socket)
     supervisor_task = asyncio.create_task(supervisor.run())
     try:
-        first = runtime.agents.start(project="demo", model="opencode/test-model", prompt="first", timeout_seconds=5)
-        second = runtime.agents.start(project="demo", model="opencode/test-model", prompt="second", timeout_seconds=5)
+        project = cfg.resolved_projects_root / "demo"
+        base_sha = subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"], text=True).strip()
+        tasks = [
+            runtime.agents.start(
+                project="demo",
+                model="opencode/test-model",
+                prompt=task_id,
+                task_id=task_id,
+                expected_base_sha=base_sha,
+                timeout_seconds=10,
+            )
+            for task_id in ("parallel-first", "parallel-second")
+        ]
+        first, second = tasks
+        await wait_status(runtime.agents, first["task_id"], {"running"}, timeout=10)
+        await wait_status(runtime.agents, second["task_id"], {"running"}, timeout=10)
+        assert deferred.is_set()
+        rows = [runtime.agents.repository.get(task["task_id"]) for task in tasks]
+        assert all(row["status"] == "running" and row["attempts"] == 1 for row in rows)
+        worktrees = [Path(row["workdir"]) for row in rows]
+        assert len(set(worktrees)) == 2
+        for worktree in worktrees:
+            assert (
+                subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+                == base_sha
+            )
+        release_file.touch()
         await wait_status(runtime.agents, first["task_id"], {"completed"}, timeout=20)
         await wait_status(runtime.agents, second["task_id"], {"completed"}, timeout=20)
         for task in (first, second):
@@ -842,6 +884,7 @@ async def test_parallel_tasks_complete_without_event_loss(
             )
             assert count == 1
     finally:
+        release_file.touch()
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=20)
         await runtime.stop()
