@@ -748,7 +748,7 @@ async def main():
                         return {'present':True,'uid':path.stat().st_uid,**{key:value.get(key) for key in fields}}
                     except Exception as exc:
                         return {'present':True,'uid':path.stat().st_uid,'read_error':type(exc).__name__}
-                print(json.dumps({
+                diagnostic = json.dumps({
                     'acceptance_diagnostic':'task_timeout',
                     'task_status':{key:status.get(key) for key in ('status','attempts','started_at','stop_reason','result_available')},
                     'worker_runtime':worker_limits.get('worker_runtime',{}),
@@ -757,7 +757,8 @@ async def main():
                     'claimed':(task_root / 'claimed').exists(),
                     'started':(task_root / 'started.json').exists(),
                     'worker_status':record_state('status.json',('state','stop_reason')),
-                },sort_keys=True),flush=True)
+                },sort_keys=True)
+                print(diagnostic, file=sys.stderr, flush=True)
                 raise AssertionError('MCP task did not reach a terminal state within 20 seconds')
             await asyncio.sleep(0.1)
         assert status.get('status') == 'completed' and status.get('started_at') and status.get('attempts',0) >= 1, (
@@ -822,7 +823,7 @@ asyncio.run(main())
             fixture_evidence = next(
                 (
                     line.strip()[:1200]
-                    for line in result.stdout.splitlines()
+                    for line in result.stderr.splitlines()
                     if line.strip().startswith('{"acceptance_diagnostic":"task_timeout"')
                 ),
                 None,
