@@ -172,7 +172,9 @@ class AgentSupervisor:
                     continue
                 while len(self._active) < self.settings.agent_max_concurrency:
                     queued_id = self.repository.next_queued_id()
-                    if queued_id is None:
+                    if queued_id is None or queued_id in self._active:
+                        # The previous deferred handler still owns the claim
+                        # until its spool cleanup and reservation release end.
                         break
                     reservation_proof = None
                     if reservation_required(self.settings.agent_max_concurrency):
@@ -1182,8 +1184,20 @@ class AgentSupervisor:
                     branch=task.get("branch"),
                     worktree_label=task.get("worktree"),
                     base_sha=task.get("base_sha"),
+                    run_id=task["run_id"],
+                    retry_worktree=(
+                        task.get("workdir")
+                        if not task.get("started_at")
+                        and not task.get("started_event_emitted")
+                        and not task.get("artifact_dir")
+                        else None
+                    ),
                 )
-                self.repository.set_git_context(task_id, branch=actual_branch, base_sha=actual_base_sha)
+                # Persist the private worktree association before publishing
+                # launch.json: the worker may defer as soon as it sees the spec.
+                self.repository.set_git_context(
+                    task_id, branch=actual_branch, base_sha=actual_base_sha, workdir=str(workdir)
+                )
             except Exception as exc:  # noqa: BLE001
                 await self._finish_without_process(
                     task, status="failed", stop_reason="worktree_error", error=str(exc)[:1000]
@@ -1210,7 +1224,11 @@ class AgentSupervisor:
                 status = self._spool_json(status_path)
                 if status is not None:
                     if status.get("state") == "deferred":
-                        if self.repository.defer_reserved_start(task_id, task["run_id"]):
+                        if (
+                            status.get("stop_reason") in {"reservation_lost", "worker_memory_pressure"}
+                            and not started_path.exists()
+                            and self.repository.defer_reserved_start(task_id, task["run_id"])
+                        ):
                             for filename in (
                                 "launch.json",
                                 "claimed",

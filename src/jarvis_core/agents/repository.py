@@ -187,11 +187,13 @@ class AgentRepository:
             (session_id, task_id),
         )
 
-    def set_git_context(self, task_id: str, *, branch: str, base_sha: str, base_ref: str = "HEAD") -> None:
+    def set_git_context(
+        self, task_id: str, *, branch: str, base_sha: str, base_ref: str = "HEAD", workdir: str | None = None
+    ) -> None:
         self.db.execute(
-            "UPDATE agent_tasks SET branch=?, base_sha=?, base_ref=COALESCE(base_ref, ?) "
-            "WHERE id=? AND status='starting'",
-            (branch, base_sha, base_ref, task_id),
+            "UPDATE agent_tasks SET branch=?, base_sha=?, base_ref=COALESCE(base_ref, ?), "
+            "workdir=COALESCE(?, workdir) WHERE id=? AND status='starting'",
+            (branch, base_sha, base_ref, workdir, task_id),
         )
 
     def heartbeat(self, task_id: str, *, at: str | None = None) -> None:
