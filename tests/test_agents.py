@@ -818,7 +818,13 @@ async def test_parallel_tasks_complete_without_event_loss(
 
 @pytest.mark.asyncio
 async def test_maintenance_timeout_does_not_interrupt_running_agent_and_drains(agent_cfg, fake_opencode: FakeOpenCode):
-    fake_opencode.set_control(text="finish after drain", sleep_seconds=1.0)
+    started_file = fake_opencode.root / "maintenance-fake-started"
+    release_file = fake_opencode.root / "maintenance-fake-release"
+    fake_opencode.set_control(
+        text="finish after drain",
+        started_file=str(started_file),
+        release_file=str(release_file),
+    )
     runtime = JarvisRuntime(agent_cfg)
     await runtime.start()
     supervisor = AgentSupervisor(agent_cfg)
@@ -828,16 +834,19 @@ async def test_maintenance_timeout_does_not_interrupt_running_agent_and_drains(a
             project="demo", model="opencode/test-model", prompt="finish without interruption", timeout_seconds=30
         )
         await wait_status(runtime.agents, task["task_id"], {"running"})
+        await wait_for(started_file.is_file)
         timed_out = await runtime.begin_maintenance(0.02)
         assert timed_out["mode"] == "draining"
         assert timed_out["state"] == "drain_timeout"
         assert runtime.agents.status(task["task_id"])["status"] in {"starting", "running"}
 
+        release_file.touch()
         await wait_status(runtime.agents, task["task_id"], {"completed"}, timeout=20)
         completed = await runtime.begin_maintenance(5)
         assert completed["mode"] == "health_only"
         assert completed["active_tasks"] == 0
     finally:
+        release_file.touch()
         supervisor._stop.set()
         await asyncio.gather(supervisor_task, return_exceptions=True)
         await runtime.stop()

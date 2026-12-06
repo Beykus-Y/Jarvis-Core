@@ -351,12 +351,19 @@ if len(sys.argv) > 1 and sys.argv[1] == "run":
         capture_path.with_suffix(".probe").write_text(str(result.returncode))
     sid = control.get("session_id", "ses_fake_test")
     print(json.dumps({"type": "step_start", "sessionID": sid, "part": {"type": "step-start"}}), flush=True)
+    if control.get("started_file"):
+        Path(control["started_file"]).write_text("started", encoding="utf-8")
     if control.get("child"):
         child = subprocess.Popen(["sleep", "60"])
         Path.cwd().joinpath(".fake-child.pid").write_text(str(child.pid))
     delay = float(control.get("sleep_seconds", 0))
     if delay:
         time.sleep(delay)
+    if control.get("release_file"):
+        release_file = Path(control["release_file"])
+        deadline = time.monotonic() + 60
+        while not release_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
     text = control.get("text", "FAKE_RESULT")
     print(json.dumps({"type": "text", "sessionID": sid, "part": {"type": "text", "text": text}}), flush=True)
     print(json.dumps({
