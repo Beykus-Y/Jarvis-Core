@@ -108,6 +108,7 @@ class AgentWorker:
         self._worker_epoch = "epoch_" + secrets.token_urlsafe(32)
         self._active_reservations: dict[str, tuple[int, int]] = {}
         self._identity_updated = 0.0
+        self._identity_attempted = 0.0
         self._control_uid: int | None = None
         self._governor = ResourceGovernor(
             cpu_limit=config.cpu_limit,
@@ -130,12 +131,20 @@ class AgentWorker:
             if reservation_required(self.config.max_concurrency):
                 self._control_uid = self.worker_root.stat().st_uid
                 self._write_worker_identity()
+            else:
+                # A single-slot worker has no reservation handshake, but its
+                # independently observed identity is still needed for readiness.
+                # Keep legacy execution available when the optional heartbeat
+                # file cannot be published; readiness then remains unknown.
+                self._refresh_worker_identity(best_effort=True)
             for lane in lanes:
                 lane.start()
             while not self._stop.is_set():
                 if reservation_required(self.config.max_concurrency):
                     self._refresh_worker_identity()
                     self._service_reservations()
+                else:
+                    self._refresh_worker_identity(best_effort=True)
                 tasks = sorted(self.tasks_root.iterdir()) if self.tasks_root.exists() else []
                 worked = False
                 for directory in tasks:
@@ -195,7 +204,13 @@ class AgentWorker:
                 # lock owner. The next service process will reap any claim without status.
                 os._exit(1)  # noqa: PLR1722 - last-resort bounded shutdown
             self._mark_pending_on_shutdown()
-            self._remove_worker_identity()
+            if self._identity_updated:
+                try:
+                    self._remove_worker_identity()
+                except OSError:
+                    if reservation_required(self.config.max_concurrency):
+                        raise
+                    logger.warning("Could not remove optional single-slot worker identity on shutdown")
             self._release_lock()
             logger.info("Agent worker stopped")
         return 0
@@ -219,10 +234,19 @@ class AgentWorker:
                 mode=0o660,
             )
         self._identity_updated = time.monotonic()
+        self._identity_attempted = self._identity_updated
 
-    def _refresh_worker_identity(self) -> None:
-        if time.monotonic() - self._identity_updated >= max(1, self.config.heartbeat_seconds):
+    def _refresh_worker_identity(self, *, best_effort: bool = False) -> None:
+        now = time.monotonic()
+        if now - self._identity_attempted < max(1, self.config.heartbeat_seconds):
+            return
+        self._identity_attempted = now
+        try:
             self._write_worker_identity()
+        except OSError:
+            if not best_effort:
+                raise
+            logger.warning("Could not publish optional single-slot worker identity; worker remains active")
 
     def _remove_worker_identity(self) -> None:
         path = self.worker_root / "worker-identity.json"
