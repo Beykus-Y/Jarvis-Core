@@ -104,6 +104,23 @@ async def _report(client: Client, task_id: str, run_id: str | None = None) -> di
     return (await client.call_tool("get_task_event_delivery", arguments)).structured_content
 
 
+async def _wait_for_sent_report(client: Client, task_id: str, *, timeout: float = 10.0) -> dict:
+    deadline = asyncio.get_running_loop().time() + timeout
+    latest = None
+    while asyncio.get_running_loop().time() < deadline:
+        latest = await _report(client, task_id)
+        if (
+            latest["event_found"]
+            and latest["deliveries"]
+            and all(delivery["status"] == "sent" for delivery in latest["deliveries"])
+        ):
+            return latest
+        if latest["status"] == "abandoned":
+            raise AssertionError(f"Event delivery was abandoned: {latest}")
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"Event delivery did not reach sent state: {latest}")
+
+
 @pytest.mark.asyncio
 async def test_report_filters_by_task_id_and_shows_missing_delivery(server):
     receiver = CallbackReceiver()
@@ -409,13 +426,12 @@ async def test_report_does_not_emit_duplicate_event(server, callback_receiver: C
         assert response.status_code == 200
     async with Client(server.url) as client:
         task = (await client.call_tool("register_test_task", {"delay_seconds": 0.1})).structured_content
-        await wait_for(lambda: callback_receiver.events or None, timeout=10)
-        first = await _report(client, task["task_id"])
+        first = await _wait_for_sent_report(client, task["task_id"])
         await server.application.runtime.tasks.complete_test_task(task["task_id"])
-        await asyncio.sleep(0.1)
         second = await _report(client, task["task_id"])
 
     assert first["event"]["event_id"] == second["event"]["event_id"]
+    assert len(first["deliveries"]) == len(second["deliveries"]) == 1
     assert first["deliveries"][0]["status"] == "sent"
     assert second["deliveries"][0]["status"] == "sent"
     assert len(callback_receiver.events) == 1
