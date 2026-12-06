@@ -761,7 +761,7 @@ asyncio.run(main())
                 None,
             )
             if safe_line is not None:
-                diagnostic = safe_line[:160]
+                diagnostic = safe_line[:600]
             else:
                 exception_type = next(
                     (
