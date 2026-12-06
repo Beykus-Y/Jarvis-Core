@@ -6,8 +6,10 @@ import fcntl
 import json
 import logging
 import os
+import queue
 import signal
 import subprocess
+import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -47,6 +49,13 @@ class WorkerConfig:
     session_export_timeout_seconds: int = 20
     cpu_limit: int = 2
     memory_limit_mb: int = 2048
+    max_concurrency: int = 1
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.max_concurrency <= 3:
+            raise ValueError("agent_max_concurrency must be between 1 and 3")
+        if not 0 <= self.cancel_grace_seconds <= 20:
+            raise ValueError("worker cancel grace must be between 0 and 20 seconds")
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
@@ -63,6 +72,7 @@ class WorkerConfig:
             session_export_timeout_seconds=int(os.environ.get("JARVIS_WORKER_SESSION_EXPORT_TIMEOUT_SECONDS", 20)),
             cpu_limit=int(os.environ.get("JARVIS_WORKER_CPU_LIMIT", 2)),
             memory_limit_mb=int(os.environ.get("JARVIS_WORKER_MEMORY_LIMIT_MB", 2048)),
+            max_concurrency=int(os.environ.get("JARVIS_AGENT_MAX_CONCURRENCY", 1)),
         )
 
 
@@ -71,8 +81,15 @@ class AgentWorker:
         self.config = config
         self.worker_root = config.worker_root
         self.tasks_root = self.worker_root / "tasks"
-        self._stop = False
+        self._stop = threading.Event()
         self._lock_handle = None
+        self._inflight: set[Path] = set()
+        self._inflight_lock = threading.Lock()
+        self._lane_changed = threading.Event()
+        # The coordinator bounds queued+running items with _inflight before enqueueing.
+        self._lane_queue: queue.Queue[tuple[Path, Path] | None] = queue.Queue()
+        self._active_processes: dict[str, int] = {}
+        self._active_processes_lock = threading.Lock()
         self._governor = ResourceGovernor(
             cpu_limit=config.cpu_limit,
             memory_limit_mb=config.memory_limit_mb,
@@ -86,12 +103,18 @@ class AgentWorker:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, self._on_signal)
         logger.info("Agent worker started under UID %s", os.getuid())
+        lanes = [
+            threading.Thread(target=self._run_lane, name=f"jarvis-worker-lane-{index + 1}", daemon=True)
+            for index in range(self.config.max_concurrency)
+        ]
         try:
-            while not self._stop:
+            for lane in lanes:
+                lane.start()
+            while not self._stop.is_set():
                 tasks = sorted(self.tasks_root.iterdir()) if self.tasks_root.exists() else []
                 worked = False
                 for directory in tasks:
-                    if self._stop:
+                    if self._stop.is_set():
                         break
                     if not directory.is_dir():
                         continue
@@ -100,18 +123,102 @@ class AgentWorker:
                         continue
                     if (directory / "status.json").exists():
                         continue
-                    if self._run_spec(spec_path, directory):
+                    with self._inflight_lock:
+                        if directory in self._inflight:
+                            continue
+                        claim_exists = (directory / "claimed").exists()
+                        capacity_available = len(self._inflight) < self.config.max_concurrency
+                        if capacity_available and not claim_exists:
+                            self._inflight.add(directory)
+                    if claim_exists:
+                        # A claim not owned by this coordinator is from an earlier worker
+                        # process. Reap it only after the active-lane check above.
+                        self._reap_claimed(directory)
                         worked = True
-                        break
+                    elif capacity_available:
+                        self._lane_queue.put_nowait((spec_path, directory))
+                        worked = True
                 if not worked:
-                    time.sleep(self.config.poll_seconds)
+                    self._lane_changed.wait(self.config.poll_seconds)
+                    self._lane_changed.clear()
         finally:
+            self._stop.set()
+            # Queued specs are claimed and finalized as interrupted before the worker
+            # releases its lock, so a restart cannot launch a stale request.
+            for _ in lanes:
+                self._lane_queue.put(None)
+            join_timeout = 25.0
+            deadline = time.monotonic() + join_timeout
+            for lane in lanes:
+                lane.join(timeout=max(0.0, deadline - time.monotonic()))
+            alive = [lane for lane in lanes if lane.is_alive()]
+            if alive:
+                logger.error("Worker lanes exceeded shutdown bound; killing active child groups")
+                self._kill_active_process_groups()
+                for lane in alive:
+                    lane.join(timeout=2.0)
+            alive = [lane for lane in lanes if lane.is_alive()]
+            if alive:
+                logger.critical("Worker lane did not stop after child kill; exiting for spool recovery")
+                # Daemon lane threads are intentionally not allowed to outlive the worker
+                # lock owner. The next service process will reap any claim without status.
+                os._exit(1)  # noqa: PLR1722 - last-resort bounded shutdown
+            self._mark_pending_on_shutdown()
             self._release_lock()
             logger.info("Agent worker stopped")
         return 0
 
     def _on_signal(self, _signum, _frame) -> None:
-        self._stop = True
+        self._stop.set()
+
+    def _run_lane(self) -> None:
+        while True:
+            item = self._lane_queue.get()
+            if item is None:
+                self._lane_queue.task_done()
+                return
+            spec_path, directory = item
+            try:
+                self._run_spec(spec_path, directory)
+            except Exception as exc:  # noqa: BLE001 - persist an isolated lane failure
+                logger.exception("Worker lane failed for %s", directory.name)
+                with suppress(Exception):
+                    self._write_status(
+                        directory,
+                        {
+                            "state": "failed",
+                            "stop_reason": "worker_lane_error",
+                            "exit_code": None,
+                            "started_at": None,
+                            "finished_at": _now(),
+                            "error": str(exc)[:1000],
+                        },
+                    )
+            finally:
+                with self._inflight_lock:
+                    self._inflight.discard(directory)
+                self._lane_queue.task_done()
+                self._lane_changed.set()
+
+    def _kill_active_process_groups(self) -> None:
+        with self._active_processes_lock:
+            pgids = tuple(self._active_processes.values())
+        for pgid in pgids:
+            self._governor.terminate_group(pgid, signal.SIGKILL)
+
+    def _mark_pending_on_shutdown(self) -> None:
+        tasks = sorted(self.tasks_root.iterdir()) if self.tasks_root.exists() else []
+        for directory in tasks:
+            spec_path = directory / "launch.json"
+            if not directory.is_dir() or not spec_path.exists() or (directory / "status.json").exists():
+                continue
+            try:
+                if (directory / "claimed").exists():
+                    self._reap_claimed(directory)
+                else:
+                    self._write_stopped_before_start(directory, "worker_shutdown")
+            except Exception:
+                logger.exception("Could not finalize pending task during shutdown: %s", directory.name)
 
     def _acquire_lock(self) -> bool:
         path = self.worker_root / "worker.lock"
@@ -142,27 +249,7 @@ class AgentWorker:
             fd = os.open(claimed, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
             os.close(fd)
         except FileExistsError:
-            status_path = directory / "status.json"
-            if not status_path.exists():
-                self._write_status(
-                    directory,
-                    {
-                        "state": "interrupted",
-                        "stop_reason": "worker_restart",
-                        "exit_code": None,
-                        "started_at": None,
-                        "finished_at": _now(),
-                        "duration_ms": None,
-                        "active_seconds": None,
-                        "session_id": None,
-                        "summary": "worker restarted after claim without a final status",
-                        "usage": {},
-                        "resource_usage": {},
-                        "error": "worker_restart",
-                    },
-                )
-                return True
-            return False
+            return self._reap_claimed(directory)
         spec = read_json(spec_path, root=self.worker_root, allowed_uids=None, max_bytes=256 * 1024)
         if spec is None:
             self._write_status(directory, {"state": "failed", "stop_reason": "invalid_spec", "exit_code": None})
@@ -173,6 +260,29 @@ class AgentWorker:
             self._write_status(directory, {"state": "failed", "stop_reason": "invalid_spec", "error": str(exc)})
             return True
         return self._execute(spec, directory)
+
+    def _reap_claimed(self, directory: Path) -> bool:
+        status_path = directory / "status.json"
+        if status_path.exists():
+            return False
+        self._write_status(
+            directory,
+            {
+                "state": "interrupted",
+                "stop_reason": "worker_restart",
+                "exit_code": None,
+                "started_at": None,
+                "finished_at": _now(),
+                "duration_ms": None,
+                "active_seconds": None,
+                "session_id": None,
+                "summary": "worker restarted after claim without a final status",
+                "usage": {},
+                "resource_usage": {},
+                "error": "worker_restart",
+            },
+        )
+        return True
 
     def _execute(self, spec: dict[str, Any], directory: Path) -> bool:
         started_at: str | None = None
@@ -209,6 +319,10 @@ class AgentWorker:
             status="not_measured",
         )
         try:
+            cancel_reason = _read_cancel(self.worker_root, cancel_path)
+            if self._stop.is_set() or cancel_reason:
+                self._write_stopped_before_start(directory, cancel_reason or "worker_shutdown")
+                return True
             for path in (stdout_path, stderr_path):
                 path.touch(mode=0o660, exist_ok=True)
             stdout_handle = open(stdout_path, "wb")  # noqa: SIM115 - closed in finally
@@ -225,6 +339,10 @@ class AgentWorker:
                 measured_at=limits_before_observation.measured_at,
                 status=limits_before_observation.status,
             )
+            cancel_reason = _read_cancel(self.worker_root, cancel_path)
+            if self._stop.is_set() or cancel_reason:
+                self._write_stopped_before_start(directory, cancel_reason or "worker_shutdown")
+                return True
             process = subprocess.Popen(
                 spec["argv"],
                 cwd=str(workdir),
@@ -241,6 +359,8 @@ class AgentWorker:
             pgid = process.pid
             with suppress(OSError):
                 pgid = os.getpgid(process.pid)
+            with self._active_processes_lock:
+                self._active_processes[str(directory)] = pgid
             self._governor.apply_affinity(process.pid)
             atomic_write_json(
                 started_path,
@@ -261,7 +381,7 @@ class AgentWorker:
             last_metrics = 0.0
             last_session = ""
             while True:
-                if self._stop:
+                if self._stop.is_set():
                     reason = "worker_shutdown"
                     break
                 cancel_reason = _read_cancel(self.worker_root, cancel_path)
@@ -335,7 +455,11 @@ class AgentWorker:
             export_info = None
             if export_ok:
                 export_info = OpenCodeAdapter.session_export_info(session_export_path)
-            limits_after_observation = self._usage_limits(spec["argv"][0], workdir, directory)
+            limits_after_observation = (
+                UsageLimitsObservation(_now(), "worker_shutdown", None)
+                if self._stop.is_set() or reason == "worker_shutdown"
+                else self._usage_limits(spec["argv"][0], workdir, directory)
+            )
             limits_after = limits_after_observation.data
             quota_after = snapshot_from_limits(
                 limits_after,
@@ -418,11 +542,42 @@ class AgentWorker:
             )
             logger.exception("Agent worker failed for %s", spec.get("task_id"))
         finally:
+            if process is not None:
+                with self._active_processes_lock:
+                    self._active_processes.pop(str(directory), None)
             if stdout_handle is not None:
                 stdout_handle.close()
             if stderr_handle is not None:
                 stderr_handle.close()
         return True
+
+    def _write_stopped_before_start(self, directory: Path, reason: str) -> None:
+        state = {
+            "cancelled": "cancelled",
+            "worker_shutdown": "interrupted",
+            "timeout": "failed",
+            "memory_limit": "failed",
+        }.get(reason, "cancelled")
+        self._write_status(
+            directory,
+            {
+                "state": state,
+                "stop_reason": reason,
+                "exit_code": None,
+                "started_at": None,
+                "finished_at": _now(),
+                "duration_ms": 0,
+                "active_seconds": 0.0,
+                "session_id": None,
+                "summary": f"task stopped before provider process start: {reason}",
+                "usage": {},
+                "resource_usage": {},
+                "error": reason,
+                "worker_pid": os.getpid(),
+                "child_pid": None,
+                "child_pgid": None,
+            },
+        )
 
     def _task_child_environment(self, workdir: Path, tmpdir: Path) -> dict[str, str]:
         """Trust only this validated task worktree for Git subprocesses."""
