@@ -678,31 +678,34 @@ async def main():
                 await asyncio.sleep(0.1)
         assert metadata.status_code == 200, f'oauth metadata HTTP {metadata.status_code}'
         redirect_uri = 'http://127.0.0.1:49152/acceptance'
-        registration = await http.post(base + '/register', json={
-            'client_name':'disposable installed-release acceptance',
-            'redirect_uris':[redirect_uri], 'token_endpoint_auth_method':'none',
-            'grant_types':['authorization_code','refresh_token'],
-            'response_types':['code'], 'scope':'jarvis.read jarvis.write jarvis.maintenance'})
-        assert registration.status_code == 201, f'register HTTP {registration.status_code}'
-        client = registration.json()['client_id']
-        verifier = secrets.token_urlsafe(48)
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
-        auth = await http.get(base + '/authorize', params={
-            'response_type':'code','client_id':client,'redirect_uri':redirect_uri,
-            'code_challenge':challenge,'code_challenge_method':'S256','state':'fixture',
-            'scope':'jarvis.read jarvis.write jarvis.maintenance','resource':resource})
-        assert auth.status_code == 302, f'authorize HTTP {auth.status_code}'
-        login_page = await http.get(auth.headers['location'])
-        assert login_page.status_code == 200, f'login page HTTP {login_page.status_code}'
-        request_id = parse_qs(urlsplit(auth.headers['location']).query)['request_id'][0]
-        login = await http.post(base + '/oauth/login', data={'request_id':request_id,'password':password})
-        assert login.status_code == 303, f'login HTTP {login.status_code}'
-        code = parse_qs(urlsplit(login.headers['location']).query)['code'][0]
-        token_response = await http.post(base + '/token', data={
-            'grant_type':'authorization_code','code':code,'redirect_uri':redirect_uri,
-            'client_id':client,'code_verifier':verifier})
-        assert token_response.status_code == 200, f'token HTTP {token_response.status_code}'
-        token = token_response.json()['access_token']
+        async def authorize(scope, suffix):
+            registration = await http.post(base + '/register', json={
+                'client_name':'disposable installed-release acceptance ' + suffix,
+                'redirect_uris':[redirect_uri], 'token_endpoint_auth_method':'none',
+                'grant_types':['authorization_code','refresh_token'],
+                'response_types':['code'], 'scope':scope})
+            assert registration.status_code == 201, f'register HTTP {registration.status_code} for {suffix}'
+            client = registration.json()['client_id']
+            verifier = secrets.token_urlsafe(48)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+            auth = await http.get(base + '/authorize', params={
+                'response_type':'code','client_id':client,'redirect_uri':redirect_uri,
+                'code_challenge':challenge,'code_challenge_method':'S256','state':'fixture',
+                'scope':scope,'resource':resource})
+            assert auth.status_code == 302, f'authorize HTTP {auth.status_code} for {suffix}'
+            login_page = await http.get(auth.headers['location'])
+            assert login_page.status_code == 200, f'login page HTTP {login_page.status_code} for {suffix}'
+            request_id = parse_qs(urlsplit(auth.headers['location']).query)['request_id'][0]
+            login = await http.post(base + '/oauth/login', data={'request_id':request_id,'password':password})
+            assert login.status_code == 303, f'login HTTP {login.status_code} for {suffix}'
+            code = parse_qs(urlsplit(login.headers['location']).query)['code'][0]
+            token_response = await http.post(base + '/token', data={
+                'grant_type':'authorization_code','code':code,'redirect_uri':redirect_uri,
+                'client_id':client,'code_verifier':verifier})
+            assert token_response.status_code == 200, f'token HTTP {token_response.status_code} for {suffix}'
+            return token_response.json()['access_token']
+
+        token = await authorize('jarvis.read jarvis.write','task')
         async def call_tool(name, arguments, call_id):
             response = await http.post(resource, headers={
                 'Accept':'application/json, text/event-stream','Content-Type':'application/json',
@@ -746,6 +749,7 @@ async def main():
             ).fetchall()
         assert {row[0] for row in rows} == {'task.started','task.completed'}, 'native task events were not both recorded'
         print('installed-runtime-mcp-task=completed task.started=recorded task.completed=recorded')
+        token = await authorize('jarvis.read jarvis.maintenance','maintenance')
         fence = await call_tool('begin_maintenance',{'timeout_seconds':5},4)
         assert fence.get('mode') == 'health_only', 'fixture did not enter health-only maintenance'
         stopped = await asyncio.create_subprocess_exec('/usr/bin/systemctl','stop','jarvis-core-worker.service')
