@@ -657,7 +657,7 @@ def _probe_mcp(app_release: Path) -> None:
     os.close(probe_fd)
     probe = Path(probe_name)
     probe.write_text(
-        """import asyncio, base64, hashlib, json, os, secrets, time
+        """import asyncio, base64, hashlib, json, os, secrets, sys, time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 import httpx2
