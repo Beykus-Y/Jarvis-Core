@@ -106,6 +106,8 @@ def renew_reservation_request(
     timestamp = now or utcnow()
     if timestamp.tzinfo is None or timestamp.utcoffset() is None:
         raise ValueError("reservation clock must be timezone-aware")
+    if _expired(request["expires_at"], now=timestamp):
+        raise ValueError("cannot renew an expired reservation")
     updated = dict(request)
     updated["created_at"] = isoformat(timestamp)
     updated["expires_at"] = isoformat(timestamp + timedelta(seconds=ttl_seconds))
@@ -295,6 +297,11 @@ def _valid_ack(value: dict[str, Any]) -> bool:
     ):
         return False
     if not _valid_ttl_stamp(value.get("observed_at")):
+        return False
+    created_at = parse_iso(value["created_at"])
+    expires_at = parse_iso(value["expires_at"])
+    observed_at = parse_iso(value["observed_at"])
+    if observed_at < created_at or observed_at > expires_at or observed_at > utcnow() + timedelta(seconds=5):
         return False
     current = value.get("memory_current_bytes")
     maximum = value.get("memory_max_bytes")
