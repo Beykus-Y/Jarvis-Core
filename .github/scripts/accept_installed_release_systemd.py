@@ -679,7 +679,12 @@ async def main():
         assert await restart == 0, 'fixture could not restart worker unit'
         worker = limits.get('worker_runtime',{})
         assert limits.get('resource_limits',{}).get('max_concurrency') == 2, 'control slot count did not match fixture'
-        assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2, 'single MCP limits call did not return ready worker slots'
+        assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2, (
+            'single MCP limits call returned worker status='
+            + repr(worker.get('status'))
+            + ' slots='
+            + repr(worker.get('max_concurrency'))
+        )
         assert 1.5 <= elapsed < 12, f'one limits call did not wait within the bounded client budget: {elapsed:.2f}s'
         resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
         assert resumed.get('mode') == 'normal', 'fixture could not resume after health-only probe'
