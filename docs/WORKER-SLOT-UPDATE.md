@@ -30,15 +30,12 @@ Any missing or mismatched evidence triggers the existing
 rollback, including restoration of both EnvironmentFiles before restart and
 maintenance resume. CPU and memory budgets are not modified.
 
-**Runtime integration prerequisite (#42):** the current DEV `get_agent_limits`
-does not report the worker process's live configured concurrency. Therefore a
-slot-change request against that runtime intentionally fails closed and rolls
-back; a configured EnvironmentFile value or `systemd is-active` is not proof of
-the running worker's limit. #42 must add a truthful worker runtime report with
-the exact shape above, sourced from the running isolated worker (unknown or
-stale status must not count as ready), and extend its disposable systemd
-acceptance to change and verify both EnvironmentFiles across restart and
-rollback. Before applying a requested change, the updater also requires both
+**Runtime integration (#42):** DEV now reports the isolated worker's live
+configured concurrency through `get_agent_limits`; unknown, stale, or mismatched
+worker identity does not count as ready. The updater integration test drives
+the real MCP-facing limits service after a simulated restart, accepts a
+matching report, then verifies a mismatch triggers rollback and restores both
+EnvironmentFiles. Before applying a requested change, the updater also requires both
 existing files to agree (an omitted key means the code default of 1) and saves
 both private backups plus the previous-release marker durably before replacing
 either file. The shared cgroup remains unchanged; start at 1 and only choose 2 or
