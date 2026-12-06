@@ -79,6 +79,16 @@ def read_json(path: Path) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def pid_is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def check_limits(control_group: str, pids: list[int]) -> None:
     if not control_group.startswith("/system.slice/jarvisworkers.slice/"):
         raise RuntimeError("worker service is outside the shared system worker slice")
@@ -202,7 +212,7 @@ def main() -> int:
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         Path(env["HOME"]).mkdir(mode=0o700)
-        args = ["systemd-run", "--quiet", f"--unit={unit.removesuffix('.service')}", f"--slice={SLICE_NAME}", "--property=Type=simple", "--property=KillMode=control-group", "--property=Restart=no"]
+        args = ["systemd-run", "--quiet", "--collect", f"--unit={unit.removesuffix('.service')}", f"--slice={SLICE_NAME}", "--property=Type=simple", "--property=KillMode=control-group", "--property=Restart=no"]
         args.extend(f"--setenv={key}={value}" for key, value in env.items())
         args.extend([sys.executable, "-m", "jarvis_core.cli", "agent-worker", "--worker-root", str(root)])
         if command(["systemctl", "show", "--property=LoadState", "--value", unit], check=False) == "loaded":
@@ -230,6 +240,8 @@ def main() -> int:
         if not all((active_dir / task_id).is_file() for task_id in survivors):
             raise RuntimeError("cancelling one task stopped a neighboring task")
         survivor_pids = [int((active_dir / task_id).read_text(encoding="ascii")) for task_id in survivors]
+        if not all(pid_is_running(pid) for pid in survivor_pids):
+            raise RuntimeError("a neighboring fake OpenCode process exited during cancellation")
         check_limits(control_group, survivor_pids)
 
         for task_id in survivors:
