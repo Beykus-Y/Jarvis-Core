@@ -74,8 +74,11 @@ def reservation_guard(root: Path):
         raise OSError(errno.EINVAL, "unsafe worker root")
     lock_dir = root / ".reservation-lock"
     try:
-        os.mkdir(lock_dir, 0o2750)
-        os.chown(lock_dir, -1, root_info.st_gid)
+        # The worker spool is provisioned as a setgid directory, so the kernel
+        # inherits its trusted group for this child. Do not request SGID or
+        # change ownership here: installed worker units run with
+        # RestrictSUIDSGID, where those operations can fail with EPERM.
+        os.mkdir(lock_dir, 0o750)
     except FileExistsError:
         pass
     info = lock_dir.lstat()
@@ -89,7 +92,7 @@ def reservation_guard(root: Path):
     lock_path = lock_dir / "lock"
     try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o660)
-        os.fchown(fd, -1, root_info.st_gid)
+        # The setgid lock directory gives the file its trusted group too.
         os.fchmod(fd, 0o660)
     except FileExistsError:
         fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
