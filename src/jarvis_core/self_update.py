@@ -441,7 +441,9 @@ class SelfUpdateManager:
             "webhook_event": UPDATE_EVENT_NAME,
         }
 
-    def create_update_request(self, target: str = "latest") -> dict[str, Any]:
+    def create_update_request(self, target: str = "latest", worker_slots: int | None = None) -> dict[str, Any]:
+        if worker_slots is not None and (type(worker_slots) is not int or worker_slots not in {1, 2, 3}):
+            raise SelfUpdateError("worker_slots must be an integer from 1 through 3")
         self._ensure_dirs()
         self._cleanup_expired_pending()
         if len(list(self.pending_dir.glob("*.json"))) >= MAX_PENDING_REQUESTS:
@@ -455,7 +457,7 @@ class SelfUpdateManager:
         expires_at = iso_in(PENDING_TTL_SECONDS)
 
         pending_record = {
-            "schema_version": 1,
+            "schema_version": 2 if worker_slots is not None else 1,
             "update_id": update_id,
             "repository": GITHUB_REPOSITORY,
             "release_tag": candidate.tag,
@@ -470,12 +472,14 @@ class SelfUpdateManager:
             "created_at": isoformat(now),
             "expires_at": expires_at,
         }
+        if worker_slots is not None:
+            pending_record["worker_slots"] = worker_slots
         self._atomic_write_json(self.pending_dir / f"{update_id}.json", pending_record)
 
         base = self.settings.public_base_url.rstrip("/")
         query = urlencode({"id": update_id, "token": confirm_token})
         confirm_url = f"{base}/oauth/update-confirm?{query}"
-        return {
+        response = {
             "update_id": update_id,
             "status": "pending_owner_confirmation",
             "repository": GITHUB_REPOSITORY,
@@ -491,6 +495,13 @@ class SelfUpdateManager:
                 "the independent updater will apply the update without SSH and emit an update.terminal webhook."
             ),
         }
+        if worker_slots is not None:
+            response["worker_slots"] = worker_slots
+            response["instructions"] += (
+                f" Requested worker slots: {worker_slots}; this setting is applied only if the installed "
+                "runtime reports matching control and worker limits after restart."
+            )
+        return response
 
     def load_pending(self, update_id: str, confirm_token: str) -> dict[str, Any] | None:
         if not UPDATE_ID_RE.fullmatch(update_id) or not confirm_token:
@@ -523,9 +534,16 @@ class SelfUpdateManager:
         record = self.load_pending(update_id, confirm_token)
         if record is None:
             raise SelfUpdateError("Update confirmation link is invalid or expired")
+        expected_schema = 2 if "worker_slots" in record else 1
+        if type(record.get("schema_version")) is not int or record.get("schema_version") != expected_schema:
+            raise SelfUpdateError("Pending update request schema is invalid")
+        if "worker_slots" in record and (
+            type(record["worker_slots"]) is not int or record["worker_slots"] not in {1, 2, 3}
+        ):
+            raise SelfUpdateError("Pending worker slot selection is invalid")
 
         approved_payload = {
-            "schema_version": 1,
+            "schema_version": record["schema_version"],
             "update_id": record["update_id"],
             "repository": record["repository"],
             "release_tag": record["release_tag"],
@@ -537,6 +555,8 @@ class SelfUpdateManager:
             "approved_at": isoformat(utcnow()),
             "expires_at": record["expires_at"],
         }
+        if "worker_slots" in record:
+            approved_payload["worker_slots"] = record["worker_slots"]
         self._ensure_dirs()
         self._atomic_write_json(self.requests_dir / f"{update_id}.json", approved_payload)
         (self.pending_dir / f"{update_id}.json").unlink(missing_ok=True)
@@ -661,7 +681,12 @@ def _render_confirm_page(
             f"<dt>Commit</dt><dd><code>{html.escape(str(record['commit']))}</code></dd>"
             f"<dt>Bundle</dt><dd><code>{html.escape(str(record['asset_name']))}</code></dd>"
             f"<dt>SHA-256</dt><dd><code>{html.escape(str(record['asset_sha256']))}</code></dd>"
-            f"<dt>Expires</dt><dd>{html.escape(str(record['expires_at']))}</dd>"
+            + (
+                f"<dt>Worker slots</dt><dd>{html.escape(str(record['worker_slots']))}</dd>"
+                if "worker_slots" in record
+                else ""
+            )
+            + f"<dt>Expires</dt><dd>{html.escape(str(record['expires_at']))}</dd>"
             "</dl>"
             "<form method='post' action='/oauth/update-confirm'>"
             f"<input type='hidden' name='id' value='{html.escape(str(record['update_id']))}'>"

@@ -248,7 +248,8 @@ def parse_sha256sums(text: str) -> dict[str, str]:
 def validate_request_record(data: Any) -> dict[str, Any]:
     if not isinstance(data, Mapping):
         raise AutoUpdateError("Update request must be a JSON object")
-    if data.get("schema_version") != 1:
+    schema_version = data.get("schema_version")
+    if type(schema_version) is not int or schema_version not in {1, 2}:
         raise AutoUpdateError("Unsupported update request schema_version")
     if data.get("repository") != REPOSITORY:
         raise AutoUpdateError("Update request repository mismatch")
@@ -269,6 +270,11 @@ def validate_request_record(data: Any) -> dict[str, Any]:
         raise AutoUpdateError(f"Unexpected asset_name: {asset_name}")
     if not SHA256_RE.fullmatch(asset_sha256):
         raise AutoUpdateError("Invalid asset_sha256")
+    worker_slots = data.get("worker_slots")
+    if (schema_version == 1 and "worker_slots" in data) or (schema_version == 2 and "worker_slots" not in data):
+        raise AutoUpdateError("Update request schema_version does not match worker_slots")
+    if schema_version == 2 and (type(worker_slots) is not int or worker_slots not in {1, 2, 3}):
+        raise AutoUpdateError("worker_slots must be an integer from 1 through 3")
     if _parse_iso(expires_at) <= datetime.now(timezone.utc):
         raise AutoUpdateError("Update request has expired")
     updater_name = data.get("updater_asset_name")
@@ -279,8 +285,8 @@ def validate_request_record(data: Any) -> dict[str, Any]:
     ):
         updater_name = None
         updater_sha = None
-    return {
-        "schema_version": 1,
+    validated = {
+        "schema_version": schema_version,
         "repository": REPOSITORY,
         "update_id": update_id,
         "release_tag": tag,
@@ -291,6 +297,88 @@ def validate_request_record(data: Any) -> dict[str, Any]:
         "updater_asset_sha256": updater_sha,
         "expires_at": expires_at,
     }
+    if worker_slots is not None:
+        validated["worker_slots"] = worker_slots
+    return validated
+
+
+def _replace_env_file(path: Path, content: bytes) -> None:
+    """Atomically replace a trusted system EnvironmentFile without following symlinks."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise AutoUpdateError("Worker-slot EnvironmentFile must be a regular file")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), stat.S_IMODE(info.st_mode))
+            if os.geteuid() == 0:
+                os.fchown(handle.fileno(), info.st_uid, info.st_gid)
+        os.replace(tmp_path, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def set_worker_slots_in_env_file(path: Path, slots: int) -> bytes:
+    """Set only the typed worker limit; return original bytes for exact rollback."""
+    if type(slots) is not int or slots not in {1, 2, 3}:
+        raise AutoUpdateError("worker_slots must be an integer from 1 through 3")
+    if path.is_symlink() or not path.is_file():
+        raise AutoUpdateError("Worker-slot EnvironmentFile is missing or not a regular file")
+    original = path.read_bytes()
+    try:
+        text = original.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AutoUpdateError("Worker-slot EnvironmentFile is not UTF-8") from exc
+    lines = text.splitlines(keepends=True)
+    matches = [i for i, line in enumerate(lines) if line.strip().startswith("JARVIS_AGENT_MAX_CONCURRENCY=")]
+    if len(matches) > 1:
+        raise AutoUpdateError("Worker-slot EnvironmentFile contains duplicate concurrency settings")
+    replacement = f"JARVIS_AGENT_MAX_CONCURRENCY={slots}"
+    if matches:
+        i = matches[0]
+        ending = "\n" if lines[i].endswith("\n") else ""
+        lines[i] = replacement + ending
+    else:
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] += "\n"
+        lines.append(replacement + "\n")
+    _replace_env_file(path, "".join(lines).encode("utf-8"))
+    return original
+
+
+def restore_env_file(path: Path, original: bytes) -> None:
+    """Restore an exact EnvironmentFile snapshot atomically."""
+    if path.is_symlink() or not path.is_file():
+        raise AutoUpdateError("Cannot safely restore missing or non-regular EnvironmentFile")
+    _replace_env_file(path, original)
+
+
+def verify_worker_slots_report(report: Mapping[str, Any], slots: int) -> None:
+    """Require live, explicit control and worker evidence before maintenance resumes."""
+    limits = report.get("resource_limits")
+    worker = report.get("worker_runtime")
+    if (
+        not isinstance(limits, Mapping)
+        or type(limits.get("max_concurrency")) is not int
+        or limits.get("max_concurrency") != slots
+    ):
+        raise AutoUpdateError("Running control runtime did not verify the requested worker slots")
+    if (
+        not isinstance(worker, Mapping)
+        or worker.get("status") != "ready"
+        or type(worker.get("max_concurrency")) is not int
+        or worker.get("max_concurrency") != slots
+    ):
+        raise AutoUpdateError("Running isolated worker did not report the requested worker slots")
 
 
 class ReplayLedger:
@@ -336,6 +424,7 @@ class AutoUpdaterHooks:
     download_asset: Callable[[str, str, Path], Path] | None = None
     begin_maintenance: Callable[[str | None], dict[str, Any]] | None = None
     health_check: Callable[[str | None, int], dict[str, Any]] | None = None
+    agent_limits_check: Callable[[str | None], dict[str, Any]] | None = None
     resume_maintenance: Callable[[str | None, int], dict[str, Any]] | None = None
 
 
@@ -399,6 +488,7 @@ def apply_confirmed_request(
     commit = req["commit"]
     asset_name = req["asset_name"]
     expected_sha = req["asset_sha256"]
+    requested_worker_slots = req.get("worker_slots")
 
     env_values = parse_env_file(paths.env_file)
     oauth_enabled = env_values.get("JARVIS_AUTH_MODE", "oauth").lower() == "oauth"
@@ -483,6 +573,7 @@ def apply_confirmed_request(
         os.chmod(backup_dir, 0o700)
         backup_db = backup_dir / "jarvis.db"
         backup_key = backup_dir / "secrets.key"
+        env_snapshots: dict[Path, bytes] = {}
 
         switched = False
         try:
@@ -497,6 +588,20 @@ def apply_confirmed_request(
             if paths.env_file.is_file():
                 shutil.copy2(paths.env_file, backup_dir / "jarvis.env")
                 os.chmod(backup_dir / "jarvis.env", 0o600)
+            if requested_worker_slots is not None:
+                if not paths.env_file.is_file() or paths.env_file.is_symlink():
+                    raise AutoUpdateError("Core EnvironmentFile unavailable for worker-slot update")
+                if not paths.worker_env_file.is_file() or paths.worker_env_file.is_symlink():
+                    raise AutoUpdateError("Worker EnvironmentFile unavailable for worker-slot update")
+                for path, backup_name in (
+                    (paths.env_file, "jarvis.env"),
+                    (paths.worker_env_file, "worker.env"),
+                ):
+                    original = path.read_bytes()
+                    shutil.copy2(path, backup_dir / backup_name)
+                    os.chmod(backup_dir / backup_name, 0o600)
+                    env_snapshots[path] = original
+                    set_worker_slots_in_env_file(path, requested_worker_slots)
             if previous_release:
                 (backup_dir / "previous-release.txt").write_text(previous_release + "\n", encoding="utf-8")
 
@@ -546,6 +651,19 @@ def apply_confirmed_request(
                 )
             health_flags["api"] = True
             health_flags["mcp"] = True
+
+            if requested_worker_slots is not None:
+                if hooks.agent_limits_check is not None:
+                    limits_report = hooks.agent_limits_check(maint_token)
+                else:
+                    limits_report = _mcp_call(
+                        host=host,
+                        port=port,
+                        token=maint_token,
+                        tool_name="get_agent_limits",
+                        arguments={},
+                    )
+                verify_worker_slots_report(limits_report, requested_worker_slots)
 
             if hooks.resume_maintenance is not None:
                 hooks.resume_maintenance(maint_token, generation)
@@ -605,6 +723,8 @@ def apply_confirmed_request(
                     os.chmod(paths.secrets_key, 0o600)
                     if core_uid is not None and core_gid is not None and os.geteuid() == 0:
                         os.chown(paths.secrets_key, core_uid, core_gid)
+                for env_path, original in env_snapshots.items():
+                    restore_env_file(env_path, original)
                 if manage_systemd:
                     _systemctl(["daemon-reload"], check=False)
                     for unit in START_ORDER:

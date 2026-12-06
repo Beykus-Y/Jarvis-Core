@@ -324,18 +324,20 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         title="Request Jarvis Core self-update",
         description=(
             "Create a pending core update request for a published GitHub Release (default: latest) "
-            "and return an owner confirmation URL (/oauth/update-confirm). After the owner confirms "
+            "It may include worker_slots as an integer 1–3; owner confirmation binds this value, "
+            "and the updater applies it only if restarted control and worker both report it. "
+            "The tool returns an owner confirmation URL (/oauth/update-confirm). After the owner confirms "
             "with their password, the independent updater applies the update without SSH and emits "
             "an update.terminal webhook event."
         ),
         annotations=WRITE_SAFE,
         meta=write_meta,
     )
-    async def request_core_update(target: str = "latest") -> dict[str, Any]:
+    async def request_core_update(target: str = "latest", worker_slots: int | None = None) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
             async with runtime.maintenance.async_admission():
-                return await asyncio.to_thread(runtime.self_update.create_update_request, target)
+                return await asyncio.to_thread(runtime.self_update.create_update_request, target, worker_slots)
         except (MaintenanceFenced, MaintenanceError) as exc:
             raise ToolError("Update requests are fenced by maintenance") from exc
         except SelfUpdateError as exc:
