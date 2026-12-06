@@ -200,7 +200,7 @@ def main() -> int:
         command(["systemctl", "start", SLICE_NAME])
         cgroup_path = command(["systemctl", "show", "--property=ControlGroup", "--value", SLICE_NAME])
         if cgroup_path != "/system.slice/jarvisworkers.slice":
-            raise RuntimeError("systemd did not create the expected system slice")
+            raise RuntimeError(f"systemd slice path mismatch: expected system.slice/jarvisworkers.slice, got {cgroup_path or 'empty'}")
 
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
