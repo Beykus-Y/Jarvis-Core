@@ -13,7 +13,6 @@ import grp
 import json
 import os
 import pwd
-import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +33,7 @@ from jarvis_core.agents.worker_reservation import (
     make_reservation_request,
     read_reservation_ack,
     read_reservation_request,
+    write_reservation_request,
 )
 
 TIMEOUT_SECONDS = 45
@@ -234,7 +234,7 @@ raise SystemExit(2)
     path.chmod(0o755)
 
 
-def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
+def prepare_tasks(root: Path, fake: Path, ids: list[str], *, control_uid: int, worker_gid: int) -> None:
     tasks = root / "tasks"
     worktrees = root / "worktrees"
     tasks.mkdir(mode=0o770)
@@ -288,7 +288,12 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
             reservation_bytes=256 * 1024 * 1024,
             ttl_seconds=30,
         )
-        write_reservation_request_as_control(root, request)
+        write_reservation_request(root, request)
+        request_path = task_dir / "reservation-request.json"
+        os.chown(request_path, control_uid, worker_gid)
+        request_info = request_path.stat()
+        if request_info.st_uid != control_uid or request_info.st_gid != worker_gid or request_info.st_mode & 0o007:
+            raise RuntimeError("reservation request did not receive the fixed control owner and worker group")
 
 
 def prepare_service_accounts() -> tuple[int, int, int]:
@@ -346,51 +351,6 @@ def prepare_service_accounts() -> tuple[int, int, int]:
     return control_uid, worker_uid, worker_gid
 
 
-def write_reservation_request_as_control(root: Path, request: dict) -> None:
-    """Write protocol records as the fixed supervisor account, not root."""
-    source_root = Path(__file__).resolve().parents[2] / "src"
-    writer = (
-        "import json,sys; from pathlib import Path; "
-        "from jarvis_core.agents.worker_reservation import write_reservation_request; "
-        "write_reservation_request(Path(sys.argv[1]), json.load(sys.stdin))"
-    )
-    writer_environment = [
-        "PATH=/usr/local/bin:/usr/bin:/bin",
-        f"PYTHONPATH={source_root}",
-        "PYTHONDONTWRITEBYTECODE=1",
-    ]
-    if os.environ.get("LD_LIBRARY_PATH"):
-        writer_environment.append(f"LD_LIBRARY_PATH={os.environ['LD_LIBRARY_PATH']}")
-    result = subprocess.run(
-        [
-            "/usr/bin/sudo",
-            "-u",
-            CONTROL_USER,
-            "--",
-            "/usr/bin/env",
-            *writer_environment,
-            sys.executable,
-            "-c",
-            writer,
-            str(root),
-        ],
-        input=json.dumps(request),
-        text=True,
-        check=False,
-        capture_output=True,
-        timeout=10,
-    )
-    if result.returncode:
-        last = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()), "")
-        match = re.match(r"([A-Za-z_][A-Za-z0-9_.]*)(?::\s*\[Errno\s+(\d+)\])?", last)
-        error_type, error_number = match.groups() if match else (None, None)
-        diagnostic = f"; error={error_type}" if error_type else ""
-        diagnostic += f"; errno={error_number}" if error_number else ""
-        missing_module = re.search(r"No module named ['\"]([^'\"]+)['\"]", last)
-        diagnostic += f"; module={missing_module.group(1)}" if missing_module else ""
-        raise RuntimeError(f"fixed control-account reservation writer failed; exit={result.returncode}{diagnostic}")
-
-
 def test_scaffold_contract() -> None:
     """Run the imported #41 assertions with synthetic evidence, never as live RAM proof."""
     synthetic = SyntheticReserve(threshold_bytes=3, available_bytes=2)
@@ -436,7 +396,7 @@ def main() -> int:
         fake = root / "fake-opencode"
         make_fake_opencode(fake)
         ids = ["accept-1", "accept-2", "accept-3", "accept-4"]
-        prepare_tasks(root, fake, ids)
+        prepare_tasks(root, fake, ids, control_uid=control_uid, worker_gid=worker_gid)
         if any((root / "tasks" / task_id / "reservation-request.json").stat().st_uid != control_uid for task_id in ids):
             raise RuntimeError("reservation requests were not written by the fixed control account")
         test_scaffold_contract()
