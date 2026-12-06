@@ -354,20 +354,21 @@ def write_reservation_request_as_control(root: Path, request: dict) -> None:
         "from jarvis_core.agents.worker_reservation import write_reservation_request; "
         "write_reservation_request(Path(sys.argv[1]), json.load(sys.stdin))"
     )
-    env = {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "PYTHONPATH": str(source_root),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
+    writer_environment = [
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        f"PYTHONPATH={source_root}",
+        "PYTHONDONTWRITEBYTECODE=1",
+    ]
     if os.environ.get("LD_LIBRARY_PATH"):
-        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+        writer_environment.append(f"LD_LIBRARY_PATH={os.environ['LD_LIBRARY_PATH']}")
     result = subprocess.run(
         [
             "/usr/bin/sudo",
-            "--preserve-env=PYTHONPATH,LD_LIBRARY_PATH",
             "-u",
             CONTROL_USER,
             "--",
+            "/usr/bin/env",
+            *writer_environment,
             sys.executable,
             "-c",
             writer,
@@ -375,7 +376,6 @@ def write_reservation_request_as_control(root: Path, request: dict) -> None:
         ],
         input=json.dumps(request),
         text=True,
-        env=env,
         check=False,
         capture_output=True,
         timeout=10,
