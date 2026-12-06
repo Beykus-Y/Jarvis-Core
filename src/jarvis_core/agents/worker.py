@@ -296,6 +296,7 @@ class AgentWorker:
                 write_reservation_ack(
                     self.worker_root,
                     request,
+                    control_uid=self._control_uid,
                     state="released",
                     reason="cancelled",
                     worker_epoch=self._worker_epoch,
@@ -316,6 +317,7 @@ class AgentWorker:
             write_reservation_ack(
                 self.worker_root,
                 request,
+                control_uid=self._control_uid,
                 state="rejected",
                 reason="memory_unknown",
                 worker_epoch=self._worker_epoch,
@@ -335,6 +337,7 @@ class AgentWorker:
             write_reservation_ack(
                 self.worker_root,
                 request,
+                control_uid=self._control_uid,
                 state="reserved",
                 reason="within_budget",
                 worker_epoch=self._worker_epoch,
@@ -347,6 +350,7 @@ class AgentWorker:
         write_reservation_ack(
             self.worker_root,
             request,
+            control_uid=self._control_uid,
             state="rejected",
             reason="memory_pressure",
             worker_epoch=self._worker_epoch,

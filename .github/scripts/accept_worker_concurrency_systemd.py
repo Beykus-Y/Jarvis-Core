@@ -239,6 +239,8 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
     worktrees = root / "worktrees"
     tasks.mkdir(mode=0o770)
     worktrees.mkdir(mode=0o770)
+    tasks.chmod(0o2770)
+    worktrees.chmod(0o2770)
     source = root / "source"
     source.mkdir(mode=0o770)
     subprocess.run(["git", "init", "-q"], cwd=source, check=True, capture_output=True)
@@ -252,6 +254,7 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
     for task_id in ids:
         task_dir = tasks / task_id
         task_dir.mkdir(mode=0o770)
+        task_dir.chmod(0o2770)
         cwd = worktrees / task_id
         subprocess.run(
             ["git", "worktree", "add", "-q", "-b", f"fixture-{task_id}", str(cwd), "HEAD"],
@@ -398,6 +401,7 @@ def main() -> int:
     try:
         for name in ("active", "release"):
             (root / name).mkdir(mode=0o770)
+            (root / name).chmod(0o2770)
         if root.stat().st_gid != worker_gid:
             raise RuntimeError("worker spool root does not inherit the fixed shared group")
         fake = root / "fake-opencode"
