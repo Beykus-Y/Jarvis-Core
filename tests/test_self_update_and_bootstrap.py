@@ -13,6 +13,8 @@ import stat
 import subprocess
 import sys
 import tarfile
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx2
@@ -492,8 +494,38 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
         oauth_password_hash=pw_hash,
         worker_root=tmp_path / "var/lib/jarvis-worker",
         executor_user="jarvis-exec",
+        agent_max_concurrency=1,
     )
     app_obj = create_application(settings)
+    # A separate disposable MCP runtime models the service after the updater's
+    # stop/start boundary while the updater fixture owns its own state DB.
+    probe_data_dir = tmp_path / "mcp-runtime-state"
+    probe_settings = replace(settings, data_dir=probe_data_dir, db_path=probe_data_dir / "jarvis.db")
+    probe_app = create_application(probe_settings)
+    probe_app.runtime.db.close()
+    probe_app.runtime.db.open()
+    worker_identity_path = settings.worker_root / "worker-identity.json"
+    settings.worker_root.mkdir(parents=True, exist_ok=True)
+
+    def _live_limits_after_restart(control_slots: int, worker_slots: int) -> dict[str, object]:
+        probe_app.runtime.agents.settings = replace(
+            probe_app.runtime.agents.settings, agent_max_concurrency=control_slots
+        )
+        worker_identity_path.write_text(
+            json.dumps(
+                {
+                    "worker_epoch": "epoch_" + ("a" * 32),
+                    "pid": os.getpid(),
+                    "heartbeat_at": datetime.now(timezone.utc).isoformat(),
+                    "max_concurrency": worker_slots,
+                    "cpu_limit": 2,
+                    "memory_limit_mb": 2048,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return probe_app.runtime.agents.limits()
+
     app_obj.runtime.self_update = SelfUpdateManager(
         settings,
         release_source=_FakeReleaseSource(
@@ -589,10 +621,7 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
             download_asset=_fake_download,
             begin_maintenance=lambda _tok: {"mode": "health_only", "active": 0, "generation": 7},
             health_check=lambda _tok, _gen: {"ok": True},
-            agent_limits_check=lambda _tok: {
-                "resource_limits": {"max_concurrency": 2},
-                "worker_runtime": {"status": "ready", "max_concurrency": 2},
-            },
+            agent_limits_check=lambda _tok: _live_limits_after_restart(2, 2),
             resume_maintenance=lambda _tok, _gen: {"mode": "normal", "generation": 7},
         ),
     )
@@ -635,10 +664,7 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
             download_asset=_fake_download,
             begin_maintenance=lambda _tok: {"mode": "health_only", "active": 0, "generation": 8},
             health_check=lambda _tok, _gen: {"ok": True},
-            agent_limits_check=lambda _tok: {
-                "resource_limits": {"max_concurrency": 3},
-                "worker_runtime": {"status": "ready", "max_concurrency": 2},
-            },
+            agent_limits_check=lambda _tok: _live_limits_after_restart(3, 2),
             resume_maintenance=lambda _tok, _gen: {"mode": "normal", "generation": 8},
         ),
     )
@@ -647,6 +673,8 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
     assert outcomes2[0]["rollback"] == "completed"
     assert paths.env_file.read_bytes() == before_core_env
     assert paths.worker_env_file.read_bytes() == before_worker_env
+    assert probe_app.runtime.agents.limits()["worker_runtime"]["status"] == "mismatch"
+    probe_app.runtime.db.close()
     # Verify register_update_confirm_route symbol is importable and callable
     assert callable(register_update_confirm_route)
 
