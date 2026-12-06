@@ -819,6 +819,14 @@ asyncio.run(main())
                 raise RuntimeError("installed-release MCP probe omitted its successful task evidence marker")
             print(marker)
         if result.returncode:
+            fixture_evidence = next(
+                (
+                    line.strip()[:1200]
+                    for line in result.stdout.splitlines()
+                    if line.strip().startswith('{"acceptance_diagnostic":"task_timeout"')
+                ),
+                None,
+            )
             allowed_prefixes = (
                 "AssertionError:",
                 "ModuleNotFoundError:",
@@ -848,6 +856,7 @@ asyncio.run(main())
                 )
             raise RuntimeError(
                 f"installed-release OAuth/MCP probe failed; exit={result.returncode}; diagnostic={diagnostic}"
+                + (f"; fixture_evidence={fixture_evidence}" if fixture_evidence else "")
             )
     finally:
         probe.unlink(missing_ok=True)
