@@ -109,10 +109,7 @@ def test_worker_claims_no_fourth_task_when_three_lanes_are_active(tmp_path, monk
     worker_root = tmp_path / "worker"
     (worker_root / "worktrees").mkdir(parents=True)
     executable = _fake_opencode(tmp_path / "fake-opencode.py")
-    tasks = [
-        _write_launch(worker_root, f"agent_{index:02d}", executable, seconds=5.0)
-        for index in range(1, 5)
-    ]
+    tasks = [_write_launch(worker_root, f"agent_{index:02d}", executable, seconds=5.0) for index in range(1, 5)]
     worker = AgentWorker(
         WorkerConfig(
             worker_root=worker_root,
