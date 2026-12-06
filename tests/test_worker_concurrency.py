@@ -105,6 +105,51 @@ def test_worker_runs_at_most_configured_lanes_and_keeps_cancel_scoped_to_task(tm
     assert not runner.is_alive()
 
 
+def test_worker_claims_no_fourth_task_when_three_lanes_are_active(tmp_path, monkeypatch):
+    worker_root = tmp_path / "worker"
+    (worker_root / "worktrees").mkdir(parents=True)
+    executable = _fake_opencode(tmp_path / "fake-opencode.py")
+    tasks = [
+        _write_launch(worker_root, f"agent_{index:02d}", executable, seconds=5.0)
+        for index in range(1, 5)
+    ]
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(tmp_path / "home"),
+            poll_seconds=0.01,
+            heartbeat_seconds=1,
+            cancel_grace_seconds=1,
+            max_concurrency=3,
+        )
+    )
+    monkeypatch.setattr(
+        worker,
+        "_usage_limits",
+        lambda *_args: UsageLimitsObservation("test", "unavailable", None),
+    )
+    monkeypatch.setattr(worker, "_export_session", lambda *_args: False)
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+    runner = threading.Thread(target=worker.run, daemon=True)
+    runner.start()
+
+    try:
+        _wait_for(lambda: all((task / "started.json").exists() for task in tasks[:3]))
+        assert not (tasks[3] / "claimed").exists()
+        assert not (tasks[3] / "started.json").exists()
+    finally:
+        worker._stop.set()
+        runner.join(timeout=5)
+    assert not runner.is_alive()
+    for task in tasks[:3]:
+        status = json.loads((task / "status.json").read_text(encoding="utf-8"))
+        assert status["state"] == "interrupted"
+    queued_status = json.loads((tasks[3] / "status.json").read_text(encoding="utf-8"))
+    assert queued_status["state"] == "interrupted"
+    assert queued_status["child_pid"] is None
+    assert not (tasks[3] / "claimed").exists()
+
+
 def test_worker_drain_stops_active_lanes_and_finalizes_queued_specs(tmp_path, monkeypatch):
     worker_root = tmp_path / "worker"
     (worker_root / "worktrees").mkdir(parents=True)
