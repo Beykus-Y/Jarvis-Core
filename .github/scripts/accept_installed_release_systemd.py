@@ -683,11 +683,25 @@ async def main():
         assert await restart == 0, 'fixture could not restart worker unit'
         worker = limits.get('worker_runtime',{})
         assert limits.get('resource_limits',{}).get('max_concurrency') == 2, 'control slot count did not match fixture'
+        readable_probe = await asyncio.create_subprocess_exec(
+            '/usr/bin/sudo','-u','jarvis-core','/usr/bin/test','-r',
+            '/var/lib/jarvis-worker/worker-identity.json',
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        identity_readable = await readable_probe.wait() == 0
+        active_probe = await asyncio.create_subprocess_exec(
+            '/usr/bin/systemctl','is-active','--quiet','jarvis-core-worker.service')
+        worker_active = await active_probe.wait() == 0
         assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2, (
             'single MCP limits call returned worker status='
             + repr(worker.get('status'))
             + ' slots='
             + repr(worker.get('max_concurrency'))
+            + ' identity_exists='
+            + repr(os.path.exists('/var/lib/jarvis-worker/worker-identity.json'))
+            + ' identity_readable_by_control='
+            + repr(identity_readable)
+            + ' worker_active='
+            + repr(worker_active)
         )
         assert 1.5 <= elapsed < 12, f'one limits call did not wait within the bounded client budget: {elapsed:.2f}s'
         resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
