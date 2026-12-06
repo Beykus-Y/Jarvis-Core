@@ -208,6 +208,7 @@ def write_reservation_ack(
     state: str,
     reason: str,
     worker_epoch: str,
+    control_uid: int | None = None,
     memory_current_bytes: int | None,
     memory_max_bytes: int | None,
     total_reserved_bytes: int | None = None,
@@ -256,7 +257,7 @@ def write_reservation_ack(
         current = secure_read_json(
             root,
             _request_path(root, request["task_id"]),
-            allowed_uids={root.stat().st_uid},
+            allowed_uids={root.stat().st_uid if control_uid is None else control_uid},
             max_bytes=4096,
         )
         if current != request:

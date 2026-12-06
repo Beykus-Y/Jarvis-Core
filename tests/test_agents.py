@@ -819,6 +819,7 @@ async def test_parallel_tasks_complete_without_event_loss(
             heartbeat_seconds=1,
             cancel_grace_seconds=1,
             max_concurrency=2,
+            reservation_control_uid=os.getuid(),
         )
     )
     monkeypatch.setattr(worker, "_usage_limits", lambda *_args: UsageLimitsObservation("fixture", "unavailable", None))

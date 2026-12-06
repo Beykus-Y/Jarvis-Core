@@ -369,3 +369,21 @@ def test_deferred_reserved_claim_returns_unstarted_task_without_spending_attempt
         assert repository.defer_reserved_start("task_01", "run_01") is False
     finally:
         database.close()
+
+
+def test_ack_rechecks_explicit_control_owner_not_spool_owner(tmp_path):
+    root = _spool(tmp_path)
+    request = _request()
+    write_reservation_request(root, request)
+    args = dict(
+        state="rejected",
+        reason="memory_unknown",
+        worker_epoch="epoch_" + ("b" * 32),
+        memory_current_bytes=None,
+        memory_max_bytes=None,
+    )
+    # The kernel UID of the control writer must match, even if a different
+    # UID owns the spool root. Never fall back to accepting an unrelated UID.
+    assert not write_reservation_ack(root, request, control_uid=os.getuid() + 100_000, **args)
+    assert write_reservation_ack(root, request, control_uid=os.getuid(), **args)
+    assert read_reservation_ack(root, request, allowed_uids={os.getuid()}) is not None

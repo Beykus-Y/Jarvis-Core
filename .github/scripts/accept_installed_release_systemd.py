@@ -51,6 +51,7 @@ APP_CURRENT = Path("/opt/jarvis-core-current")
 UPDATER_RELEASE_ROOT = Path("/opt/jarvis-core-updater/releases")
 APP_CONFIG = Path("/etc/jarvis-core/jarvis.env")
 WORKER_CONFIG = Path("/etc/jarvis-worker/worker.env")
+FAKE_OPENCODE = Path("/usr/local/bin/jarvis-acceptance-opencode")
 UNITS = (
     "jarvis-core.service",
     "jarvis-core-supervisor.service",
@@ -199,6 +200,9 @@ def _preflight_fixed_paths(commit: str) -> None:
         Path("/etc/jarvis-worker"),
         APP_CONFIG,
         WORKER_CONFIG,
+        FAKE_OPENCODE,
+        Path("/var/lib/jarvis-worker/projects"),
+        Path("/var/lib/jarvis-worker/worktrees"),
         Path("/var/lib/jarvis-core"),
         Path("/var/lib/jarvis-worker"),
         *(Path("/etc/systemd/system") / unit for unit in UNITS),
@@ -468,7 +472,10 @@ def _unit_contents() -> None:
             raise RuntimeError(f"checked-in unit command does not match fixed updater contract: {name}")
         target = Path("/etc/systemd/system") / name
         _write_private(target, text, mode=0o644)
-    slice_text = "[Unit]\nDescription=Disposable Jarvis acceptance worker slice\n"
+    slice_text = (
+        "[Unit]\nDescription=Disposable Jarvis acceptance worker slice\n\n"
+        "[Slice]\nCPUQuota=200%\nMemoryMax=2G\nTasksMax=512\n"
+    )
     _write_private(Path("/run/systemd/system/jarvisworkers.slice"), slice_text, mode=0o644)
     _run(["/usr/bin/systemctl", "daemon-reload"])
 
@@ -503,6 +510,13 @@ def _create_accounts_and_state(app_release: Path) -> None:
             "jarvis-exec",
         ]
     )
+    control_uid = pwd.getpwnam("jarvis-core").pw_uid
+    worker_uid = pwd.getpwnam("jarvis-exec").pw_uid
+    if control_uid == worker_uid:
+        raise RuntimeError("disposable fixture did not create distinct control and worker UIDs")
+    worker_gid = grp.getgrnam("jarvis-worker").gr_gid
+    if worker_gid not in os.getgrouplist("jarvis-core", pwd.getpwnam("jarvis-core").pw_gid):
+        raise RuntimeError("disposable control account is missing the shared worker group")
     for path in (
         Path("/var/lib/jarvis-core"),
         Path("/var/lib/jarvis-core/home"),
@@ -518,9 +532,53 @@ def _create_accounts_and_state(app_release: Path) -> None:
     shutil.chown(Path("/var/lib/jarvis-worker"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/home"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/tasks"), user="jarvis-exec", group="jarvis-worker")
-    # Control reads worker identity through the shared worker group. Match the
-    # installed spool contract: owner=executor, group=worker, setgid directory.
-    Path("/var/lib/jarvis-worker").chmod(0o2770)
+    # The supervisor writes reservations into tasks as jarvis-core; the
+    # executor owns the spool and both services use the fixed shared group.
+    # Model the installed setgid directories, not the private HOME mode.
+    for directory in (Path("/var/lib/jarvis-worker"), Path("/var/lib/jarvis-worker/tasks")):
+        directory.chmod(0o2770)
+    for path in (
+        Path("/var/lib/jarvis-worker/projects"),
+        Path("/var/lib/jarvis-worker/worktrees"),
+    ):
+        path.mkdir(mode=0o2770, parents=True, exist_ok=False)
+        shutil.chown(path, user="jarvis-core", group="jarvis-worker")
+        path.chmod(0o2770)
+    project = Path("/var/lib/jarvis-worker/projects/mcp-smoke")
+    project.mkdir(mode=0o2770)
+    shutil.chown(project, user="jarvis-core", group="jarvis-worker")
+    _run(["/usr/bin/git", "init", "--quiet", str(project)])
+    _run(["/usr/bin/git", "-C", str(project), "config", "user.email", "acceptance@invalid.local"])
+    _run(["/usr/bin/git", "-C", str(project), "config", "user.name", "Disposable Acceptance"])
+    (project / "README.md").write_text("Disposable systemd MCP task fixture.\n", encoding="utf-8")
+    _run(["/usr/bin/git", "-C", str(project), "add", "README.md"])
+    _run(["/usr/bin/git", "-C", str(project), "commit", "--quiet", "-m", "fixture"])
+    for path in sorted(project.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        shutil.chown(path, user="jarvis-core", group="jarvis-worker")
+        path.chmod(0o2770 if path.is_dir() else 0o660)
+    project.chmod(0o2770)
+    _write_private(
+        FAKE_OPENCODE,
+        """#!/usr/bin/python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode acceptance-fixture")
+elif args == ["models"]:
+    print("opencode/deepseek-v4.1-flash-free")
+elif len(args) >= 3 and args[:2] == ["session", "export"]:
+    print(json.dumps({"info":{"id":args[2],"model":{"providerID":"opencode","id":"deepseek-v4.1-flash-free"},"outcome":"success"},"messages":[]}))
+elif args and args[0] == "run":
+    print(json.dumps({"type":"step_start","sessionID":"fixture-session","part":{"type":"step-start"}}), flush=True)
+    print(json.dumps({"type":"text","sessionID":"fixture-session","part":{"type":"text","text":"DISPOSABLE MCP TASK COMPLETED"}}), flush=True)
+    print(json.dumps({"type":"step_finish","sessionID":"fixture-session","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":1,"output":1}}}), flush=True)
+else:
+    print("unsupported acceptance fixture command", file=sys.stderr)
+    raise SystemExit(2)
+""",
+        mode=0o755,
+    )
+    shutil.chown(FAKE_OPENCODE, user="root", group="root")
     shutil.chown(app_release.parent, user="root", group="jarvis-core")
     # Test-only OAuth material stays in this disposable VM and is never printed.
     password_hash = _run(
@@ -542,11 +600,13 @@ def _create_accounts_and_state(app_release: Path) -> None:
                 "JARVIS_DB_PATH=/var/lib/jarvis-core/jarvis.db",
                 "JARVIS_OAUTH_PASSWORD_HASH=" + password_hash,
                 "JARVIS_WORKER_ROOT=/var/lib/jarvis-worker",
+                "JARVIS_PROJECTS_ROOT=/var/lib/jarvis-worker/projects",
+                "JARVIS_WORKTREES_ROOT=/var/lib/jarvis-worker/worktrees",
                 "JARVIS_EXECUTOR_USER=jarvis-exec",
                 "JARVIS_EXECUTOR_GROUP=jarvis-worker",
                 "JARVIS_AGENT_MAX_CONCURRENCY=2",
                 "JARVIS_SUPERVISOR_POLL_SECONDS=0.05",
-                "JARVIS_OPENCODE_BIN=/usr/bin/false",
+                f"JARVIS_OPENCODE_BIN={FAKE_OPENCODE}",
                 "JARVIS_LOG_LEVEL=WARNING",
                 "",
             )
@@ -557,7 +617,7 @@ def _create_accounts_and_state(app_release: Path) -> None:
         "\n".join(
             (
                 "JARVIS_WORKER_ROOT=/var/lib/jarvis-worker",
-                "JARVIS_OPENCODE_BIN=/usr/bin/false",
+                f"JARVIS_OPENCODE_BIN={FAKE_OPENCODE}",
                 "JARVIS_WORKER_POLL_SECONDS=0.05",
                 "JARVIS_AGENT_MAX_CONCURRENCY=2",
                 "JARVIS_LOG_LEVEL=WARNING",
@@ -599,7 +659,8 @@ def _probe_mcp(app_release: Path) -> None:
     os.close(probe_fd)
     probe = Path(probe_name)
     probe.write_text(
-        """import asyncio, base64, hashlib, json, os, secrets, time
+        """import asyncio, base64, hashlib, json, os, secrets, sqlite3, sys, time
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 import httpx2
 
@@ -620,31 +681,34 @@ async def main():
                 await asyncio.sleep(0.1)
         assert metadata.status_code == 200, f'oauth metadata HTTP {metadata.status_code}'
         redirect_uri = 'http://127.0.0.1:49152/acceptance'
-        registration = await http.post(base + '/register', json={
-            'client_name':'disposable installed-release acceptance',
-            'redirect_uris':[redirect_uri], 'token_endpoint_auth_method':'none',
-            'grant_types':['authorization_code','refresh_token'],
-            'response_types':['code'], 'scope':'jarvis.read jarvis.maintenance'})
-        assert registration.status_code == 201, f'register HTTP {registration.status_code}'
-        client = registration.json()['client_id']
-        verifier = secrets.token_urlsafe(48)
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
-        auth = await http.get(base + '/authorize', params={
-            'response_type':'code','client_id':client,'redirect_uri':redirect_uri,
-            'code_challenge':challenge,'code_challenge_method':'S256','state':'fixture',
-            'scope':'jarvis.read jarvis.maintenance','resource':resource})
-        assert auth.status_code == 302, f'authorize HTTP {auth.status_code}'
-        login_page = await http.get(auth.headers['location'])
-        assert login_page.status_code == 200, f'login page HTTP {login_page.status_code}'
-        request_id = parse_qs(urlsplit(auth.headers['location']).query)['request_id'][0]
-        login = await http.post(base + '/oauth/login', data={'request_id':request_id,'password':password})
-        assert login.status_code == 303, f'login HTTP {login.status_code}'
-        code = parse_qs(urlsplit(login.headers['location']).query)['code'][0]
-        token_response = await http.post(base + '/token', data={
-            'grant_type':'authorization_code','code':code,'redirect_uri':redirect_uri,
-            'client_id':client,'code_verifier':verifier})
-        assert token_response.status_code == 200, f'token HTTP {token_response.status_code}'
-        token = token_response.json()['access_token']
+        async def authorize(scope, suffix):
+            registration = await http.post(base + '/register', json={
+                'client_name':'disposable installed-release acceptance ' + suffix,
+                'redirect_uris':[redirect_uri], 'token_endpoint_auth_method':'none',
+                'grant_types':['authorization_code','refresh_token'],
+                'response_types':['code'], 'scope':scope})
+            assert registration.status_code == 201, f'register HTTP {registration.status_code} for {suffix}'
+            client = registration.json()['client_id']
+            verifier = secrets.token_urlsafe(48)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+            auth = await http.get(base + '/authorize', params={
+                'response_type':'code','client_id':client,'redirect_uri':redirect_uri,
+                'code_challenge':challenge,'code_challenge_method':'S256','state':'fixture',
+                'scope':scope,'resource':resource})
+            assert auth.status_code == 302, f'authorize HTTP {auth.status_code} for {suffix}'
+            login_page = await http.get(auth.headers['location'])
+            assert login_page.status_code == 200, f'login page HTTP {login_page.status_code} for {suffix}'
+            request_id = parse_qs(urlsplit(auth.headers['location']).query)['request_id'][0]
+            login = await http.post(base + '/oauth/login', data={'request_id':request_id,'password':password})
+            assert login.status_code == 303, f'login HTTP {login.status_code} for {suffix}'
+            code = parse_qs(urlsplit(login.headers['location']).query)['code'][0]
+            token_response = await http.post(base + '/token', data={
+                'grant_type':'authorization_code','code':code,'redirect_uri':redirect_uri,
+                'client_id':client,'code_verifier':verifier})
+            assert token_response.status_code == 200, f'token HTTP {token_response.status_code} for {suffix}'
+            return token_response.json()['access_token']
+
+        token = await authorize('jarvis.read jarvis.write','task')
         async def call_tool(name, arguments, call_id):
             response = await http.post(resource, headers={
                 'Accept':'application/json, text/event-stream','Content-Type':'application/json',
@@ -664,7 +728,55 @@ async def main():
             return result.get('structuredContent',{})
 
         assert (await call_tool('ping',{},1)).get('status') == 'ok', 'authenticated ping did not report ok'
-        fence = await call_tool('begin_maintenance',{'timeout_seconds':5},2)
+        task = await call_tool('start_agent_task',{
+            'project':'mcp-smoke','model':'opencode/deepseek-v4.1-flash-free',
+            'prompt':'Complete the disposable no-network acceptance task.','timeout_seconds':10},2)
+        task_id = task.get('task_id')
+        assert isinstance(task_id,str) and task.get('status') == 'queued', 'authenticated task was not queued'
+        deadline = asyncio.get_running_loop().time() + 20
+        while True:
+            status = await call_tool('get_agent_task_status',{'task_id':task_id},3)
+            if status.get('status') in {'completed','failed','cancelled','timed_out','interrupted'}:
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                worker_limits = await call_tool('get_agent_limits',{},30)
+                task_root = Path('/var/lib/jarvis-worker/tasks') / task_id
+                def record_state(name, fields):
+                    path = task_root / name
+                    if not path.exists():
+                        return {'present':False}
+                    try:
+                        value = json.loads(path.read_text())
+                        return {'present':True,'uid':path.stat().st_uid,**{key:value.get(key) for key in fields}}
+                    except Exception as exc:
+                        return {'present':True,'uid':path.stat().st_uid,'read_error':type(exc).__name__}
+                diagnostic = json.dumps({
+                    'acceptance_diagnostic':'task_timeout',
+                    'task_status':{key:status.get(key) for key in ('status','attempts','started_at','stop_reason','result_available')},
+                    'worker_runtime':{key:worker_limits.get('worker_runtime',{}).get(key) for key in ('status','max_concurrency')},
+                    'task_directory':task_root.is_dir(),
+                    'reservation_request':record_state('reservation-request.json',('state','reservation_bytes')),
+                    'reservation_ack':record_state('reservation-ack.json',('state','reason','memory_current_bytes','memory_max_bytes')),
+                    'claimed':(task_root / 'claimed').exists(),
+                    'started':(task_root / 'started.json').exists(),
+                    'worker_status':record_state('status.json',('state','stop_reason')),
+                },sort_keys=True,separators=(',',':'))
+                print(diagnostic, file=sys.stderr, flush=True)
+                raise AssertionError('MCP task did not reach a terminal state within 20 seconds')
+            await asyncio.sleep(0.1)
+        assert status.get('status') == 'completed' and status.get('started_at') and status.get('attempts',0) >= 1, (
+            'MCP task did not complete after a real worker start: ' + repr((status.get('status'), status.get('stop_reason')))
+        )
+        assert status.get('result_available') is True, 'completed task did not publish a result'
+        with sqlite3.connect('/var/lib/jarvis-core/jarvis.db') as db:
+            rows = db.execute(
+                "SELECT name FROM event_occurrences WHERE data_json LIKE ? AND name IN ('task.started','task.completed')",
+                ('%' + task_id + '%',),
+            ).fetchall()
+        assert {row[0] for row in rows} == {'task.started','task.completed'}, 'native task events were not both recorded'
+        print('installed-runtime-mcp-task=completed task.started=recorded task.completed=recorded')
+        token = await authorize('jarvis.read jarvis.maintenance','maintenance')
+        fence = await call_tool('begin_maintenance',{'timeout_seconds':5},4)
         assert fence.get('mode') == 'health_only', 'fixture did not enter health-only maintenance'
         stopped = await asyncio.create_subprocess_exec('/usr/bin/systemctl','stop','jarvis-core-worker.service')
         assert await stopped.wait() == 0, 'fixture could not stop worker unit'
@@ -677,7 +789,7 @@ async def main():
 
         restart = asyncio.create_task(restart_worker_after_delay())
         started = time.monotonic()
-        limits = await call_tool('get_agent_limits',{},3)
+        limits = await call_tool('get_agent_limits',{},5)
         elapsed = time.monotonic() - started
         assert await restart == 0, 'fixture could not restart worker unit'
         worker = limits.get('worker_runtime',{})
@@ -687,7 +799,7 @@ async def main():
             + repr((worker.get('status'), worker.get('max_concurrency'), os.path.exists('/var/lib/jarvis-worker/worker-identity.json')))
         )
         assert 1.5 <= elapsed < 15, f'limits call did not wait within the bounded client budget: {elapsed:.2f}s'
-        resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
+        resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},6)
         assert resumed.get('mode') == 'normal', 'fixture could not resume after health-only probe'
         print('installed-release-oauth-metadata=passed authenticated-mcp-ping=passed worker-stop-start=passed single-limits-call-worker-ready=passed slots=2')
 
@@ -705,7 +817,20 @@ asyncio.run(main())
             timeout=45,
             env=env,
         )
+        if result.returncode == 0:
+            marker = "installed-runtime-mcp-task=completed task.started=recorded task.completed=recorded"
+            if marker not in result.stdout:
+                raise RuntimeError("installed-release MCP probe omitted its successful task evidence marker")
+            print(marker)
         if result.returncode:
+            fixture_evidence = next(
+                (
+                    line.strip()[:1200]
+                    for line in result.stderr.splitlines()
+                    if line.strip().startswith('{"acceptance_diagnostic":"task_timeout"')
+                ),
+                None,
+            )
             allowed_prefixes = (
                 "AssertionError:",
                 "ModuleNotFoundError:",
@@ -735,6 +860,7 @@ asyncio.run(main())
                 )
             raise RuntimeError(
                 f"installed-release OAuth/MCP probe failed; exit={result.returncode}; diagnostic={diagnostic}"
+                + (f"; fixture_evidence={fixture_evidence}" if fixture_evidence else "")
             )
     finally:
         probe.unlink(missing_ok=True)
@@ -840,6 +966,7 @@ def _cleanup(commit: str) -> None:
     for path in (
         APP_CONFIG,
         WORKER_CONFIG,
+        FAKE_OPENCODE,
         Path("/var/lib/jarvis-core"),
         Path("/var/lib/jarvis-worker"),
         Path("/etc/jarvis-core"),
@@ -886,7 +1013,7 @@ def accept(app_dir: Path, updater_dir: Path, commit: str, run_id: int, attempt: 
                     "updater_install_root": str(updater_release),
                     "app_release_root": str(app_release),
                     "systemd_services": "all three ExecStart commands and main process cwd resolved to installed official release",
-                    "mcp": "OAuth metadata and authenticated ping passed before and after rollback",
+                    "mcp": "OAuth metadata, authenticated ping, task.started/task.completed through a non-root two-UID installed worker, and post-rollback task all passed",
                     "forced_rollback": "failed release symlink and SQLite online backup restored on disposable VM",
                     "github_run_metadata": "unsigned same-run candidate evidence; run still in progress",
                     "owner_signature": "ephemeral CI fixture only; not a signed release/approval",

@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import pwd
 import queue
 import secrets
 import signal
@@ -64,12 +65,19 @@ class WorkerConfig:
     max_concurrency: int = 1
     reservation_bytes: int = DEFAULT_RESERVATION_BYTES
     memory_safety_margin_bytes: int = DEFAULT_PRESSURE_MARGIN_BYTES
+    # Internal fixture injection only. Production reads the fixed control
+    # service account from the system account database; this is never env-fed.
+    reservation_control_uid: int | None = None
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_concurrency <= 3:
             raise ValueError("agent_max_concurrency must be between 1 and 3")
         if not 0 <= self.cancel_grace_seconds <= 20:
             raise ValueError("worker cancel grace must be between 0 and 20 seconds")
+        if self.reservation_control_uid is not None and (
+            type(self.reservation_control_uid) is not int or self.reservation_control_uid < 0
+        ):
+            raise ValueError("reservation control UID must be a non-negative integer")
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
@@ -129,7 +137,7 @@ class AgentWorker:
         ]
         try:
             if reservation_required(self.config.max_concurrency):
-                self._control_uid = self.worker_root.stat().st_uid
+                self._control_uid = self._reservation_control_uid()
                 self._write_worker_identity()
             else:
                 # A single-slot worker has no reservation handshake, but its
@@ -215,6 +223,17 @@ class AgentWorker:
             logger.info("Agent worker stopped")
         return 0
 
+    def _reservation_control_uid(self) -> int:
+        if self.config.reservation_control_uid is not None:
+            return self.config.reservation_control_uid
+        try:
+            # The spool is owned by the isolated executor, not the supervisor.
+            # Trust only the fixed, locally provisioned control account; never
+            # infer the reservation writer from a shared directory or group.
+            return pwd.getpwnam("jarvis-core").pw_uid
+        except KeyError as exc:
+            raise RuntimeError("multi-slot worker requires the jarvis-core control account") from exc
+
     def _on_signal(self, _signum, _frame) -> None:
         self._stop.set()
 
@@ -277,6 +296,7 @@ class AgentWorker:
                 write_reservation_ack(
                     self.worker_root,
                     request,
+                    control_uid=self._control_uid,
                     state="released",
                     reason="cancelled",
                     worker_epoch=self._worker_epoch,
@@ -297,6 +317,7 @@ class AgentWorker:
             write_reservation_ack(
                 self.worker_root,
                 request,
+                control_uid=self._control_uid,
                 state="rejected",
                 reason="memory_unknown",
                 worker_epoch=self._worker_epoch,
@@ -316,6 +337,7 @@ class AgentWorker:
             write_reservation_ack(
                 self.worker_root,
                 request,
+                control_uid=self._control_uid,
                 state="reserved",
                 reason="within_budget",
                 worker_epoch=self._worker_epoch,
@@ -328,6 +350,7 @@ class AgentWorker:
         write_reservation_ack(
             self.worker_root,
             request,
+            control_uid=self._control_uid,
             state="rejected",
             reason="memory_pressure",
             worker_epoch=self._worker_epoch,
