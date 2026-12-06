@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import parse_qs, urlparse
 
 import httpx2
 import pytest
@@ -9,7 +10,7 @@ from mcp import Client
 
 import jarvis_core.self_update as self_update_module
 from jarvis_core.auth import READ_SCOPE
-from jarvis_core.self_update import ReleaseCandidate
+from jarvis_core.self_update import ReleaseCandidate, _render_confirm_page
 from jarvis_core.server import _tool_meta
 
 
@@ -55,6 +56,34 @@ async def test_request_core_update_rejects_coercion_through_real_mcp_tool(server
         assert accepted.is_error is False
         assert accepted.structured_content["worker_slots"] == 2
         assert len(list(manager.pending_dir.glob("*.json"))) == 1
+
+        for invalid_target in (
+            "latest@slots=2",
+            "v0.2.7@slots=",
+            "v00.2.7@slots=2",
+            "v0.2.7@slots=2;command=anything",
+        ):
+            result = await client.call_tool("request_core_update", {"target": invalid_target})
+            assert result.is_error
+        mixed = await client.call_tool("request_core_update", {"target": "v0.2.7@slots=2", "worker_slots": 2})
+        assert mixed.is_error
+        assert len(list(manager.pending_dir.glob("*.json"))) == 1
+
+        target_only = await client.call_tool("request_core_update", {"target": "v0.2.7@slots=2"})
+        assert target_only.is_error is False
+        payload = target_only.structured_content
+        assert payload["release_tag"] == "v0.2.7"
+        assert payload["commit"] == "d" * 40
+        assert payload["worker_slots"] == 2
+        confirmation_query = parse_qs(urlparse(payload["confirm_url"]).query)
+        pending = manager.load_pending(payload["update_id"], confirmation_query["token"][0])
+        assert pending is not None
+        assert pending["release_tag"] == "v0.2.7"
+        assert pending["commit"] == "d" * 40
+        assert pending["worker_slots"] == 2
+        confirmation_page = _render_confirm_page(record=pending, confirm_token=confirmation_query["token"][0])
+        assert b"Worker slots</dt><dd>2" in confirmation_page.body
+        assert (b"d" * 40) in confirmation_page.body
 
 
 @pytest.mark.asyncio

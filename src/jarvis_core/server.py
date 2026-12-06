@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from mcp import MCPError
@@ -40,6 +41,7 @@ logger = logging.getLogger(__name__)
 CALLBACK_ENDPOINT_ERROR = -32015
 RESOURCE_EXHAUSTED = -32025
 FORBIDDEN = -32024
+WORKER_SLOT_TARGET_RE = re.compile(r"^(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))@slots=([123])$")
 
 READ_ONLY = ToolAnnotations(
     read_only_hint=True,
@@ -337,6 +339,13 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
     async def request_core_update(target: str = "latest", worker_slots: StrictInt | None = None) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
+            if "@" in target:
+                match = WORKER_SLOT_TARGET_RE.fullmatch(target)
+                if match is None:
+                    raise SelfUpdateError("Slot compatibility target must be vMAJOR.MINOR.PATCH@slots=1|2|3")
+                if worker_slots is not None:
+                    raise SelfUpdateError("Specify worker slots either in target or worker_slots, not both")
+                target, worker_slots = match.group(1), int(match.group(2))
             async with runtime.maintenance.async_admission():
                 return await asyncio.to_thread(runtime.self_update.create_update_request, target, worker_slots)
         except (MaintenanceFenced, MaintenanceError) as exc:
