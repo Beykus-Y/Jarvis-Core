@@ -131,6 +131,9 @@ def test_renewal_keeps_task_token_but_invalidates_old_ack(tmp_path):
     assert renewed["expires_at"] != request["expires_at"]
     assert read_reservation_ack(root, renewed, allowed_uids={os.getuid()}, now=now) is None
 
+    with pytest.raises(ValueError, match="expired reservation"):
+        renew_reservation_request(request, now=now + timedelta(seconds=16))
+
 
 def test_release_ack_and_headroom_recovery_are_explicit_not_task_failures(tmp_path):
     root = _spool(tmp_path)
