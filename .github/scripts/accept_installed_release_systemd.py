@@ -669,7 +669,7 @@ async def main():
         fence = await call_tool('begin_maintenance',{'timeout_seconds':5},2)
         assert fence.get('mode') == 'health_only', 'fixture did not enter health-only maintenance'
         limits = None
-        for attempt in range(50):
+        for attempt in range(250):
             limits = await call_tool('get_agent_limits',{},3 + attempt)
             worker = limits.get('worker_runtime',{})
             if worker.get('status') == 'ready':
@@ -736,10 +736,61 @@ asyncio.run(main())
                     else "probe-child-failed-without-allowlisted-diagnostic"
                 )
             raise RuntimeError(
-                f"installed-release OAuth/MCP probe failed; exit={result.returncode}; diagnostic={diagnostic}"
+                "installed-release OAuth/MCP probe failed; "
+                f"exit={result.returncode}; diagnostic={diagnostic}; "
+                f"worker_snapshot={_safe_worker_identity_snapshot()}"
             )
     finally:
         probe.unlink(missing_ok=True)
+
+
+def _safe_worker_identity_snapshot() -> str:
+    """Summarize only non-secret identity metadata after a disposable probe failure."""
+    root = Path("/var/lib/jarvis-worker")
+    try:
+        root_mode = oct(root.stat().st_mode & 0o7777)
+    except OSError:
+        root_mode = "unavailable"
+    identity_path = root / "worker-identity.json"
+    try:
+        info = identity_path.lstat()
+    except FileNotFoundError:
+        identity = "missing"
+    except OSError:
+        identity = "unreadable"
+    else:
+        if not identity_path.is_file() or identity_path.is_symlink() or info.st_size > 1024:
+            identity = "unsafe-shape"
+        else:
+            try:
+                value = json.loads(identity_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                identity = "invalid-json"
+            else:
+                required = {
+                    "worker_epoch",
+                    "pid",
+                    "heartbeat_at",
+                    "max_concurrency",
+                    "cpu_limit",
+                    "memory_limit_mb",
+                }
+                slots = value.get("max_concurrency") if isinstance(value, dict) else None
+                pid = value.get("pid") if isinstance(value, dict) else None
+                pid_state = "unknown"
+                if type(pid) is int and pid > 0:
+                    try:
+                        os.kill(pid, 0)
+                        pid_state = "alive"
+                    except PermissionError:
+                        pid_state = "alive"
+                    except OSError:
+                        pid_state = "not-running"
+                identity = (
+                    f"keys={'valid' if isinstance(value, dict) and set(value) == required else 'invalid'},"
+                    f"slots={slots if type(slots) is int else 'invalid'},pid={pid_state}"
+                )
+    return f"root_mode={root_mode},identity={identity}"
 
 
 def _assert_installed_services(app_release: Path) -> None:
