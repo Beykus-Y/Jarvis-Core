@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import json
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from jarvis_core.agents.worker import AgentWorker, UsageLimitsObservation, WorkerConfig
+from jarvis_core.agents.worker_protocol import build_spec
+from jarvis_core.config import Settings
+from jarvis_core.errors import ConfigurationError
+
+
+def _wait_for(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition was not reached before timeout")
+
+
+def _write_launch(worker_root: Path, task_id: str, executable: Path, *, seconds: float = 0.2) -> Path:
+    task_dir = worker_root / "tasks" / task_id
+    workdir = worker_root / "worktrees" / task_id
+    task_dir.mkdir(parents=True)
+    workdir.mkdir(parents=True)
+    spec = build_spec(
+        task={"id": task_id, "run_id": f"run_{task_id}"},
+        argv=[sys.executable, str(executable), str(seconds), f"ses_{task_id}"],
+        cwd=workdir,
+        task_dir=task_dir,
+        timeout_seconds=10,
+    )
+    (task_dir / "launch.json").write_text(json.dumps(spec), encoding="utf-8")
+    return task_dir
+
+
+def _fake_opencode(path: Path) -> Path:
+    path.write_text(
+        """import json, sys, time
+delay, session = float(sys.argv[1]), sys.argv[2]
+print(json.dumps({"type":"step_start","sessionID":session,"part":{"type":"step-start"}}), flush=True)
+time.sleep(delay)
+print(json.dumps({"type":"text","sessionID":session,"part":{"type":"text","text":"done"}}), flush=True)
+print(json.dumps({"type":"step_finish","sessionID":session,"part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":1,"output":1}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_worker_runs_at_most_configured_lanes_and_keeps_cancel_scoped_to_task(tmp_path, monkeypatch):
+    worker_root = tmp_path / "worker"
+    worktrees = worker_root / "worktrees"
+    worktrees.mkdir(parents=True)
+    executable = _fake_opencode(tmp_path / "fake-opencode.py")
+    tasks = [
+        _write_launch(worker_root, "agent_01", executable, seconds=3.0),
+        _write_launch(worker_root, "agent_02", executable, seconds=4.0),
+        _write_launch(worker_root, "agent_03", executable, seconds=0.2),
+    ]
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(tmp_path / "home"),
+            poll_seconds=0.01,
+            heartbeat_seconds=1,
+            cancel_grace_seconds=1,
+            max_concurrency=2,
+        )
+    )
+    monkeypatch.setattr(
+        worker,
+        "_usage_limits",
+        lambda *_args: UsageLimitsObservation("test", "unavailable", None),
+    )
+    monkeypatch.setattr(worker, "_export_session", lambda *_args: False)
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+    runner = threading.Thread(target=worker.run, daemon=True)
+    runner.start()
+
+    try:
+        _wait_for(lambda: all((task / "started.json").exists() for task in tasks[:2]))
+        assert not (tasks[2] / "claimed").exists()
+
+        (tasks[0] / "cancel").write_text("cancelled\n", encoding="utf-8")
+        _wait_for(lambda: (tasks[0] / "status.json").exists())
+        _wait_for(lambda: (tasks[2] / "started.json").exists())
+
+        # The second lane is still running while the released slot starts task three.
+        assert not (tasks[1] / "status.json").exists()
+        _wait_for(lambda: all((task / "status.json").exists() for task in tasks), timeout=8)
+        statuses = [json.loads((task / "status.json").read_text(encoding="utf-8")) for task in tasks]
+        assert [status["state"] for status in statuses] == ["cancelled", "completed", "completed"]
+        assert len({status["child_pid"] for status in statuses}) == 3
+        assert len({status["worker_pid"] for status in statuses}) == 1
+    finally:
+        worker._stop.set()
+        runner.join(timeout=5)
+    assert not runner.is_alive()
+
+
+def test_worker_drain_stops_active_lanes_and_finalizes_queued_specs(tmp_path, monkeypatch):
+    worker_root = tmp_path / "worker"
+    (worker_root / "worktrees").mkdir(parents=True)
+    executable = _fake_opencode(tmp_path / "fake-opencode.py")
+    tasks = [
+        _write_launch(worker_root, "agent_01", executable, seconds=30.0),
+        _write_launch(worker_root, "agent_02", executable, seconds=30.0),
+        _write_launch(worker_root, "agent_03", executable, seconds=30.0),
+    ]
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(tmp_path / "home"),
+            poll_seconds=0.01,
+            heartbeat_seconds=1,
+            cancel_grace_seconds=1,
+            max_concurrency=2,
+        )
+    )
+    monkeypatch.setattr(
+        worker,
+        "_usage_limits",
+        lambda *_args: UsageLimitsObservation("test", "unavailable", None),
+    )
+    monkeypatch.setattr(worker, "_export_session", lambda *_args: False)
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+    runner = threading.Thread(target=worker.run, daemon=True)
+    runner.start()
+
+    _wait_for(lambda: all((task / "started.json").exists() for task in tasks[:2]))
+    worker._stop.set()
+    runner.join(timeout=4)
+
+    assert not runner.is_alive()
+    statuses = [json.loads((task / "status.json").read_text(encoding="utf-8")) for task in tasks[:2]]
+    assert [status["state"] for status in statuses] == ["interrupted", "interrupted"]
+    queued_status = json.loads((tasks[2] / "status.json").read_text(encoding="utf-8"))
+    assert queued_status["state"] == "interrupted"
+    assert queued_status["child_pid"] is None
+    assert not (tasks[2] / "claimed").exists()
+
+
+def test_worker_does_not_spawn_a_task_already_cancelled_in_the_spool(tmp_path, monkeypatch):
+    worker_root = tmp_path / "worker"
+    task_dir = _write_launch(
+        worker_root,
+        "agent_cancelled_before_start",
+        _fake_opencode(tmp_path / "fake-opencode.py"),
+    )
+    (task_dir / "cancel").write_text("cancelled\n", encoding="utf-8")
+    worker = AgentWorker(WorkerConfig(worker_root=worker_root, home=str(tmp_path / "home")))
+    monkeypatch.setattr(
+        worker,
+        "_usage_limits",
+        lambda *_args: pytest.fail("cancelled task must not probe or spawn the provider"),
+    )
+
+    worker._run_spec(task_dir / "launch.json", task_dir)
+
+    status = json.loads((task_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "cancelled"
+    assert not (task_dir / "started.json").exists()
+
+
+@pytest.mark.parametrize("limit", [0, 4])
+def test_worker_rejects_concurrency_outside_one_to_three(tmp_path, limit):
+    with pytest.raises(ValueError, match="between 1 and 3"):
+        WorkerConfig(worker_root=tmp_path, home=str(tmp_path / "home"), max_concurrency=limit)
+
+
+@pytest.mark.parametrize("limit", [0, 4])
+def test_core_settings_reject_concurrency_outside_worker_cap(tmp_path, limit):
+    with pytest.raises(ConfigurationError, match="between 1 and 3"):
+        Settings(data_dir=tmp_path, agent_max_concurrency=limit)
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_worker_loads_same_supervisor_concurrency_setting(monkeypatch, tmp_path, limit):
+    monkeypatch.setenv("JARVIS_WORKER_ROOT", str(tmp_path / "worker"))
+    monkeypatch.setenv("JARVIS_AGENT_MAX_CONCURRENCY", str(limit))
+
+    assert WorkerConfig.from_env().max_concurrency == limit
+
+
+def test_worker_concurrency_defaults_to_one(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_WORKER_ROOT", str(tmp_path / "worker"))
+    monkeypatch.delenv("JARVIS_AGENT_MAX_CONCURRENCY", raising=False)
+
+    assert WorkerConfig.from_env().max_concurrency == 1
