@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from mcp import MCPError
@@ -12,6 +13,7 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import INVALID_PARAMS, ToolAnnotations
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
+from pydantic import StrictInt
 
 from . import __version__
 from .auth import MAINTENANCE_SCOPE, READ_SCOPE, WRITE_SCOPE
@@ -39,6 +41,7 @@ logger = logging.getLogger(__name__)
 CALLBACK_ENDPOINT_ERROR = -32015
 RESOURCE_EXHAUSTED = -32025
 FORBIDDEN = -32024
+WORKER_SLOT_TARGET_RE = re.compile(r"^(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))@slots=([123])$")
 
 READ_ONLY = ToolAnnotations(
     read_only_hint=True,
@@ -324,18 +327,27 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         title="Request Jarvis Core self-update",
         description=(
             "Create a pending core update request for a published GitHub Release (default: latest) "
-            "and return an owner confirmation URL (/oauth/update-confirm). After the owner confirms "
+            "It may include worker_slots as an integer 1–3; owner confirmation binds this value, "
+            "and the updater applies it only if restarted control and worker both report it. "
+            "The tool returns an owner confirmation URL (/oauth/update-confirm). After the owner confirms "
             "with their password, the independent updater applies the update without SSH and emits "
             "an update.terminal webhook event."
         ),
         annotations=WRITE_SAFE,
         meta=write_meta,
     )
-    async def request_core_update(target: str = "latest") -> dict[str, Any]:
+    async def request_core_update(target: str = "latest", worker_slots: StrictInt | None = None) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
+            if "@" in target:
+                match = WORKER_SLOT_TARGET_RE.fullmatch(target)
+                if match is None:
+                    raise SelfUpdateError("Slot compatibility target must be vMAJOR.MINOR.PATCH@slots=1|2|3")
+                if worker_slots is not None:
+                    raise SelfUpdateError("Specify worker slots either in target or worker_slots, not both")
+                target, worker_slots = match.group(1), int(match.group(2))
             async with runtime.maintenance.async_admission():
-                return await asyncio.to_thread(runtime.self_update.create_update_request, target)
+                return await asyncio.to_thread(runtime.self_update.create_update_request, target, worker_slots)
         except (MaintenanceFenced, MaintenanceError) as exc:
             raise ToolError("Update requests are fenced by maintenance") from exc
         except SelfUpdateError as exc:

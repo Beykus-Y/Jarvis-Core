@@ -13,6 +13,8 @@ import stat
 import subprocess
 import sys
 import tarfile
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx2
@@ -24,8 +26,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from deploy.updater.auto_updater import (  # noqa: E402
+    AutoUpdateError,
     AutoUpdaterHooks,
+    apply_confirmed_request,
+    effective_worker_slots,
     process_pending_requests,
+    set_worker_slots_in_env_file,
+    validate_request_record,
+    validate_worker_slot_pair,
+    verify_worker_slots_report,
 )
 from deploy.updater.bootstrap_install import (  # noqa: E402
     BootstrapError,
@@ -38,7 +47,7 @@ from jarvis_core.app import create_application  # noqa: E402
 from jarvis_core.auth import hash_password  # noqa: E402
 from jarvis_core.config import Settings  # noqa: E402
 from jarvis_core.db import AUTH_SCHEMA, SCHEMA  # noqa: E402
-from jarvis_core.self_update import ReleaseCandidate, SelfUpdateManager  # noqa: E402
+from jarvis_core.self_update import ReleaseCandidate, SelfUpdateManager, _render_confirm_page  # noqa: E402
 
 COMMIT_NEW = "1" * 40
 COMMIT_V2 = "2" * 40
@@ -239,10 +248,101 @@ def _make_bootstrap_paths(root: Path) -> BootstrapPaths:
         "JARVIS_EXECUTOR_USER=jarvis-exec\n",
         encoding="utf-8",
     )
+    paths.worker_env_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.worker_env_file.write_text(
+        f"JARVIS_WORKER_ROOT={root / 'var/lib/jarvis-worker'}\nJARVIS_AGENT_MAX_CONCURRENCY=1\n",
+        encoding="utf-8",
+    )
     paths.secrets_key.write_bytes(b"super-secret-fernet-key-bytes")
     os.chmod(paths.secrets_key, 0o600)
     _create_legacy_v4_db(paths.database)
     return paths
+
+
+def test_worker_slot_request_is_strict_and_legacy_request_remains_unchanged(tmp_path: Path):
+    request = {
+        "schema_version": 1,
+        "repository": "Beykus-Y/Jarvis-Core",
+        "update_id": "upd_test0001",
+        "release_tag": "v0.2.6",
+        "commit": COMMIT_NEW,
+        "asset_name": f"jarvis-core-offline-{COMMIT_NEW}.tar.zst",
+        "asset_sha256": "a" * 64,
+        "expires_at": "2099-01-01T00:00:00Z",
+    }
+    assert "worker_slots" not in validate_request_record(request)
+    for invalid in (True, False, 0, 4, "2", 2.0):
+        with pytest.raises(AutoUpdateError, match="worker_slots"):
+            validate_request_record({**request, "schema_version": 2, "worker_slots": invalid})
+    for valid in (1, 2, 3):
+        assert validate_request_record({**request, "schema_version": 2, "worker_slots": valid})["worker_slots"] == valid
+    with pytest.raises(AutoUpdateError, match="schema_version"):
+        validate_request_record({**request, "worker_slots": 2})
+
+    env_file = tmp_path / "worker.env"
+    original = b"# keep\nJARVIS_AGENT_MAX_CONCURRENCY=1\nCPU_LIMIT=2\n"
+    env_file.write_bytes(original)
+    returned = set_worker_slots_in_env_file(env_file, 3)
+    assert returned == original
+    assert env_file.read_bytes() == b"# keep\nJARVIS_AGENT_MAX_CONCURRENCY=3\nCPU_LIMIT=2\n"
+    with pytest.raises(AutoUpdateError, match="integer"):
+        set_worker_slots_in_env_file(env_file, True)
+
+    verify_worker_slots_report(
+        {"resource_limits": {"max_concurrency": 2}, "worker_runtime": {"status": "ready", "max_concurrency": 2}},
+        2,
+    )
+    with pytest.raises(AutoUpdateError, match="worker"):
+        verify_worker_slots_report(
+            {"resource_limits": {"max_concurrency": 2}, "worker_runtime": {"status": "unknown"}}, 2
+        )
+
+    core_env = tmp_path / "control.env"
+    worker_env = tmp_path / "isolated-worker.env"
+    core_env.write_text("JARVIS_AGENT_MAX_CONCURRENCY=2\n", encoding="utf-8")
+    worker_env.write_text("JARVIS_AGENT_MAX_CONCURRENCY=1\n", encoding="utf-8")
+    before = (core_env.read_bytes(), worker_env.read_bytes())
+    with pytest.raises(AutoUpdateError, match="disagree"):
+        validate_worker_slot_pair(core_env, worker_env)
+    assert (core_env.read_bytes(), worker_env.read_bytes()) == before
+    worker_env.write_text("JARVIS_WORKER_ROOT=/tmp/worker\n", encoding="utf-8")
+    assert effective_worker_slots(worker_env) == 1
+
+
+def test_slot_pair_mismatch_fails_before_download_or_maintenance(tmp_path: Path):
+    paths = _make_bootstrap_paths(tmp_path)
+    core_before = paths.env_file.read_bytes()
+    worker_before = paths.worker_env_file.read_bytes()
+    paths.env_file.write_text(core_before.decode() + "JARVIS_AGENT_MAX_CONCURRENCY=2\n", encoding="utf-8")
+    paths.worker_env_file.write_text("JARVIS_AGENT_MAX_CONCURRENCY=1\n", encoding="utf-8")
+    before = (paths.env_file.read_bytes(), paths.worker_env_file.read_bytes())
+    calls: list[str] = []
+    request = {
+        "schema_version": 2,
+        "repository": "Beykus-Y/Jarvis-Core",
+        "update_id": "upd_test0002",
+        "release_tag": "v0.2.6",
+        "commit": COMMIT_NEW,
+        "asset_name": f"jarvis-core-offline-{COMMIT_NEW}.tar.zst",
+        "asset_sha256": "a" * 64,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "worker_slots": 3,
+    }
+    with pytest.raises(AutoUpdateError, match="disagree"):
+        apply_confirmed_request(
+            request,
+            paths=paths,
+            manage_systemd=False,
+            core_user=None,
+            hooks=AutoUpdaterHooks(
+                download_asset=lambda *_args: calls.append("download"),
+                begin_maintenance=lambda _token: calls.append("maintenance") or {},
+            ),
+        )
+    assert calls == []
+    assert (paths.env_file.read_bytes(), paths.worker_env_file.read_bytes()) == before
+    assert paths.env_file.read_bytes() != core_before
+    assert paths.worker_env_file.read_bytes() != worker_before
 
 
 def test_bootstrap_migrates_v4_to_v5_preserves_state_and_fences_first_boot(tmp_path: Path, monkeypatch):
@@ -372,7 +472,7 @@ class _FakeReleaseSource:
         return self.candidate
 
 
-def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Path):
+def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Path, monkeypatch):
     paths = _make_bootstrap_paths(tmp_path)
     # Create outbox dir owned by current user with strict non-group-writable parent chain.
     for parent in (tmp_path / "var", tmp_path / "var/lib", paths.updater_state_root):
@@ -394,8 +494,38 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
         oauth_password_hash=pw_hash,
         worker_root=tmp_path / "var/lib/jarvis-worker",
         executor_user="jarvis-exec",
+        agent_max_concurrency=1,
     )
     app_obj = create_application(settings)
+    # A separate disposable MCP runtime models the service after the updater's
+    # stop/start boundary while the updater fixture owns its own state DB.
+    probe_data_dir = tmp_path / "mcp-runtime-state"
+    probe_settings = replace(settings, data_dir=probe_data_dir, db_path=probe_data_dir / "jarvis.db")
+    probe_app = create_application(probe_settings)
+    probe_app.runtime.db.close()
+    probe_app.runtime.db.open()
+    worker_identity_path = settings.worker_root / "worker-identity.json"
+    settings.worker_root.mkdir(parents=True, exist_ok=True)
+
+    def _live_limits_after_restart(control_slots: int, worker_slots: int) -> dict[str, object]:
+        probe_app.runtime.agents.settings = replace(
+            probe_app.runtime.agents.settings, agent_max_concurrency=control_slots
+        )
+        worker_identity_path.write_text(
+            json.dumps(
+                {
+                    "worker_epoch": "epoch_" + ("a" * 32),
+                    "pid": os.getpid(),
+                    "heartbeat_at": datetime.now(timezone.utc).isoformat(),
+                    "max_concurrency": worker_slots,
+                    "cpu_limit": 2,
+                    "memory_limit_mb": 2048,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return probe_app.runtime.agents.limits()
+
     app_obj.runtime.self_update = SelfUpdateManager(
         settings,
         release_source=_FakeReleaseSource(
@@ -411,11 +541,31 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
             )
         ),
     )
+    monkeypatch.setattr(
+        "jarvis_core.self_update.get_installed_identity",
+        lambda: {"core": {"commit": "9" * 40, "version": "0.2.5"}},
+    )
+    release_source = app_obj.runtime.self_update.release_source
+    app_obj.runtime.self_update.release_source = _FakeReleaseSource(
+        ReleaseCandidate(
+            tag=TAG_V2,
+            commit="9" * 40,
+            asset_name=f"jarvis-core-offline-{'9' * 40}.tar.zst",
+            asset_sha256=bundle_sha,
+            updater_asset_name=None,
+            updater_asset_sha256=None,
+            published_at="2026-12-05T16:00:00Z",
+            html_url=f"https://github.com/Beykus-Y/Jarvis-Core/releases/tag/{TAG_V2}",
+        )
+    )
+    with pytest.raises(ValueError, match="currently installed release"):
+        app_obj.runtime.self_update.create_update_request("latest", worker_slots=2)
+    app_obj.runtime.self_update.release_source = release_source
     # Re-register route pointing to test manager via TestClient on custom manager route
     from jarvis_core.self_update import register_update_confirm_route
 
     # Step 1: Jarvis requests update -> gets confirmation URL
-    req = app_obj.runtime.self_update.create_update_request("latest")
+    req = app_obj.runtime.self_update.create_update_request("latest", worker_slots=2)
     assert req["status"] == "pending_owner_confirmation"
     assert req["confirm_url"].startswith("https://jarvis.beykus.fun/oauth/update-confirm?")
     update_id = req["update_id"]
@@ -427,8 +577,13 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
     assert not (paths.update_requests_dir / f"{update_id}.json").exists()
 
     # Step 3: Owner confirms with valid password -> queued in update-requests/
+    pending = app_obj.runtime.self_update.load_pending(update_id, token)
+    assert (
+        pending and "Worker slots</dt><dd>2" in _render_confirm_page(record=pending, confirm_token=token).body.decode()
+    )
     approved = app_obj.runtime.self_update.approve_pending(update_id, token, "OwnerSecret123!")
     assert approved["update_id"] == update_id
+    assert approved["worker_slots"] == 2
     assert (paths.update_requests_dir / f"{update_id}.json").is_file()
 
     # Step 4: Independent updater processes queued request -> applies & writes TerminalOutcome to outbox!
@@ -436,6 +591,27 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
         src = sums_file if name == "SHA256SUMS" else bundle
         dst.write_bytes(src.read_bytes())
         return dst
+
+    import deploy.updater.auto_updater as auto_updater_module
+
+    original_set_slots = auto_updater_module.set_worker_slots_in_env_file
+    expected_update_id = {"id": update_id}
+
+    def _assert_backups_precede_mutation(path: Path, slots: int) -> bytes:
+        backup_dir = paths.backup_root / expected_update_id["id"]
+        assert (backup_dir / "jarvis.env").is_file()
+        assert (backup_dir / "worker.env").is_file()
+        if path == paths.env_file:
+            assert (backup_dir / "jarvis.env").read_bytes() == paths.env_file.read_bytes()
+            assert (backup_dir / "worker.env").read_bytes() == paths.worker_env_file.read_bytes()
+            assert (backup_dir / "previous-release.txt").read_text(encoding="utf-8").strip() == os.readlink(
+                paths.current_link
+            )
+        assert stat.S_IMODE((backup_dir / "jarvis.env").stat().st_mode) == 0o600
+        assert stat.S_IMODE((backup_dir / "worker.env").stat().st_mode) == 0o600
+        return original_set_slots(path, slots)
+
+    monkeypatch.setattr(auto_updater_module, "set_worker_slots_in_env_file", _assert_backups_precede_mutation)
 
     outcomes = process_pending_requests(
         paths=paths,
@@ -445,6 +621,7 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
             download_asset=_fake_download,
             begin_maintenance=lambda _tok: {"mode": "health_only", "active": 0, "generation": 7},
             health_check=lambda _tok, _gen: {"ok": True},
+            agent_limits_check=lambda _tok: _live_limits_after_restart(2, 2),
             resume_maintenance=lambda _tok, _gen: {"mode": "normal", "generation": 7},
         ),
     )
@@ -452,6 +629,8 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
     assert outcomes[0]["status"] == "succeeded"
     assert outcomes[0]["rollback"] == "not_needed"
     assert os.readlink(paths.current_link) == str(paths.release_root / COMMIT_V2)
+    assert "JARVIS_AGENT_MAX_CONCURRENCY=2" in paths.env_file.read_text(encoding="utf-8")
+    assert "JARVIS_AGENT_MAX_CONCURRENCY=2" in paths.worker_env_file.read_text(encoding="utf-8")
 
     outbox_path = Path(outcomes[0]["outbox_file"])
     assert outbox_path.is_file()
@@ -466,8 +645,11 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
     assert replayed == []
 
     # Step 6: Health check failure triggers automatic rollback and writes rolled_back outcome!
-    req2 = app_obj.runtime.self_update.create_update_request("latest")
+    before_core_env = paths.env_file.read_bytes()
+    before_worker_env = paths.worker_env_file.read_bytes()
+    req2 = app_obj.runtime.self_update.create_update_request("latest", worker_slots=3)
     uid2 = req2["update_id"]
+    expected_update_id["id"] = uid2
     tok2 = req2["confirm_url"].split("token=")[1]
     app_obj.runtime.self_update.approve_pending(uid2, tok2, "OwnerSecret123!")
 
@@ -481,13 +663,18 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
         hooks=AutoUpdaterHooks(
             download_asset=_fake_download,
             begin_maintenance=lambda _tok: {"mode": "health_only", "active": 0, "generation": 8},
-            health_check=_fail_health,
+            health_check=lambda _tok, _gen: {"ok": True},
+            agent_limits_check=lambda _tok: _live_limits_after_restart(3, 2),
             resume_maintenance=lambda _tok, _gen: {"mode": "normal", "generation": 8},
         ),
     )
     assert len(outcomes2) == 1
     assert outcomes2[0]["status"] == "rolled_back"
     assert outcomes2[0]["rollback"] == "completed"
+    assert paths.env_file.read_bytes() == before_core_env
+    assert paths.worker_env_file.read_bytes() == before_worker_env
+    assert probe_app.runtime.agents.limits()["worker_runtime"]["status"] == "mismatch"
+    probe_app.runtime.db.close()
     # Verify register_update_confirm_route symbol is importable and callable
     assert callable(register_update_confirm_route)
 
