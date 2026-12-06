@@ -155,7 +155,7 @@ async def test_modern_client_tools_lifecycle(server):
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"
-        assert ping["version"] == "0.2.8"
+        assert ping["version"] == "0.2.9"
         assert ping["installed"]["core"]["version"] != "unknown"
         assert ping["installed"]["core"]["commit"] == "unknown"
 
