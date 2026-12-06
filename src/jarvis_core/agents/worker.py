@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import secrets
 import signal
 import subprocess
 import threading
@@ -18,14 +19,24 @@ from typing import Any
 
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .quota import snapshot_from_limits
-from .resources import ProcessTracker, ResourceGovernor
+from .resources import ProcessTracker, ResourceGovernor, sample_process_tree
 from .util import child_environment, disk_usage, read_tail, secure_read_text
+from .worker_memory import WorkerMemoryUnavailable, decide_additional_lanes, read_worker_slice_memory
 from .worker_protocol import (
     WorkerProtocolError,
     atomic_write_json,
     read_json,
     validate_spec_paths,
     write_text_atomic,
+)
+from .worker_reservation import (
+    DEFAULT_PRESSURE_MARGIN_BYTES,
+    DEFAULT_RESERVATION_BYTES,
+    read_reservation_ack,
+    read_reservation_request,
+    reservation_required,
+    verify_reservation,
+    write_reservation_ack,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,6 +61,8 @@ class WorkerConfig:
     cpu_limit: int = 2
     memory_limit_mb: int = 2048
     max_concurrency: int = 1
+    reservation_bytes: int = DEFAULT_RESERVATION_BYTES
+    memory_safety_margin_bytes: int = DEFAULT_PRESSURE_MARGIN_BYTES
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_concurrency <= 3:
@@ -90,6 +103,11 @@ class AgentWorker:
         self._lane_queue: queue.Queue[tuple[Path, Path] | None] = queue.Queue()
         self._active_processes: dict[str, int] = {}
         self._active_processes_lock = threading.Lock()
+        self._reservation_lock = threading.RLock()
+        self._worker_epoch = "epoch_" + secrets.token_urlsafe(32)
+        self._active_reservations: dict[str, tuple[int, int]] = {}
+        self._identity_updated = 0.0
+        self._control_uid: int | None = None
         self._governor = ResourceGovernor(
             cpu_limit=config.cpu_limit,
             memory_limit_mb=config.memory_limit_mb,
@@ -108,9 +126,15 @@ class AgentWorker:
             for index in range(self.config.max_concurrency)
         ]
         try:
+            if reservation_required(self.config.max_concurrency):
+                self._control_uid = self.worker_root.stat().st_uid
+                self._write_worker_identity()
             for lane in lanes:
                 lane.start()
             while not self._stop.is_set():
+                if reservation_required(self.config.max_concurrency):
+                    self._refresh_worker_identity()
+                    self._service_reservations()
                 tasks = sorted(self.tasks_root.iterdir()) if self.tasks_root.exists() else []
                 worked = False
                 for directory in tasks:
@@ -136,6 +160,12 @@ class AgentWorker:
                         self._reap_claimed(directory)
                         worked = True
                     elif capacity_available:
+                        if reservation_required(self.config.max_concurrency) and not self._reservation_is_current(
+                            directory
+                        ):
+                            with self._inflight_lock:
+                                self._inflight.discard(directory)
+                            continue
                         self._lane_queue.put_nowait((spec_path, directory))
                         worked = True
                 if not worked:
@@ -164,12 +194,163 @@ class AgentWorker:
                 # lock owner. The next service process will reap any claim without status.
                 os._exit(1)  # noqa: PLR1722 - last-resort bounded shutdown
             self._mark_pending_on_shutdown()
+            self._remove_worker_identity()
             self._release_lock()
             logger.info("Agent worker stopped")
         return 0
 
     def _on_signal(self, _signum, _frame) -> None:
         self._stop.set()
+
+    def _write_worker_identity(self) -> None:
+        atomic_write_json(
+            self.worker_root / "worker-identity.json",
+            {"worker_epoch": self._worker_epoch, "pid": os.getpid(), "heartbeat_at": _now()},
+            root=self.worker_root,
+            mode=0o660,
+        )
+        self._identity_updated = time.monotonic()
+
+    def _refresh_worker_identity(self) -> None:
+        if time.monotonic() - self._identity_updated >= max(1, self.config.heartbeat_seconds):
+            self._write_worker_identity()
+
+    def _remove_worker_identity(self) -> None:
+        path = self.worker_root / "worker-identity.json"
+        identity = read_json(path, root=self.worker_root, allowed_uids={os.getuid()}, max_bytes=1024)
+        if identity is not None and identity.get("worker_epoch") == self._worker_epoch:
+            with suppress(OSError):
+                path.unlink()
+
+    def _service_reservations(self) -> None:
+        if self._control_uid is None:
+            return
+        try:
+            directories = sorted(self.tasks_root.iterdir())
+        except OSError:
+            return
+        for directory in directories:
+            if not directory.is_dir():
+                continue
+            request = read_reservation_request(
+                self.worker_root,
+                directory.name,
+                allowed_uids={self._control_uid},
+            )
+            if request is None:
+                continue
+            if request["state"] == "release":
+                write_reservation_ack(
+                    self.worker_root,
+                    request,
+                    state="released",
+                    reason="cancelled",
+                    worker_epoch=self._worker_epoch,
+                    memory_current_bytes=None,
+                    memory_max_bytes=None,
+                )
+                continue
+            ack = read_reservation_ack(self.worker_root, request, allowed_uids={os.getuid()})
+            if ack is not None and ack["state"] == "reserved" and ack["worker_epoch"] == self._worker_epoch:
+                continue
+            with self._reservation_lock:
+                self._evaluate_reservation(request)
+
+    def _evaluate_reservation(self, request: dict[str, Any]) -> bool:
+        try:
+            memory = read_worker_slice_memory()
+        except WorkerMemoryUnavailable:
+            write_reservation_ack(
+                self.worker_root,
+                request,
+                state="rejected",
+                reason="memory_unknown",
+                worker_epoch=self._worker_epoch,
+                memory_current_bytes=None,
+                memory_max_bytes=None,
+            )
+            return False
+        reserved = self._reserved_bytes(excluding=request["task_id"])
+        threshold = memory.maximum_bytes - self.config.memory_safety_margin_bytes
+        decision = decide_additional_lanes(
+            memory,
+            reserved_bytes=reserved,
+            reservation_per_lane_bytes=request["reservation_bytes"],
+            pressure_threshold_bytes=threshold,
+        )
+        if decision.allowed:
+            write_reservation_ack(
+                self.worker_root,
+                request,
+                state="reserved",
+                reason="within_budget",
+                worker_epoch=self._worker_epoch,
+                memory_current_bytes=memory.current_bytes,
+                memory_max_bytes=memory.maximum_bytes,
+                total_reserved_bytes=reserved,
+                pressure_threshold_bytes=threshold,
+            )
+            return True
+        write_reservation_ack(
+            self.worker_root,
+            request,
+            state="rejected",
+            reason="memory_pressure",
+            worker_epoch=self._worker_epoch,
+            memory_current_bytes=memory.current_bytes,
+            memory_max_bytes=memory.maximum_bytes,
+            total_reserved_bytes=reserved,
+            pressure_threshold_bytes=threshold if threshold > 0 else None,
+        )
+        return False
+
+    def _reserved_bytes(self, *, excluding: str) -> int:
+        total = 0
+        for directory in self.tasks_root.iterdir():
+            task_id = directory.name
+            if task_id == excluding or not directory.is_dir():
+                continue
+            if (directory / "status.json").exists():
+                continue
+            active = self._active_reservations.get(task_id)
+            if active is not None:
+                reserved_bytes, pid = active
+                sample = sample_process_tree(pid)
+                total += max(0, reserved_bytes - sample.rss_bytes)
+                continue
+            if self._control_uid is None:
+                continue
+            request = read_reservation_request(
+                self.worker_root,
+                task_id,
+                allowed_uids={self._control_uid},
+            )
+            if request is None or request["state"] != "reserve":
+                continue
+            ack = read_reservation_ack(self.worker_root, request, allowed_uids={os.getuid()})
+            if ack is not None and ack["state"] == "reserved" and ack["worker_epoch"] == self._worker_epoch:
+                total += request["reservation_bytes"]
+        return total
+
+    def _reservation_for(self, directory: Path) -> dict[str, Any] | None:
+        if self._control_uid is None:
+            return None
+        request = read_reservation_request(
+            self.worker_root,
+            directory.name,
+            allowed_uids={self._control_uid},
+        )
+        if request is None or request["state"] != "reserve":
+            return None
+        ack = read_reservation_ack(self.worker_root, request, allowed_uids={os.getuid()})
+        if verify_reservation(request, ack, expected_worker_epoch=self._worker_epoch) is None:
+            return None
+        return request
+
+    def _reservation_is_current(self, directory: Path) -> bool:
+        if self._control_uid is None:
+            return False
+        return self._reservation_for(directory) is not None
 
     def _run_lane(self) -> None:
         while True:
@@ -259,7 +440,13 @@ class AgentWorker:
         except WorkerProtocolError as exc:
             self._write_status(directory, {"state": "failed", "stop_reason": "invalid_spec", "error": str(exc)})
             return True
-        return self._execute(spec, directory)
+        reservation = None
+        if reservation_required(self.config.max_concurrency):
+            reservation = self._reservation_for(directory)
+            if reservation is None:
+                self._write_admission_deferred(directory, "reservation_lost")
+                return True
+        return self._execute(spec, directory, reservation_request=reservation)
 
     def _reap_claimed(self, directory: Path) -> bool:
         status_path = directory / "status.json"
@@ -284,7 +471,13 @@ class AgentWorker:
         )
         return True
 
-    def _execute(self, spec: dict[str, Any], directory: Path) -> bool:
+    def _execute(
+        self,
+        spec: dict[str, Any],
+        directory: Path,
+        *,
+        reservation_request: dict[str, Any] | None = None,
+    ) -> bool:
         started_at: str | None = None
         started_path = Path(spec["started_path"])
         status_path = Path(spec["status_path"])
@@ -343,16 +536,32 @@ class AgentWorker:
             if self._stop.is_set() or cancel_reason:
                 self._write_stopped_before_start(directory, cancel_reason or "worker_shutdown")
                 return True
-            process = subprocess.Popen(
-                spec["argv"],
-                cwd=str(workdir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout_handle,
-                stderr=stderr_handle,
-                start_new_session=True,
-                close_fds=True,
-            )
+            spawn_kwargs = {
+                "args": spec["argv"],
+                "cwd": str(workdir),
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": stdout_handle,
+                "stderr": stderr_handle,
+                "start_new_session": True,
+                "close_fds": True,
+            }
+            if reservation_request is None and reservation_required(self.config.max_concurrency):
+                self._write_admission_deferred(directory, "reservation_lost")
+                return True
+            if reservation_request is None:
+                process = subprocess.Popen(**spawn_kwargs)
+            else:
+                with self._reservation_lock:
+                    fresh_request = self._reservation_for(directory)
+                    if fresh_request is None or not self._evaluate_reservation(fresh_request):
+                        self._write_admission_deferred(directory, "worker_memory_pressure")
+                        return True
+                    process = subprocess.Popen(**spawn_kwargs)
+                    self._active_reservations[fresh_request["task_id"]] = (
+                        fresh_request["reservation_bytes"],
+                        process.pid,
+                    )
             # Only a successfully spawned provider process counts as started.
             # In particular, a launch OSError must not produce task.started.
             started_at = _now()
@@ -545,11 +754,27 @@ class AgentWorker:
             if process is not None:
                 with self._active_processes_lock:
                     self._active_processes.pop(str(directory), None)
+                if reservation_request is not None:
+                    with self._reservation_lock:
+                        self._active_reservations.pop(reservation_request["task_id"], None)
             if stdout_handle is not None:
                 stdout_handle.close()
             if stderr_handle is not None:
                 stderr_handle.close()
         return True
+
+    def _write_admission_deferred(self, directory: Path, reason: str) -> None:
+        self._write_status(
+            directory,
+            {
+                "state": "deferred",
+                "stop_reason": reason,
+                "started_at": None,
+                "finished_at": _now(),
+                "exit_code": None,
+                "error": reason,
+            },
+        )
 
     def _write_stopped_before_start(self, directory: Path, reason: str) -> None:
         state = {

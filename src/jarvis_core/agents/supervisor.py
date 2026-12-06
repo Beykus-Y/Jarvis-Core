@@ -56,6 +56,17 @@ from .worker_protocol import (
 from .worker_protocol import (
     task_dir as worker_task_dir,
 )
+from .worker_reservation import (
+    DEFAULT_RESERVATION_BYTES,
+    MAX_TTL_SECONDS,
+    VerifiedReservation,
+    make_reservation_request,
+    read_reservation_ack,
+    renew_reservation_request,
+    reservation_required,
+    verify_reservation,
+    write_reservation_request,
+)
 from .worktrees import WorktreeManager
 
 logger = logging.getLogger(__name__)
@@ -80,6 +91,8 @@ class AgentSupervisor:
         )
         self._stop = asyncio.Event()
         self._active: dict[str, asyncio.Task[None]] = {}
+        self._reservations: dict[str, dict[str, Any]] = {}
+        self._claimed_reservations: set[str] = set()
         self._trackers: dict[str, ProcessTracker] = {}
         self._memory_violation = False
         self._lock_handle = None
@@ -136,6 +149,8 @@ class AgentSupervisor:
                     if self._state_task is not None:
                         await asyncio.gather(self._state_task, return_exceptions=True)
                         self._state_task = None
+                if mode != "normal":
+                    await self._release_pending_reservations()
                 if mode in {"health_only", "error"}:
                     if self._active:
                         self._reap_finished()
@@ -148,18 +163,45 @@ class AgentSupervisor:
                     await asyncio.sleep(self.settings.supervisor_poll_seconds)
                     continue
                 self._reap_finished()
+                await self._release_stale_pending_reservations()
+                if self.settings.agent_max_concurrency > 1 and not self.settings.worker_isolated:
+                    logger.error("Concurrency above one requires the isolated executor worker")
+                    await asyncio.sleep(self.settings.supervisor_poll_seconds)
+                    continue
                 while len(self._active) < self.settings.agent_max_concurrency:
                     queued_id = self.repository.next_queued_id()
                     if queued_id is None:
                         break
+                    reservation_proof = None
+                    if reservation_required(self.settings.agent_max_concurrency):
+                        queued_task = self.repository.get_if_exists(queued_id)
+                        if queued_task is None or queued_task["status"] != "queued" or queued_task["cancel_requested"]:
+                            await self._release_task_reservation(queued_id)
+                            break
+                        try:
+                            reservation_proof = self._verified_task_reservation(queued_task)
+                        except (OSError, ValueError, RuntimeError):
+                            logger.info("Worker reservation is unavailable for queued task %s", queued_id)
+                            break
+                        if reservation_proof is None:
+                            await self._release_stale_pending_reservations()
+                            break
                     try:
                         activity_token = await asyncio.to_thread(self.maintenance.start_worker_activity, queued_id)
                     except Exception:
                         break
-                    task = self.repository.claim_next()
+                    task = (
+                        self.repository.claim_reserved(reservation_proof)
+                        if reservation_proof is not None
+                        else self.repository.claim_next()
+                    )
                     if task is None:
                         await asyncio.to_thread(self.maintenance.finish_worker_activity, activity_token)
+                        if reservation_proof is not None:
+                            await self._release_task_reservation(queued_id)
                         break
+                    if reservation_proof is not None:
+                        self._claimed_reservations.add(task["id"])
                     worker = asyncio.create_task(
                         self._run_task_with_activity(task, activity_token), name=f"agent-task-{task['id']}"
                     )
@@ -168,6 +210,7 @@ class AgentSupervisor:
         finally:
             await self._stop_git_sync_server()
             await self._shutdown_active()
+            await self._release_pending_reservations()
             await self._stop_background()
             if database_open:
                 self.db.close()
@@ -261,10 +304,148 @@ class AgentSupervisor:
                 self.maintenance.finish_worker_activity(token)
 
     async def _run_task_with_activity(self, task: dict[str, Any], token: str) -> None:
+        task_id = task["id"]
+        renewal = None
+        if task_id in self._claimed_reservations:
+            renewal = asyncio.create_task(self._reservation_heartbeat(task_id))
         try:
             await self._run_task(task)
         finally:
+            if renewal is not None:
+                renewal.cancel()
+                await asyncio.gather(renewal, return_exceptions=True)
+            self._claimed_reservations.discard(task_id)
+            await self._release_task_reservation(task_id)
             await asyncio.to_thread(self.maintenance.finish_worker_activity, token)
+
+    def _ensure_task_reservation(self, task: dict[str, Any]) -> dict[str, Any]:
+        root = self.settings.worker_root
+        if root is None:
+            raise RuntimeError("isolated worker root is required for reservation admission")
+        task_id, run_id = task["id"], task["run_id"]
+        directory = worker_task_dir(root, task_id)
+        ensure_shared_dir(directory, self.settings.executor_group)
+        request = self._reservations.get(task_id)
+        if request is not None and request["run_id"] != run_id:
+            self._write_reservation_release(request)
+            request = None
+        if request is None:
+            request = make_reservation_request(
+                task_id=task_id,
+                run_id=run_id,
+                reservation_bytes=DEFAULT_RESERVATION_BYTES,
+                ttl_seconds=MAX_TTL_SECONDS,
+            )
+        else:
+            remaining = parse_iso(request["expires_at"]).timestamp() - time.time()
+            if remaining <= 0:
+                request = make_reservation_request(
+                    task_id=task_id,
+                    run_id=run_id,
+                    reservation_bytes=DEFAULT_RESERVATION_BYTES,
+                    ttl_seconds=MAX_TTL_SECONDS,
+                )
+            elif remaining <= MAX_TTL_SECONDS / 2:
+                request = renew_reservation_request(request, ttl_seconds=MAX_TTL_SECONDS)
+        self._reservations[task_id] = request
+        write_reservation_request(root, request)
+        return request
+
+    def _current_worker_identity(self) -> dict[str, Any] | None:
+        root = self.settings.worker_root
+        if root is None:
+            return None
+        identity = secure_read_json(
+            root,
+            root / "worker-identity.json",
+            allowed_uids=self._spool_uids,
+            max_bytes=1024,
+        )
+        if identity is None or set(identity) != {"worker_epoch", "pid", "heartbeat_at"}:
+            return None
+        epoch, pid, heartbeat = identity.get("worker_epoch"), identity.get("pid"), identity.get("heartbeat_at")
+        if not isinstance(epoch, str) or len(epoch) < 32 or not epoch.startswith("epoch_"):
+            return None
+        if type(pid) is not int or pid <= 0 or not isinstance(heartbeat, str):
+            return None
+        try:
+            age = time.time() - parse_iso(heartbeat).timestamp()
+        except (ValueError, OverflowError):
+            return None
+        if age < -5 or age > self.settings.worker_heartbeat_stale_seconds:
+            return None
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            pass
+        except OSError:
+            return None
+        return identity
+
+    def _verified_task_reservation(self, task: dict[str, Any]) -> VerifiedReservation | None:
+        request = self._ensure_task_reservation(task)
+        identity = self._current_worker_identity()
+        if identity is None:
+            return None
+        ack = read_reservation_ack(
+            self.settings.worker_root,  # type: ignore[arg-type]
+            request,
+            allowed_uids=self._spool_uids,
+        )
+        return verify_reservation(request, ack, expected_worker_epoch=identity["worker_epoch"])
+
+    async def _release_stale_pending_reservations(self) -> None:
+        for task_id in tuple(self._reservations):
+            if task_id in self._claimed_reservations:
+                continue
+            row = self.repository.get_if_exists(task_id)
+            if row is None or row["status"] != "queued" or row["cancel_requested"]:
+                await self._release_task_reservation(task_id)
+
+    async def _release_pending_reservations(self) -> None:
+        for task_id in tuple(self._reservations):
+            if task_id not in self._claimed_reservations:
+                await self._release_task_reservation(task_id)
+
+    async def _release_task_reservation(self, task_id: str) -> None:
+        request = self._reservations.pop(task_id, None)
+        if request is not None:
+            self._write_reservation_release(request)
+
+    def _write_reservation_release(self, request: dict[str, Any]) -> None:
+        root = self.settings.worker_root
+        if root is None:
+            return
+        try:
+            write_reservation_request(root, request, state="release")
+        except OSError:
+            logger.info("Could not release worker memory reservation for %s", request.get("task_id"))
+
+    async def _reservation_heartbeat(self, task_id: str) -> None:
+        while not self._stop.is_set() and task_id in self._claimed_reservations:
+            await asyncio.sleep(MAX_TTL_SECONDS / 3)
+            request = self._reservations.get(task_id)
+            if request is None or self._stop.is_set():
+                return
+            try:
+                expires_at = parse_iso(request["expires_at"]).timestamp()
+                if expires_at - time.time() <= MAX_TTL_SECONDS / 2:
+                    if expires_at <= time.time():
+                        task = self.repository.get_if_exists(task_id)
+                        if task is None:
+                            return
+                        request = make_reservation_request(
+                            task_id=task_id,
+                            run_id=task["run_id"],
+                            reservation_bytes=DEFAULT_RESERVATION_BYTES,
+                            ttl_seconds=MAX_TTL_SECONDS,
+                        )
+                    else:
+                        request = renew_reservation_request(request, ttl_seconds=MAX_TTL_SECONDS)
+                    self._reservations[task_id] = request
+                    write_reservation_request(self.settings.worker_root, request)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                logger.info("Worker memory reservation renewal is unavailable for %s", task_id)
 
     async def _stop_background(self) -> None:
         for task in (self._monitor_task, self._state_task):
@@ -958,6 +1139,33 @@ class AgentSupervisor:
             while time.monotonic() < start_deadline:
                 status = self._spool_json(status_path)
                 if status is not None:
+                    if status.get("state") == "deferred":
+                        if self.repository.defer_reserved_start(task_id, task["run_id"]):
+                            for filename in (
+                                "launch.json",
+                                "claimed",
+                                "started.json",
+                                "status.json",
+                                "progress.json",
+                                "stdout.log",
+                                "stderr.log",
+                                "heartbeat",
+                                "cancel",
+                            ):
+                                with suppress(OSError):
+                                    (task_dir / filename).unlink()
+                            return
+                        fresh = self.repository.get(task_id)
+                        if fresh["cancel_requested"]:
+                            await self._finish_without_process(task, status="cancelled", stop_reason="cancelled")
+                        else:
+                            await self._finish_without_process(
+                                task,
+                                status="interrupted",
+                                stop_reason="reservation_state_changed",
+                                error="memory admission could not safely defer this claim",
+                            )
+                        return
                     await self._finalize_worker(task, spec, status)
                     return
                 started = self._spool_json(started_path)

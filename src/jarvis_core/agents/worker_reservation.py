@@ -21,6 +21,8 @@ from .worker_protocol import atomic_write_json
 SCHEMA_VERSION = 1
 DEFAULT_TTL_SECONDS = 15
 MAX_TTL_SECONDS = 30
+DEFAULT_RESERVATION_BYTES = 768 * 1024 * 1024
+DEFAULT_PRESSURE_MARGIN_BYTES = 128 * 1024 * 1024
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SAFE_NONCE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _REQUEST_FIELDS = {

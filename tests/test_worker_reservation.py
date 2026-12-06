@@ -271,3 +271,40 @@ def test_claim_reserved_task_matches_exact_queued_task_and_run_transactionally(t
         assert repository.get("task_01")["attempts"] == 1
     finally:
         database.close()
+
+
+def test_deferred_reserved_claim_returns_unstarted_task_without_spending_attempt(tmp_path):
+    database = Database(Settings(data_dir=tmp_path).database_path)
+    database.open()
+    repository = AgentRepository(database)
+    repository.create(
+        task_id="task_01",
+        run_id="run_01",
+        request_hash="hash",
+        project="demo",
+        project_path=str(tmp_path),
+        executor="opencode",
+        provider="opencode",
+        model="opencode/test-model",
+        reasoning=None,
+        subscription="test",
+        prompt="fixture only",
+        timeout_seconds=30,
+        branch=None,
+        worktree=None,
+    )
+    try:
+        claimed = repository.claim_next()
+        assert claimed is not None and claimed["attempts"] == 1
+        assert repository.defer_reserved_start("task_01", "run_other") is False
+        assert repository.defer_reserved_start("task_01", "run_01") is True
+        queued = repository.get("task_01")
+        assert queued["status"] == "queued"
+        assert queued["attempts"] == 0
+        assert queued["started_event_emitted"] == 0
+
+        assert repository.claim_next() is not None
+        repository.db.execute("UPDATE agent_tasks SET started_event_emitted=1 WHERE id='task_01'")
+        assert repository.defer_reserved_start("task_01", "run_01") is False
+    finally:
+        database.close()

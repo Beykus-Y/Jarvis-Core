@@ -146,6 +146,19 @@ class AgentRepository:
                 ).fetchone()
             )
 
+    def defer_reserved_start(self, task_id: str, run_id: str) -> bool:
+        """Return a not-yet-started reserved claim to the queue without spending an attempt."""
+
+        with self.db.transaction() as conn:
+            changed = conn.execute(
+                "UPDATE agent_tasks SET status='queued', attempts=MAX(0, attempts-1), heartbeat_at=NULL, "
+                "artifact_dir=NULL, stdout_path=NULL, stderr_path=NULL "
+                "WHERE id=? AND run_id=? AND status='starting' AND cancel_requested=0 "
+                "AND started_at IS NULL AND started_event_emitted=0",
+                (task_id, run_id),
+            )
+            return changed.rowcount == 1
+
     def next_queued_id(self) -> str | None:
         row = self.db.fetchone("SELECT id FROM agent_tasks WHERE status='queued' ORDER BY queued_at,id LIMIT 1")
         return str(row["id"]) if row is not None else None
