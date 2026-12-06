@@ -237,6 +237,13 @@ class AgentControlService:
                 "evidence": "unknown",
                 "measured_at": None,
             }
+        if not os.access(root, os.X_OK, effective_ids=True):
+            return {
+                "status": "unknown",
+                "reason_code": "worker_spool_not_traversable",
+                "evidence": "unknown",
+                "measured_at": None,
+            }
         identity = secure_read_json(
             root,
             root / "worker-identity.json",

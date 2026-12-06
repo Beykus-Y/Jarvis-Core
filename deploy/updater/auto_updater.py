@@ -442,6 +442,7 @@ def verify_worker_slots_report(report: Mapping[str, Any], slots: int) -> None:
         reason_code = worker.get("reason_code") if isinstance(worker, Mapping) else None
         allowed_reasons = {
             "worker_not_isolated",
+            "worker_spool_not_traversable",
             "worker_identity_unavailable_or_invalid",
             "worker_identity_pid_invalid",
             "worker_process_not_running",

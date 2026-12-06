@@ -684,7 +684,7 @@ async def main():
             hidden = await call_tool('get_agent_limits',{},54)
             hidden_worker = hidden.get('worker_runtime',{})
             assert hidden_worker.get('status') == 'unknown'
-            assert hidden_worker.get('reason_code') == 'worker_identity_unavailable_or_invalid'
+            assert hidden_worker.get('reason_code') == 'worker_spool_not_traversable'
         finally:
             os.chmod('/var/lib/jarvis-worker',0o2770)
         restored = await call_tool('get_agent_limits',{},55)

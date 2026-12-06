@@ -311,6 +311,14 @@ def test_worker_slot_request_is_strict_and_legacy_request_remains_unchanged(tmp_
             },
             2,
         )
+    with pytest.raises(AutoUpdateError, match="worker_spool_not_traversable"):
+        verify_worker_slots_report(
+            {
+                "resource_limits": {"max_concurrency": 2},
+                "worker_runtime": {"status": "unknown", "reason_code": "worker_spool_not_traversable"},
+            },
+            2,
+        )
 
     core_env = tmp_path / "control.env"
     worker_env = tmp_path / "isolated-worker.env"
