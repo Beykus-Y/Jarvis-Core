@@ -56,8 +56,12 @@ def require_disposable_runner() -> None:
     # on some hosted images and does not mean the manager API is unavailable.
     if not command(["systemctl", "show", "--property=Version", "--value"]):
         raise RuntimeError("systemd manager API did not respond")
-    if SLICE_FILE.exists() or command(["systemctl", "show", "--property=LoadState", "--value", SLICE_NAME], check=False) == "loaded":
-        raise RuntimeError("fixed acceptance slice already exists; refusing collision")
+    # systemd may report an implicit, not-yet-running slice as loaded just
+    # because it was queried. Reject concrete file/cgroup collisions instead.
+    if SLICE_FILE.exists():
+        raise RuntimeError("fixed acceptance slice file already exists; refusing collision")
+    if CGROUP_SLICE.exists():
+        raise RuntimeError("fixed acceptance slice cgroup already exists; refusing collision")
     if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
         raise RuntimeError("unified cgroup v2 is unavailable")
 
