@@ -234,7 +234,7 @@ raise SystemExit(2)
     path.chmod(0o755)
 
 
-def prepare_tasks(root: Path, fake: Path, ids: list[str], *, control_uid: int, worker_gid: int) -> None:
+def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
     tasks = root / "tasks"
     worktrees = root / "worktrees"
     tasks.mkdir(mode=0o770)
@@ -280,6 +280,13 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str], *, control_uid: int, w
             "unit": f"jarvis-agent-{task_id}",
         }
         write_json(task_dir / "launch.json", spec)
+
+
+def issue_reservation_requests(root: Path, ids: list[str], *, control_uid: int, worker_gid: int) -> None:
+    for task_id in ids:
+        spec = read_json(root / "tasks" / task_id / "launch.json")
+        if spec.get("task_id") != task_id:
+            raise RuntimeError("fixture task launch record is missing")
         # This fixture sizes fake, short-lived tasks only. Production retains
         # the 768 MiB reservation default; this value is not a RAM recommendation.
         request = make_reservation_request(
@@ -289,7 +296,7 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str], *, control_uid: int, w
             ttl_seconds=30,
         )
         write_reservation_request(root, request)
-        request_path = task_dir / "reservation-request.json"
+        request_path = root / "tasks" / task_id / "reservation-request.json"
         os.chown(request_path, control_uid, worker_gid)
         request_info = request_path.stat()
         if request_info.st_uid != control_uid or request_info.st_gid != worker_gid or request_info.st_mode & 0o007:
@@ -403,9 +410,7 @@ def main() -> int:
             ignore=shutil.ignore_patterns("__pycache__"),
         )
         ids = ["accept-1", "accept-2", "accept-3", "accept-4"]
-        prepare_tasks(root, fake, ids, control_uid=control_uid, worker_gid=worker_gid)
-        if any((root / "tasks" / task_id / "reservation-request.json").stat().st_uid != control_uid for task_id in ids):
-            raise RuntimeError("reservation requests were not written by the fixed control account")
+        prepare_tasks(root, fake, ids)
         test_scaffold_contract()
         test_cgroup_validator_negative_cases()
 
@@ -459,6 +464,17 @@ def main() -> int:
         worker_started = True
         command(args)
         control_group = command(["systemctl", "show", "--property=ControlGroup", "--value", unit])
+        wait_for(
+            lambda: read_json(root / "worker-identity.json").get("max_concurrency") == 3,
+            "worker identity to become ready",
+            timeout=15,
+        )
+        if (
+            Path(f"/proc/{int(command(['systemctl', 'show', '--property=MainPID', '--value', unit]))}").stat().st_uid
+            != worker_uid
+        ):
+            raise RuntimeError("worker service did not run under the fixed executor account")
+        issue_reservation_requests(root, ids, control_uid=control_uid, worker_gid=worker_gid)
 
         active_dir = root / "active"
 
@@ -492,7 +508,10 @@ def main() -> int:
                 request = read_reservation_request(root, task_id, allowed_uids={control_uid})
                 ack = read_reservation_ack(root, request, allowed_uids={worker_uid}) if request else None
                 per_task[task_id] = {
-                    "request": record(task_dir / "reservation-request.json", ("state",)),
+                    "request": record(
+                        task_dir / "reservation-request.json",
+                        ("state", "created_at", "expires_at"),
+                    ),
                     "ack": record(
                         task_dir / "reservation-ack.json",
                         ("state", "reason", "memory_current_bytes", "memory_max_bytes"),
