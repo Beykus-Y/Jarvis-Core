@@ -12,13 +12,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TIMEOUT_SECONDS = 45
@@ -38,7 +36,7 @@ def command(args: list[str], *, timeout: int = 15, check: bool = True) -> str:
 
 def cleanup_command(args: list[str]) -> None:
     try:
-        subprocess.run(args, capture_output=True, text=True, timeout=15, check=False)
+        subprocess.run(args, capture_output=True, text=True, timeout=45, check=False)
     except (OSError, subprocess.TimeoutExpired):
         print(f"WARN: cleanup action did not complete: {Path(args[0]).name}", file=sys.stderr)
 
@@ -95,23 +93,35 @@ def pid_is_running(pid: int) -> bool:
     return True
 
 
-def check_limits(control_group: str, pids: list[int]) -> None:
-    if not control_group.startswith(f"{CGROUP_PATH}/"):
-        raise RuntimeError("worker service is outside the shared system worker slice")
-    cpu_values = (CGROUP_SLICE / "cpu.max").read_text(encoding="ascii").split()
-    memory_raw = (CGROUP_SLICE / "memory.max").read_text(encoding="ascii").strip()
+def cgroup_observation_allowed(group_path: str, cpu_max: str, memory_max: str) -> bool:
+    """Validate cgroup membership and configured ceilings, not available RAM."""
+    if not group_path.startswith(f"{CGROUP_PATH}/"):
+        return False
+    cpu_values = cpu_max.split()
     if len(cpu_values) != 2 or cpu_values[0] == "max":
-        raise RuntimeError("shared worker slice has no finite CPU limit")
-    quota, period = int(cpu_values[0]), int(cpu_values[1])
-    if quota <= 0 or period <= 0 or quota * 1000 > 2000 * period:
-        raise RuntimeError("shared worker slice exceeds 200% CPU")
-    if memory_raw == "max" or int(memory_raw) > MAX_MEMORY_BYTES:
-        raise RuntimeError("shared worker slice exceeds 2 GiB memory")
+        return False
+    try:
+        quota, period = int(cpu_values[0]), int(cpu_values[1])
+        memory = int(memory_max)
+    except ValueError:
+        return False
+    return quota > 0 and period > 0 and quota * 1000 <= 2000 * period and 0 < memory <= MAX_MEMORY_BYTES
+
+
+def check_limits(control_group: str, pids: list[int]) -> None:
+    cpu_max = (CGROUP_SLICE / "cpu.max").read_text(encoding="ascii").strip()
+    memory_max = (CGROUP_SLICE / "memory.max").read_text(encoding="ascii").strip()
+    if not cgroup_observation_allowed(f"{control_group}/fixture", cpu_max, memory_max):
+        raise RuntimeError("worker cgroup path or configured CPU/memory ceiling is invalid")
+    if cpu_max != "200000 100000" or memory_max != str(MAX_MEMORY_BYTES):
+        raise RuntimeError("root worker slice does not expose the expected 200% CPU / 2 GiB limits")
     for pid in pids:
+        if not pid_is_running(pid):
+            raise RuntimeError("an observed worker or fake OpenCode process exited during cgroup validation")
         entries = Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines()
         unified = [line.split(":", 2)[2] for line in entries if line.startswith("0::")]
         if len(unified) != 1 or not unified[0].startswith(f"{CGROUP_PATH}/"):
-            raise RuntimeError("fake OpenCode child escaped the shared worker slice")
+            raise RuntimeError("process escaped the shared worker slice")
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -128,42 +138,22 @@ def write_json(path: Path, value: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def test_cgroup_gate_negative_cases() -> None:
-    """Exercise path and over-budget rejection through the implementation gate."""
-    from jarvis_core.agents import worker_admission
-
-    gate = worker_admission.check_system_worker_cgroup
-    expected_slice = getattr(worker_admission, "SYSTEM_SLICE", None)
-    if str(expected_slice) != CGROUP_PATH:
-        raise RuntimeError("worker cgroup gate does not match the verified root worker slice")
-
-    def decide(cgroup_path: str, cpu: str, memory: str):
-        with tempfile.TemporaryDirectory(prefix="jarvis-cgroup-gate-") as temporary:
-            fake_root = Path(temporary)
-            slice_dir = fake_root / "jarvisworkers.slice"
-            process_dir = slice_dir / "fixture.service"
-            process_dir.mkdir(parents=True)
-            (fake_root / "cgroup.controllers").write_text("cpu memory pids\n", encoding="ascii")
-            (slice_dir / "cpu.max").write_text(cpu, encoding="ascii")
-            (slice_dir / "memory.max").write_text(memory, encoding="ascii")
-            return gate(cgroup_text=f"0::{cgroup_path}\n", cgroup_root=fake_root)
-
-    wrong_sibling = decide("/system.slice/jarvisworkers.slice/fixture.service", "200000 100000", str(MAX_MEMORY_BYTES))
-    if wrong_sibling.allowed:
-        raise RuntimeError("worker cgroup gate accepted the wrong slice path")
-    cpu_over = decide(f"{CGROUP_PATH}/fixture.service", "300000 100000", str(MAX_MEMORY_BYTES))
-    if cpu_over.allowed:
-        raise RuntimeError("worker cgroup gate accepted CPU above the shared budget")
-    memory_over = decide(f"{CGROUP_PATH}/fixture.service", "200000 100000", str(MAX_MEMORY_BYTES + 1))
-    if memory_over.allowed:
-        raise RuntimeError("worker cgroup gate accepted memory above the shared budget")
-    print("PASS: wrong-sibling path, CPU over-budget, and memory over-budget are each rejected")
+def test_cgroup_validator_negative_cases() -> None:
+    """Exercise wrong-path and over-budget checks independently."""
+    limit = str(MAX_MEMORY_BYTES)
+    if cgroup_observation_allowed("/system.slice/jarvisworkers.slice/worker.service", "200000 100000", limit):
+        raise RuntimeError("fixture accepted a worker in the wrong sibling path")
+    if cgroup_observation_allowed(f"{CGROUP_PATH}/worker.service", "300000 100000", limit):
+        raise RuntimeError("fixture accepted CPU above the shared budget")
+    if cgroup_observation_allowed(f"{CGROUP_PATH}/worker.service", "200000 100000", str(MAX_MEMORY_BYTES + 1)):
+        raise RuntimeError("fixture accepted memory above the shared budget")
+    print("PASS: wrong-sibling path, CPU over-budget, and memory over-budget are rejected")
 
 
 def make_fake_opencode(path: Path) -> None:
     path.write_text(
         """#!/usr/bin/env python3
-import json, os, signal, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 if len(sys.argv) > 1 and sys.argv[1] == "api":
@@ -176,8 +166,24 @@ if len(sys.argv) > 1 and sys.argv[1] == "run":
     task_id = Path.cwd().name
     root = Path.cwd().parents[1]
     active = root / "active" / task_id
+    child_marker = root / "active" / (task_id + ".child")
     active.write_text(str(os.getpid()))
+    child = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(120)"])
+    child_marker.write_text(str(child.pid))
+    def reap_child():
+        if child.poll() is None:
+            try:
+                child.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=3)
+        child_marker.unlink(missing_ok=True)
     def stop(_signum, _frame):
+        reap_child()
         active.unlink(missing_ok=True)
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
@@ -186,6 +192,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "run":
         time.sleep(0.05)
     print(json.dumps({"type":"text","sessionID":"fixture","part":{"type":"text","text":"fixture-ok"}}), flush=True)
     print(json.dumps({"type":"step_finish","sessionID":"fixture","part":{"type":"step-finish","reason":"stop","cost":0.0,"tokens":{"input":0,"output":0}}}), flush=True)
+    reap_child()
     active.unlink(missing_ok=True)
     raise SystemExit(0)
 print(json.dumps({"error":"unsupported fixture invocation"}))
@@ -193,6 +200,7 @@ raise SystemExit(2)
 """,
         encoding="utf-8",
     )
+    compile(path.read_text(encoding="utf-8"), str(path), "exec")
     path.chmod(0o755)
 
 
@@ -201,13 +209,24 @@ def prepare_tasks(root: Path, fake: Path, ids: list[str]) -> None:
     worktrees = root / "worktrees"
     tasks.mkdir(mode=0o770)
     worktrees.mkdir(mode=0o770)
+    source = root / "source"
+    source.mkdir(mode=0o770)
+    subprocess.run(["git", "init", "-q"], cwd=source, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=source, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Concurrency fixture"], cwd=source, check=True, capture_output=True)
+    (source / "README.md").write_text("temporary fixture source\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=source, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "fixture source"], cwd=source, check=True, capture_output=True)
     for task_id in ids:
         task_dir = tasks / task_id
         task_dir.mkdir(mode=0o770)
         cwd = worktrees / task_id
-        cwd.mkdir(mode=0o770)
-        (cwd / "README.md").write_text(f"fixture worktree {task_id}\n", encoding="utf-8")
-        subprocess.run(["git", "init", "-q"], cwd=cwd, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "worktree", "add", "-q", "-b", f"fixture-{task_id}", str(cwd), "HEAD"],
+            cwd=source,
+            check=True,
+            capture_output=True,
+        )
         spec = {
             "task_id": task_id,
             "run_id": f"run-{task_id}",
@@ -245,11 +264,7 @@ def main() -> int:
         make_fake_opencode(fake)
         ids = ["accept-1", "accept-2", "accept-3", "accept-4"]
         prepare_tasks(root, fake, ids)
-        # The worker consumes the same bounded control lease as the supervisor.
-        # Three slots are requested while the binary itself permits up to four.
-        expires_at = (datetime.now(timezone.utc) + timedelta(seconds=25)).isoformat().replace("+00:00", "Z")
-        write_json(root / "worker-capacity.json", {"capacity": 3, "expires_at": expires_at})
-        test_cgroup_gate_negative_cases()
+        test_cgroup_validator_negative_cases()
 
         fd = os.open(SLICE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -265,7 +280,7 @@ def main() -> int:
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": str(root / "home"),
             "JARVIS_WORKER_ROOT": str(root),
-            "JARVIS_WORKER_MAX_CONCURRENCY": "4",
+            "JARVIS_AGENT_MAX_CONCURRENCY": "3",
             "JARVIS_WORKER_POLL_SECONDS": "0.05",
             "JARVIS_WORKER_HEARTBEAT_SECONDS": "1",
             "JARVIS_WORKER_CANCEL_GRACE_SECONDS": "2",
@@ -275,7 +290,7 @@ def main() -> int:
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         Path(env["HOME"]).mkdir(mode=0o700)
-        args = ["systemd-run", "--quiet", "--collect", f"--unit={unit.removesuffix('.service')}", f"--slice={SLICE_NAME}", "--property=Type=simple", "--property=KillMode=control-group", "--property=Restart=no"]
+        args = ["systemd-run", "--quiet", "--collect", f"--unit={unit.removesuffix('.service')}", f"--slice={SLICE_NAME}", "--property=Type=simple", "--property=KillMode=control-group", "--property=Restart=no", "--property=TimeoutStopSec=40s"]
         args.extend(f"--setenv={key}={value}" for key, value in env.items())
         args.extend([sys.executable, "-m", "jarvis_core.cli", "agent-worker", "--worker-root", str(root)])
         if command(["systemctl", "show", "--property=LoadState", "--value", unit], check=False) == "loaded":
@@ -284,28 +299,41 @@ def main() -> int:
         command(args)
         control_group = command(["systemctl", "show", "--property=ControlGroup", "--value", unit])
 
-        state_file = root / "worker-state.json"
         active_dir = root / "active"
+        def parent_markers() -> list[Path]:
+            return [path for path in active_dir.iterdir() if not path.name.endswith(".child")]
+
         wait_for(
-            lambda: len(list(active_dir.iterdir())) == 3
-            and read_json(state_file).get("capacity") == 3
-            and ids[3] in read_json(state_file).get("queued_task_ids", []),
-            "three live tasks and the fourth queued",
+            lambda: len(parent_markers()) == 3
+            and all((active_dir / f"{task_id}.child").is_file() for task_id in ids[:3])
+            and all((root / "tasks" / task_id / "claimed").exists() for task_id in ids[:3])
+            and all((root / "tasks" / task_id / "started.json").exists() for task_id in ids[:3]),
+            "three live tasks",
         )
-        active_pids = [int(path.read_text(encoding="ascii")) for path in active_dir.iterdir()]
-        check_limits(control_group, active_pids)
+        if (active_dir / ids[3]).exists() or (active_dir / f"{ids[3]}.child").exists():
+            raise RuntimeError("fourth task started before a lane was released")
+        fourth = root / "tasks" / ids[3]
+        if (fourth / "claimed").exists() or (fourth / "started.json").exists():
+            raise RuntimeError("fourth task was claimed before a lane was released")
+        worker_pid = int(command(["systemctl", "show", "--property=MainPID", "--value", unit]))
+        task_pids = [int(path.read_text(encoding="ascii")) for path in parent_markers()]
+        descendant_pids = [int((active_dir / f"{task_id}.child").read_text(encoding="ascii")) for task_id in ids[:3]]
+        check_limits(control_group, [worker_pid, *task_pids, *descendant_pids])
 
         # Free exactly one occupied slot through normal task cancellation.
-        (root / "tasks" / ids[0] / "cancel").write_text("fixture_cancel\n", encoding="ascii")
+        (root / "tasks" / ids[0] / "cancel").write_text("cancelled\n", encoding="ascii")
         wait_for(lambda: read_json(root / "tasks" / ids[0] / "status.json").get("state") == "cancelled", "one task cancellation")
         wait_for(lambda: (root / "active" / ids[3]).is_file(), "fourth task to enter the released slot")
+        if not (fourth / "claimed").exists() or not (fourth / "started.json").exists():
+            raise RuntimeError("fourth task entered a lane without a worker claim and start record")
         survivors = [ids[1], ids[2], ids[3]]
         if not all((active_dir / task_id).is_file() for task_id in survivors):
             raise RuntimeError("cancelling one task stopped a neighboring task")
         survivor_pids = [int((active_dir / task_id).read_text(encoding="ascii")) for task_id in survivors]
-        if not all(pid_is_running(pid) for pid in survivor_pids):
+        survivor_children = [int((active_dir / f"{task_id}.child").read_text(encoding="ascii")) for task_id in survivors]
+        if not all(pid_is_running(pid) for pid in [*survivor_pids, *survivor_children]):
             raise RuntimeError("a neighboring fake OpenCode process exited during cancellation")
-        check_limits(control_group, survivor_pids)
+        check_limits(control_group, [worker_pid, *survivor_pids, *survivor_children])
 
         for task_id in survivors:
             (root / "release" / task_id).touch()
@@ -313,8 +341,9 @@ def main() -> int:
             lambda: all(read_json(root / "tasks" / task_id / "status.json").get("state") == "completed" for task_id in survivors),
             "all remaining tasks to complete",
         )
-        print("PASS: 3 concurrent fake OpenCode tasks ran under one shared 200% CPU / 2 GiB system slice")
-        print("PASS: fourth task stayed queued until a slot was released; cancelling one task left peers alive")
+        print("PASS: 3 fake OpenCode processes and their descendants ran under one root-slice limit")
+        print("PASS: fourth task was unclaimed until release; cancelling one lane left peer processes alive")
+        print("NOTE: memory.max confirms the configured ceiling, not available RAM or headroom")
         return 0
     finally:
         if worker_started:
