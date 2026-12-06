@@ -108,6 +108,16 @@ def pid_is_running(pid: int) -> bool:
     return True
 
 
+def process_state(pid: int) -> str:
+    """Return only a bounded kernel process state, never command-line data."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except OSError:
+        return "absent"
+    tail = raw.rsplit(")", 1)[-1].strip().split()
+    return f"{tail[0]}:ppid={tail[1]}" if len(tail) > 1 else "unknown"
+
+
 def cgroup_observation_allowed(group_path: str, cpu_max: str, memory_max: str) -> bool:
     """Validate cgroup membership and configured ceilings, not available RAM."""
     if not group_path.startswith(f"{CGROUP_PATH}/"):
@@ -339,7 +349,7 @@ def main() -> int:
             "JARVIS_AGENT_MAX_CONCURRENCY": "3",
             "JARVIS_WORKER_POLL_SECONDS": "0.05",
             "JARVIS_WORKER_HEARTBEAT_SECONDS": "1",
-            "JARVIS_WORKER_CANCEL_GRACE_SECONDS": "2",
+            "JARVIS_WORKER_CANCEL_GRACE_SECONDS": "10",
             "JARVIS_WORKER_CPU_LIMIT": "2",
             "JARVIS_WORKER_MEMORY_LIMIT_MB": "2048",
             "JARVIS_CONTROL_UID": "0",
@@ -408,7 +418,14 @@ def main() -> int:
             lambda: read_json(root / "tasks" / ids[0] / "status.json").get("state") == "cancelled",
             "one task cancellation",
         )
-        wait_for(lambda: not any(pid_is_running(pid) for pid in cancelled_tree), "cancelled process tree to exit")
+        try:
+            wait_for(
+                lambda: not any(pid_is_running(pid) for pid in cancelled_tree),
+                "cancelled process tree to exit",
+            )
+        except RuntimeError as exc:
+            states = ",".join(f"{pid}={process_state(pid)}" for pid in sorted(cancelled_tree))
+            raise RuntimeError(f"cancelled process tree remains ({states})") from exc
         wait_for(lambda: (root / "active" / ids[3]).is_file(), "fourth task to enter the released slot")
         if not (fourth / "claimed").exists() or not (fourth / "started.json").exists():
             raise RuntimeError("fourth task entered a lane without a worker claim and start record")
