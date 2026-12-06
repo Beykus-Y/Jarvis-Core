@@ -74,7 +74,9 @@ class AgentControlService:
             return report
 
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 8.0
+        # The legacy updater's one-shot MCP request has a 15-second client
+        # timeout; leave 3 seconds for request handling and response delivery.
+        deadline = loop.time() + 12.0
         while True:
             worker = report.get("worker_runtime")
             if not isinstance(worker, dict) or worker.get("status") not in {"unknown", "stale"}:

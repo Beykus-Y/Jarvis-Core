@@ -609,7 +609,7 @@ resource = base + '/mcp'
 password = os.environ['JARVIS_ACCEPTANCE_TEST_PASSWORD']
 
 async def main():
-    async with httpx2.AsyncClient(timeout=12, follow_redirects=False) as http:
+    async with httpx2.AsyncClient(timeout=15, follow_redirects=False) as http:
         deadline = asyncio.get_running_loop().time() + 15
         while True:
             try:
@@ -703,7 +703,7 @@ async def main():
             + ' worker_active='
             + repr(worker_active)
         )
-        assert 1.5 <= elapsed < 12, f'one limits call did not wait within the bounded client budget: {elapsed:.2f}s'
+        assert 1.5 <= elapsed < 15, f'one limits call did not wait within the bounded client budget: {elapsed:.2f}s'
         resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
         assert resumed.get('mode') == 'normal', 'fixture could not resume after health-only probe'
         print('installed-release-mcp-ping=passed health-only-single-call-worker-readiness=passed slots=2')
