@@ -472,7 +472,10 @@ def _unit_contents() -> None:
             raise RuntimeError(f"checked-in unit command does not match fixed updater contract: {name}")
         target = Path("/etc/systemd/system") / name
         _write_private(target, text, mode=0o644)
-    slice_text = "[Unit]\nDescription=Disposable Jarvis acceptance worker slice\n"
+    slice_text = (
+        "[Unit]\nDescription=Disposable Jarvis acceptance worker slice\n\n"
+        "[Slice]\nCPUQuota=200%\nMemoryMax=2G\nTasksMax=512\n"
+    )
     _write_private(Path("/run/systemd/system/jarvisworkers.slice"), slice_text, mode=0o644)
     _run(["/usr/bin/systemctl", "daemon-reload"])
 
