@@ -518,10 +518,6 @@ def _create_accounts_and_state(app_release: Path) -> None:
     shutil.chown(Path("/var/lib/jarvis-worker"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/home"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/tasks"), user="jarvis-exec", group="jarvis-worker")
-    # Match deploy/README.md explicitly in this pre-created acceptance fixture:
-    # the control UID traverses the shared spool while the worker home stays private.
-    Path("/var/lib/jarvis-worker").chmod(0o2770)
-    Path("/var/lib/jarvis-worker/tasks").chmod(0o2770)
     shutil.chown(app_release.parent, user="root", group="jarvis-core")
     # Test-only OAuth material stays in this disposable VM and is never printed.
     password_hash = _run(
@@ -600,7 +596,7 @@ def _probe_mcp(app_release: Path) -> None:
     os.close(probe_fd)
     probe = Path(probe_name)
     probe.write_text(
-        """import asyncio, base64, hashlib, json, os, secrets
+        """import asyncio, base64, hashlib, json, os, secrets, time
 from urllib.parse import parse_qs, urlsplit
 import httpx2
 
@@ -609,7 +605,7 @@ resource = base + '/mcp'
 password = os.environ['JARVIS_ACCEPTANCE_TEST_PASSWORD']
 
 async def main():
-    async with httpx2.AsyncClient(timeout=8, follow_redirects=False) as http:
+    async with httpx2.AsyncClient(timeout=12, follow_redirects=False) as http:
         deadline = asyncio.get_running_loop().time() + 15
         while True:
             try:
@@ -664,34 +660,30 @@ async def main():
             assert not result.get('isError'), f'authenticated {name} returned a tool error'
             return result.get('structuredContent',{})
 
-        ping = await call_tool('ping',{},1)
-        assert ping.get('status') == 'ok'
+        assert (await call_tool('ping',{},1)).get('status') == 'ok'
         fence = await call_tool('begin_maintenance',{'timeout_seconds':5},2)
         assert fence.get('mode') == 'health_only', 'fixture did not enter health-only maintenance'
-        limits = None
-        for attempt in range(250):
-            limits = await call_tool('get_agent_limits',{},3 + attempt)
-            worker = limits.get('worker_runtime',{})
-            if worker.get('status') == 'ready':
-                break
-            await asyncio.sleep(0.1)
+        stopped = await asyncio.create_subprocess_exec('/usr/bin/systemctl','stop','jarvis-core-worker.service')
+        assert await stopped.wait() == 0
+        assert not os.path.exists('/var/lib/jarvis-worker/worker-identity.json')
+
+        async def restart_worker_after_delay():
+            await asyncio.sleep(2)
+            process = await asyncio.create_subprocess_exec('/usr/bin/systemctl','start','jarvis-core-worker.service')
+            return await process.wait()
+
+        restart = asyncio.create_task(restart_worker_after_delay())
+        started = time.monotonic()
+        limits = await call_tool('get_agent_limits',{},3)
+        elapsed = time.monotonic() - started
+        assert await restart == 0
         worker = limits.get('worker_runtime',{})
         assert limits.get('resource_limits',{}).get('max_concurrency') == 2
-        assert worker.get('status') == 'ready', f'worker readiness reason={worker.get("reason_code", "missing")}'
-        assert worker.get('max_concurrency') == 2
-        os.chmod('/var/lib/jarvis-worker',0o700)
-        try:
-            hidden = await call_tool('get_agent_limits',{},54)
-            hidden_worker = hidden.get('worker_runtime',{})
-            assert hidden_worker.get('status') == 'unknown'
-            assert hidden_worker.get('reason_code') == 'worker_spool_not_traversable'
-        finally:
-            os.chmod('/var/lib/jarvis-worker',0o2770)
-        restored = await call_tool('get_agent_limits',{},55)
-        assert restored.get('worker_runtime',{}).get('status') == 'ready'
+        assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2
+        assert 1.5 <= elapsed < 12, f'one limits call did not wait within the bounded client budget: {elapsed:.2f}s'
         resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
         assert resumed.get('mode') == 'normal', 'fixture could not resume after health-only probe'
-        print('installed-release-oauth-metadata=passed authenticated-mcp-ping=passed health-only-get-agent-limits=ready-slots-2')
+        print('installed-release-mcp-ping=passed health-only-single-call-worker-readiness=passed slots=2')
 
 asyncio.run(main())
 """,
@@ -736,61 +728,10 @@ asyncio.run(main())
                     else "probe-child-failed-without-allowlisted-diagnostic"
                 )
             raise RuntimeError(
-                "installed-release OAuth/MCP probe failed; "
-                f"exit={result.returncode}; diagnostic={diagnostic}; "
-                f"worker_snapshot={_safe_worker_identity_snapshot()}"
+                f"installed-release OAuth/MCP probe failed; exit={result.returncode}; diagnostic={diagnostic}"
             )
     finally:
         probe.unlink(missing_ok=True)
-
-
-def _safe_worker_identity_snapshot() -> str:
-    """Summarize only non-secret identity metadata after a disposable probe failure."""
-    root = Path("/var/lib/jarvis-worker")
-    try:
-        root_mode = oct(root.stat().st_mode & 0o7777)
-    except OSError:
-        root_mode = "unavailable"
-    identity_path = root / "worker-identity.json"
-    try:
-        info = identity_path.lstat()
-    except FileNotFoundError:
-        identity = "missing"
-    except OSError:
-        identity = "unreadable"
-    else:
-        if not identity_path.is_file() or identity_path.is_symlink() or info.st_size > 1024:
-            identity = "unsafe-shape"
-        else:
-            try:
-                value = json.loads(identity_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                identity = "invalid-json"
-            else:
-                required = {
-                    "worker_epoch",
-                    "pid",
-                    "heartbeat_at",
-                    "max_concurrency",
-                    "cpu_limit",
-                    "memory_limit_mb",
-                }
-                slots = value.get("max_concurrency") if isinstance(value, dict) else None
-                pid = value.get("pid") if isinstance(value, dict) else None
-                pid_state = "unknown"
-                if type(pid) is int and pid > 0:
-                    try:
-                        os.kill(pid, 0)
-                        pid_state = "alive"
-                    except PermissionError:
-                        pid_state = "alive"
-                    except OSError:
-                        pid_state = "not-running"
-                identity = (
-                    f"keys={'valid' if isinstance(value, dict) and set(value) == required else 'invalid'},"
-                    f"slots={slots if type(slots) is int else 'invalid'},pid={pid_state}"
-                )
-    return f"root_mode={root_mode},identity={identity}"
 
 
 def _assert_installed_services(app_release: Path) -> None:

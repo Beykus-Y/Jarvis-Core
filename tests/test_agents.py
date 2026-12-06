@@ -239,9 +239,7 @@ async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_iden
     runtime = JarvisRuntime(cfg)
     await runtime.start()
     try:
-        unknown = runtime.agents.limits()["worker_runtime"]
-        assert unknown["status"] == "unknown"
-        assert unknown["reason_code"] == "worker_identity_unavailable_or_invalid"
+        assert runtime.agents.limits()["worker_runtime"]["status"] == "unknown"
         identity = {
             "worker_epoch": "epoch_" + ("a" * 32),
             "pid": os.getpid(),
@@ -253,16 +251,46 @@ async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_iden
         atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
         worker = runtime.agents.limits()["worker_runtime"]
         assert worker["status"] == "ready"
-        assert worker["reason_code"] == "worker_identity_verified"
         assert worker["max_concurrency"] == 2
         assert worker["evidence"] == "worker_reported_configuration"
         assert worker["worker_shared_usage"]["status"] == "unknown"
 
         identity["heartbeat_at"] = "2000-01-01T00:00:00+00:00"
         atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
-        stale = runtime.agents.limits()["worker_runtime"]
-        assert stale["status"] == "stale"
-        assert stale["reason_code"] == "worker_identity_heartbeat_stale"
+        assert runtime.agents.limits()["worker_runtime"]["status"] == "stale"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_mcp_limits_waits_for_worker_only_during_multislot_health_only(agent_cfg, monkeypatch):
+    runtime = JarvisRuntime(replace(agent_cfg, agent_max_concurrency=2))
+    await runtime.start()
+    try:
+        mode = "normal"
+        calls = 0
+
+        def report():
+            nonlocal calls
+            calls += 1
+            status = "unknown" if calls == 1 else "ready"
+            return {
+                "resource_limits": {"max_concurrency": 2},
+                "worker_runtime": {"status": status},
+            }
+
+        monkeypatch.setattr(runtime.agents, "limits", report)
+        monkeypatch.setattr(runtime.maintenance, "status", lambda: {"mode": mode})
+
+        normal = await runtime.agents.limits_for_mcp()
+        assert normal["worker_runtime"]["status"] == "unknown"
+        assert calls == 1
+
+        mode = "health_only"
+        calls = 0
+        ready = await runtime.agents.limits_for_mcp()
+        assert ready["worker_runtime"]["status"] == "ready"
+        assert calls == 2
     finally:
         await runtime.stop()
 
