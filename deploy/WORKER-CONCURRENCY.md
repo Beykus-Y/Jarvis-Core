@@ -11,6 +11,15 @@ from their own process environment:
 | MCP/control and supervisor | `JARVIS_AGENT_MAX_CONCURRENCY` | `1` |
 | isolated worker | `JARVIS_AGENT_MAX_CONCURRENCY` | `1` |
 
+These are two separate process configurations, even though the variable name is
+the same. `agents.limits.resource_limits.control` reports the control/supervisor
+configuration as configured data. `resource_limits.worker` is populated only
+from the worker's fresh identity heartbeat and is labelled
+`worker_reported_configuration`; it is not an independent systemd/cgroup
+verification. A missing or stale identity is `unknown`/`stale`, never treated
+as zero workers or spare capacity. Shared cgroup usage remains unknown unless
+there is a fresh measurement from inside the worker slice.
+
 The worker accepts values from one through three. Keep the value at one unless
 the exact source SHA has passed the systemd acceptance and the control process
 and worker service both receive the same value. The production read-only
@@ -53,13 +62,26 @@ terminate tasks to force the change; normal shutdown/drain behavior must finish
 first. This document is guidance only; no service or host configuration was
 changed by adding it.
 
+Slot changes are a coordinated maintenance transition: close admission, wait
+for the active-task count to reach zero, update both independently managed
+process environments to the same value, restart only through the approved
+owner procedure, then verify fresh matching control and worker reports before
+reopening admission. If either report is missing, stale, or mismatched, leave
+admission closed and restore both values to `1` through the same drain. Never
+change only one process, force-kill a running task, or use an MCP-provided shell
+or arbitrary systemd command to switch slots.
+
 The systemd acceptance workflow runs only on a disposable GitHub-hosted Ubuntu
-22.04 runner with a local fake OpenCode executable. It validates that three
+22.04 runner with a local fake OpenCode executable and the real worker
+reservation request/ACK and pre-spawn checks. It validates that three
 actual fake OpenCode processes and their child processes belong to the same
 `/jarvisworkers.slice`, a fourth spec remains unclaimed until a lane frees,
 cancellation leaves neighboring process trees alive, and terminal statuses
-arrive. It separately checks rejection of the wrong sibling path, CPU above
-budget, and memory above budget. The observed `memory.max` is a configured
-ceiling; the fake fixture does not prove free RAM or real-world RAM headroom.
-The jobs use real temporary Git worktrees. It does not exercise a live
-provider, production host, or the full MCP request path.
+arrive. Its 256 MiB reservation is fixture-only for tiny fake processes; the
+production default remains 768 MiB. It separately checks rejection of the
+wrong sibling path, CPU above budget, and memory above budget. The observed
+`memory.max` is a configured ceiling; this fake workload does not prove free
+RAM or real-world RAM headroom. The jobs use real temporary Git worktrees. The
+separate MCP integration test checks completed events; the systemd fixture
+does not exercise a live provider, production host, or the full MCP request
+path.

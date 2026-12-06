@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import uuid
@@ -33,6 +34,7 @@ from .util import (
     request_fingerprint,
     resolve_project,
     secure_list_files,
+    secure_read_json,
     secure_read_slice,
     secure_read_tail,
     subscription_for_model,
@@ -182,11 +184,20 @@ class AgentControlService:
             entry["reset_at"] = None
         projects = self._project_names()
         active = len(self.repository.list_active())
+        worker_runtime = self._worker_runtime_limits()
         return {
             "resource_limits": {
                 "cpu_limit": self.settings.agent_cpu_limit,
                 "memory_limit_mb": self.settings.agent_memory_limit_mb,
                 "max_concurrency": self.settings.agent_max_concurrency,
+                "control": {
+                    "cpu_limit": self.settings.agent_cpu_limit,
+                    "memory_limit_mb": self.settings.agent_memory_limit_mb,
+                    "max_concurrency": self.settings.agent_max_concurrency,
+                    "evidence": "configured",
+                    "scope": "control_and_supervisor_processes",
+                },
+                "worker": worker_runtime,
                 "scope": "configured_shared_budget",
                 "verification": "declared_not_measured",
                 "worker_shared_usage": {"status": "unknown", "measured_at": None},
@@ -202,6 +213,7 @@ class AgentControlService:
                 "max_seconds": self.settings.agent_max_timeout_seconds,
             },
             "active_tasks": active,
+            "worker_runtime": worker_runtime,
             "available_slots": max(0, self.settings.agent_max_concurrency - active),
             "supervisor_running": not stale,
             "executor_freshness": freshness_info,
@@ -214,6 +226,66 @@ class AgentControlService:
             "projects": projects,
             "models": list(self.settings.opencode_allowed_models),
             "isolation": self._isolation(),
+        }
+
+    def _worker_runtime_limits(self) -> dict[str, Any]:
+        root = self.settings.worker_root
+        if root is None:
+            return {"status": "not_isolated", "evidence": "unknown", "measured_at": None}
+        identity = secure_read_json(
+            root,
+            root / "worker-identity.json",
+            allowed_uids=self._artifact_uids,
+            max_bytes=1024,
+        )
+        required = {
+            "worker_epoch",
+            "pid",
+            "heartbeat_at",
+            "max_concurrency",
+            "cpu_limit",
+            "memory_limit_mb",
+        }
+        if identity is None or set(identity) != required:
+            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+        if type(identity["pid"]) is not int or identity["pid"] <= 0:
+            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+        try:
+            os.kill(identity["pid"], 0)
+        except PermissionError:
+            pass
+        except OSError:
+            return {
+                "status": "stale",
+                "evidence": "reported_worker_not_running",
+                "measured_at": identity["heartbeat_at"],
+            }
+        try:
+            age = (utcnow() - parse_iso(identity["heartbeat_at"])).total_seconds()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+        if age < -5 or age > self.settings.worker_heartbeat_stale_seconds:
+            return {"status": "stale", "evidence": "reported_stale", "measured_at": identity["heartbeat_at"]}
+        if any(
+            type(identity[field]) is not int or identity[field] < 1
+            for field in ("max_concurrency", "cpu_limit", "memory_limit_mb")
+        ):
+            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+        if identity["max_concurrency"] != self.settings.agent_max_concurrency:
+            return {
+                "status": "mismatch",
+                "evidence": "worker_reported_configuration",
+                "measured_at": identity["heartbeat_at"],
+                "max_concurrency": identity["max_concurrency"],
+            }
+        return {
+            "status": "ready",
+            "evidence": "worker_reported_configuration",
+            "measured_at": identity["heartbeat_at"],
+            "max_concurrency": identity["max_concurrency"],
+            "cpu_limit": identity["cpu_limit"],
+            "memory_limit_mb": identity["memory_limit_mb"],
+            "worker_shared_usage": {"status": "unknown", "measured_at": None},
         }
 
     def preflight(self, *, project: str, model: str, executor: str = "opencode") -> dict[str, Any]:

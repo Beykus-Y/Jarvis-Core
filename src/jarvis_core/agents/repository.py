@@ -8,7 +8,8 @@ from typing import Any
 
 from ..db import Database
 from ..errors import AgentTaskConflict, AgentTaskNotFound
-from ..timeutil import isoformat, utcnow
+from ..timeutil import isoformat, parse_iso, utcnow
+from .worker_reservation import VerifiedReservation
 
 ACTIVE_STATUSES = ("queued", "starting", "running")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled", "interrupted")
@@ -122,6 +123,41 @@ class AgentRepository:
             if changed.rowcount != 1:
                 return None
             return dict(conn.execute("SELECT * FROM agent_tasks WHERE id=?", (row["id"],)).fetchone())
+
+    def claim_reserved(self, reservation: VerifiedReservation) -> dict[str, Any] | None:
+        """Claim only the exact unexpired run for which an isolated worker confirmed capacity."""
+
+        with self.db.transaction() as conn:
+            current = utcnow()
+            if parse_iso(reservation.expires_at) <= current:
+                return None
+            now = isoformat(current)
+            changed = conn.execute(
+                "UPDATE agent_tasks SET status='starting', heartbeat_at=?, attempts=attempts+1 "
+                "WHERE id=? AND run_id=? AND status='queued' AND cancel_requested=0",
+                (now, reservation.task_id, reservation.run_id),
+            )
+            if changed.rowcount != 1:
+                return None
+            return dict(
+                conn.execute(
+                    "SELECT * FROM agent_tasks WHERE id=? AND run_id=?",
+                    (reservation.task_id, reservation.run_id),
+                ).fetchone()
+            )
+
+    def defer_reserved_start(self, task_id: str, run_id: str) -> bool:
+        """Return a not-yet-started reserved claim to the queue without spending an attempt."""
+
+        with self.db.transaction() as conn:
+            changed = conn.execute(
+                "UPDATE agent_tasks SET status='queued', attempts=MAX(0, attempts-1), heartbeat_at=NULL, "
+                "artifact_dir=NULL, stdout_path=NULL, stderr_path=NULL "
+                "WHERE id=? AND run_id=? AND status='starting' AND cancel_requested=0 "
+                "AND started_at IS NULL AND started_event_emitted=0",
+                (task_id, run_id),
+            )
+            return changed.rowcount == 1
 
     def next_queued_id(self) -> str | None:
         row = self.db.fetchone("SELECT id FROM agent_tasks WHERE status='queued' ORDER BY queued_at,id LIMIT 1")

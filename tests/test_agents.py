@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import grp
 import json
+import os
+import pwd
+import signal
 import subprocess
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,10 +25,15 @@ from conftest import (
 )
 from mcp import Client
 
+from jarvis_core.agents import worker as worker_module
 from jarvis_core.agents.supervisor import AgentSupervisor
 from jarvis_core.agents.util import request_fingerprint
+from jarvis_core.agents.worker import AgentWorker, UsageLimitsObservation, WorkerConfig
+from jarvis_core.agents.worker_memory import WorkerSliceMemory
+from jarvis_core.agents.worker_protocol import atomic_write_json
 from jarvis_core.events import get_event_definition
 from jarvis_core.runtime import JarvisRuntime
+from jarvis_core.timeutil import isoformat, utcnow
 
 
 def validate_event(name: str, payload: dict) -> None:
@@ -211,6 +221,43 @@ async def test_preflight_reports_catalog_absence_without_claiming_route_failure(
         assert invalid["project"]["allowed"] is False
         assert disk["used_bytes"] is None
         assert disk["available_bytes"] is None
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_identity(agent_cfg, tmp_path):
+    worker_root = tmp_path / "worker-limits"
+    worker_root.mkdir()
+    cfg = replace(
+        agent_cfg,
+        worker_root=worker_root,
+        executor_user=pwd.getpwuid(os.getuid()).pw_name,
+        agent_max_concurrency=2,
+        worker_heartbeat_stale_seconds=30,
+    )
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    try:
+        assert runtime.agents.limits()["worker_runtime"]["status"] == "unknown"
+        identity = {
+            "worker_epoch": "epoch_" + ("a" * 32),
+            "pid": os.getpid(),
+            "heartbeat_at": isoformat(utcnow()),
+            "max_concurrency": 2,
+            "cpu_limit": 2,
+            "memory_limit_mb": 2048,
+        }
+        atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
+        worker = runtime.agents.limits()["worker_runtime"]
+        assert worker["status"] == "ready"
+        assert worker["max_concurrency"] == 2
+        assert worker["evidence"] == "worker_reported_configuration"
+        assert worker["worker_shared_usage"]["status"] == "unknown"
+
+        identity["heartbeat_at"] = "2000-01-01T00:00:00+00:00"
+        atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
+        assert runtime.agents.limits()["worker_runtime"]["status"] == "stale"
     finally:
         await runtime.stop()
 
@@ -712,11 +759,39 @@ async def test_start_idempotency_and_separate_provider_limits(agent_cfg):
 
 
 @pytest.mark.asyncio
-async def test_parallel_tasks_complete_without_event_loss(agent_cfg, fake_opencode: FakeOpenCode):
-    from dataclasses import replace
-
-    cfg = replace(agent_cfg, agent_max_concurrency=2)
+async def test_parallel_tasks_complete_without_event_loss(
+    agent_cfg, fake_opencode: FakeOpenCode, tmp_path, monkeypatch
+):
+    worker_root = tmp_path / "worker"
+    cfg = replace(
+        agent_cfg,
+        agent_max_concurrency=2,
+        worker_root=worker_root,
+        executor_user=pwd.getpwuid(os.getuid()).pw_name,
+        executor_group=grp.getgrgid(os.getgid()).gr_name,
+        supervisor_poll_seconds=0.02,
+        worker_poll_seconds=0.02,
+        worker_start_timeout_seconds=10,
+        worker_heartbeat_stale_seconds=30,
+    )
+    observed_memory = WorkerSliceMemory(300 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
+    monkeypatch.setattr(worker_module, "read_worker_slice_memory", lambda: observed_memory)
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
     fake_opencode.set_control(text="PARALLEL OK", sleep_seconds=0.3)
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(worker_root / "home"),
+            poll_seconds=0.02,
+            heartbeat_seconds=1,
+            cancel_grace_seconds=1,
+            max_concurrency=2,
+        )
+    )
+    monkeypatch.setattr(worker, "_usage_limits", lambda *_args: UsageLimitsObservation("fixture", "unavailable", None))
+    monkeypatch.setattr(worker, "_export_session", lambda *_args: False)
+    worker_thread = threading.Thread(target=worker.run, daemon=True)
+    worker_thread.start()
     runtime = JarvisRuntime(cfg)
     await runtime.start()
     supervisor = AgentSupervisor(cfg)
@@ -736,6 +811,9 @@ async def test_parallel_tasks_complete_without_event_loss(agent_cfg, fake_openco
         supervisor._stop.set()
         await asyncio.wait_for(supervisor_task, timeout=20)
         await runtime.stop()
+        worker._stop.set()
+        worker_thread.join(timeout=5)
+    assert not worker_thread.is_alive()
 
 
 @pytest.mark.asyncio
