@@ -5,9 +5,17 @@ import os
 import pwd
 from pathlib import Path
 
+import pytest
+
+from jarvis_core.agents.repository import AgentRepository
 from jarvis_core.agents.supervisor import AgentSupervisor
 from jarvis_core.agents.worker_protocol import atomic_write_json
-from jarvis_core.agents.worker_reservation import read_reservation_request, write_reservation_ack
+from jarvis_core.agents.worker_reservation import (
+    make_reservation_request,
+    read_reservation_request,
+    write_reservation_ack,
+    write_reservation_request,
+)
 from jarvis_core.config import Settings
 from jarvis_core.timeutil import isoformat, utcnow
 
@@ -91,3 +99,63 @@ def test_supervisor_rejects_old_epoch_or_stale_worker_identity(tmp_path):
     )
 
     assert supervisor._verified_task_reservation(task) is None
+
+
+@pytest.mark.asyncio
+async def test_supervisor_restart_requeues_explicitly_deferred_unstarted_reservation(tmp_path):
+    root = tmp_path / "worker"
+    (root / "tasks" / "task_01").mkdir(parents=True)
+    settings = Settings(
+        data_dir=tmp_path / "control",
+        worker_root=root,
+        executor_user=pwd.getpwuid(os.getuid()).pw_name,
+        agent_max_concurrency=2,
+    )
+    supervisor = AgentSupervisor(settings)
+    supervisor.db.open()
+    repository = AgentRepository(supervisor.db)
+    repository.create(
+        task_id="task_01",
+        run_id="run_01",
+        request_hash="hash",
+        project="demo",
+        project_path=str(tmp_path),
+        executor="opencode",
+        provider="opencode",
+        model="opencode/test-model",
+        reasoning=None,
+        subscription="test",
+        prompt="fixture only",
+        timeout_seconds=30,
+        branch=None,
+        worktree=None,
+    )
+    request = make_reservation_request(task_id="task_01", run_id="run_01", reservation_bytes=768 * 1024 * 1024)
+    write_reservation_request(root, request)
+    claimed = repository.claim_next()
+    assert claimed is not None and claimed["attempts"] == 1
+    task_dir = root / "tasks" / "task_01"
+    atomic_write_json(
+        task_dir / "status.json",
+        {
+            "state": "deferred",
+            "stop_reason": "worker_memory_pressure",
+            "started_at": None,
+            "finished_at": isoformat(utcnow()),
+        },
+        root=root,
+        mode=0o660,
+    )
+    (task_dir / "launch.json").write_text("stale", encoding="utf-8")
+
+    try:
+        await supervisor._recover_worker()
+        row = repository.get("task_01")
+        assert row["status"] == "queued"
+        assert row["attempts"] == 0
+        assert not (task_dir / "launch.json").exists()
+        assert not (task_dir / "status.json").exists()
+        released = read_reservation_request(root, "task_01", allowed_uids={os.getuid()})
+        assert released is not None and released["state"] == "release"
+    finally:
+        supervisor.db.close()

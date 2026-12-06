@@ -62,6 +62,7 @@ from .worker_reservation import (
     VerifiedReservation,
     make_reservation_request,
     read_reservation_ack,
+    read_reservation_request,
     renew_reservation_request,
     reservation_required,
     verify_reservation,
@@ -581,6 +582,37 @@ class AgentSupervisor:
         for row in self.repository.list_unfinished():
             task_id = row["id"]
             task_dir = self._trusted_task_dir(task_id)
+            deferred = self._spool_json(task_dir / "status.json")
+            if (
+                deferred is not None
+                and deferred.get("state") == "deferred"
+                and deferred.get("stop_reason") in {"reservation_lost", "worker_memory_pressure"}
+                and not (task_dir / "started.json").exists()
+                and row.get("started_at") is None
+                and not row.get("started_event_emitted")
+                and self.repository.defer_reserved_start(task_id, row["run_id"])
+            ):
+                request = read_reservation_request(
+                    self.settings.worker_root,  # type: ignore[arg-type]
+                    task_id,
+                    allowed_uids=self._spool_uids,
+                )
+                if request is not None:
+                    self._write_reservation_release(request)
+                for filename in (
+                    "launch.json",
+                    "claimed",
+                    "started.json",
+                    "status.json",
+                    "progress.json",
+                    "stdout.log",
+                    "stderr.log",
+                    "heartbeat",
+                    "cancel",
+                ):
+                    with suppress(OSError):
+                        (task_dir / filename).unlink()
+                continue
             # Recovery reconstructs the spec from control-owned SQLite data.
             # launch.json is group-writable and must never be trusted here.
             spec = self._spec_from_row(row, task_dir)
