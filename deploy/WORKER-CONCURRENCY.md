@@ -12,24 +12,25 @@ branch:
 | isolated worker | `JARVIS_WORKER_MAX_CONCURRENCY` | `4` maximum; effective default remains `1` via the control lease |
 
 The supervisor grants a time-bounded capacity lease; the worker clamps that
-lease to its own configured maximum. A value above one is effective only when
-the worker proves that its cgroup-v2 process path is inside the **system**
-`system-jarvisworkers.slice` (the cgroup path is
-`/system.slice/jarvisworkers.slice`) and that the slice enforces the shared aggregate
-`CPUQuota=200%` and `MemoryMax=2G`. These are one total budget for all workers,
-not per-task limits. Do not increase either limit to enable concurrency.
+lease to its own configured maximum. The implementation currently accepts only
+the cgroup-v2 ancestry `/system.slice/jarvisworkers.slice`, with the shared
+aggregate `CPUQuota=200%` and `MemoryMax=2G`. These are one total budget for all
+workers, not per-task limits. Do not increase either limit to enable concurrency.
 
 ## Owner-operated rollout
 
 1. Keep both variables at `1` until the exact candidate has passed its unit
    tests and `Worker concurrency systemd acceptance` on the same source SHA.
-2. Confirm the system manager uses cgroup v2 and the existing system
-   slice has no more than the documented aggregate limits. Do not substitute
-   a user-manager slice with the same name. The current worker unit example
-   names `Slice=jarvisworkers.slice`, which systemd maps to `/jarvisworkers.slice`;
-   that does not satisfy the implementation's `/system.slice/jarvisworkers.slice`
-   check. Keep concurrency at one until the unit example and release are
-   reconciled to the expected nested system slice.
+2. Confirm the system manager uses cgroup v2 and the worker's real process path
+   matches the exact ancestry checked by the implementation. Do not substitute
+   a user-manager slice with the same name. On the Ubuntu 22.04 hosted fixture,
+   a unit named `jarvisworkers.slice` produced `/jarvisworkers.slice`; a second
+   attempt named `system-jarvisworkers.slice` produced
+   `/system.slice/system-jarvisworkers.slice`. Neither matches the implementation
+   check `/system.slice/jarvisworkers.slice`. This leaves a concrete mismatch
+   between the guard and the unit example; keep concurrency at one until the
+   implementation and service configuration are reconciled and the hosted
+   acceptance passes.
 3. In the owner-managed control and worker environment files, set both values
    to the same integer from `2` through `4`. Keep all existing resource caps,
    service isolation, and paths unchanged.
