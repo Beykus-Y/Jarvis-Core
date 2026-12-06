@@ -30,13 +30,20 @@ concurrency.
    Do not substitute a user-manager slice with the same name. Keep the existing
    aggregate CPU and memory ceilings unchanged. The acceptance separately
    rejects sibling paths and cgroups above either ceiling.
-3. In the owner-managed control and worker environment files, set both values
-   to the same integer from `2` through `3`. Keep all existing resource caps,
+3. For the first increase, set both values in the owner-managed control
+   and worker environment files to `2`. Keep all existing resource caps,
    service isolation, and paths unchanged.
 4. Restart the control/supervisor and worker using the already-approved
-   maintenance procedure. Check status/readiness, then verify tasks run in
-   separate worktrees and that the fourth task waits until a worker lane is
-   free.
+   maintenance procedure. Check status/readiness and verify tasks run in
+   separate worktrees and the fourth task waits until a worker lane is free.
+   Measure and record aggregate memory use under two representative concurrent
+   tasks from the shared system cgroup. `memory.max` is only the ceiling and
+   does not prove available RAM. If the measured workload does not leave
+   owner-approved headroom within the existing 2 GiB budget, return to `1`.
+5. Treat the increase from `2` to `3` as a separate owner decision. Only after
+   reviewing the measured aggregate cgroup use at concurrency `2`, set both
+   values to `3` and repeat the same observation. Keep the slice limits
+   unchanged.
 
 ## Return to serial execution
 
