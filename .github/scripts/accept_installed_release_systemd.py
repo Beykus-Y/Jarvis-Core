@@ -658,6 +658,7 @@ def _probe_mcp(app_release: Path) -> None:
     probe = Path(probe_name)
     probe.write_text(
         """import asyncio, base64, hashlib, json, os, secrets, time
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 import httpx2
 
@@ -736,6 +737,27 @@ async def main():
             if status.get('status') in {'completed','failed','cancelled','timed_out','interrupted'}:
                 break
             if asyncio.get_running_loop().time() >= deadline:
+                worker_limits = await call_tool('get_agent_limits',{},30)
+                task_root = Path('/var/lib/jarvis-worker/tasks') / task_id
+                def record_state(name, fields):
+                    path = task_root / name
+                    if not path.exists():
+                        return {'present':False}
+                    try:
+                        value = json.loads(path.read_text())
+                        return {'present':True,'uid':path.stat().st_uid,**{key:value.get(key) for key in fields}}
+                    except Exception as exc:
+                        return {'present':True,'uid':path.stat().st_uid,'read_error':type(exc).__name__}
+                print(json.dumps({
+                    'acceptance_diagnostic':'task_timeout',
+                    'task_status':{key:status.get(key) for key in ('status','attempts','started_at','stop_reason','result_available')},
+                    'worker_runtime':worker_limits.get('worker_runtime',{}),
+                    'reservation_request':record_state('reservation-request.json',('state','reservation_bytes')),
+                    'reservation_ack':record_state('reservation-ack.json',('state','reason','memory_current_bytes','memory_max_bytes')),
+                    'claimed':(task_root / 'claimed').exists(),
+                    'started':(task_root / 'started.json').exists(),
+                    'worker_status':record_state('status.json',('state','stop_reason')),
+                },sort_keys=True),flush=True)
                 raise AssertionError('MCP task did not reach a terminal state within 20 seconds')
             await asyncio.sleep(0.1)
         assert status.get('status') == 'completed' and status.get('started_at') and status.get('attempts',0) >= 1, (
