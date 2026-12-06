@@ -327,6 +327,63 @@ def _replace_env_file(path: Path, content: bytes) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
+def effective_worker_slots(path: Path) -> int:
+    """Read one systemd EnvironmentFile setting; an omitted setting means code default 1."""
+    if path.is_symlink() or not path.is_file():
+        raise AutoUpdateError("Worker-slot EnvironmentFile is missing or not a regular file")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise AutoUpdateError("Worker-slot EnvironmentFile is not UTF-8") from exc
+    declarations = [
+        line
+        for line in lines
+        if "=" in line and line.strip().split("=", 1)[0].strip() == "JARVIS_AGENT_MAX_CONCURRENCY"
+    ]
+    if len(declarations) > 1:
+        raise AutoUpdateError("Worker-slot EnvironmentFile contains duplicate concurrency settings")
+    if not declarations:
+        return 1
+    value = parse_env_file(path).get("JARVIS_AGENT_MAX_CONCURRENCY")
+    if value not in {"1", "2", "3"}:
+        raise AutoUpdateError("Worker-slot EnvironmentFile has an invalid concurrency setting")
+    return int(value)
+
+
+def validate_worker_slot_pair(core_env: Path, worker_env: Path) -> int:
+    """Fail before drain if the running control and worker files disagree."""
+    core_slots = effective_worker_slots(core_env)
+    worker_slots = effective_worker_slots(worker_env)
+    if core_slots != worker_slots:
+        raise AutoUpdateError("Control and worker slot settings disagree; refusing slot update")
+    return core_slots
+
+
+def _durable_copy(source: Path, destination: Path) -> None:
+    shutil.copy2(source, destination)
+    os.chmod(destination, 0o600)
+    with destination.open("rb") as handle:
+        os.fsync(handle.fileno())
+    dir_fd = os.open(destination.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _durable_write_new(path: Path, data: bytes) -> None:
+    with path.open("xb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fchmod(handle.fileno(), 0o600)
+        os.fsync(handle.fileno())
+    dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def set_worker_slots_in_env_file(path: Path, slots: int) -> bytes:
     """Set only the typed worker limit; return original bytes for exact rollback."""
     if type(slots) is not int or slots not in {1, 2, 3}:
@@ -339,7 +396,11 @@ def set_worker_slots_in_env_file(path: Path, slots: int) -> bytes:
     except UnicodeDecodeError as exc:
         raise AutoUpdateError("Worker-slot EnvironmentFile is not UTF-8") from exc
     lines = text.splitlines(keepends=True)
-    matches = [i for i, line in enumerate(lines) if line.strip().startswith("JARVIS_AGENT_MAX_CONCURRENCY=")]
+    matches = [
+        i
+        for i, line in enumerate(lines)
+        if "=" in line and line.strip().split("=", 1)[0].strip() == "JARVIS_AGENT_MAX_CONCURRENCY"
+    ]
     if len(matches) > 1:
         raise AutoUpdateError("Worker-slot EnvironmentFile contains duplicate concurrency settings")
     replacement = f"JARVIS_AGENT_MAX_CONCURRENCY={slots}"
@@ -490,6 +551,8 @@ def apply_confirmed_request(
     expected_sha = req["asset_sha256"]
     requested_worker_slots = req.get("worker_slots")
 
+    if requested_worker_slots is not None:
+        validate_worker_slot_pair(paths.env_file, paths.worker_env_file)
     env_values = parse_env_file(paths.env_file)
     oauth_enabled = env_values.get("JARVIS_AUTH_MODE", "oauth").lower() == "oauth"
     maint_token = _read_maintenance_token(paths.maintenance_token_file) if oauth_enabled else None
@@ -589,21 +652,18 @@ def apply_confirmed_request(
                 shutil.copy2(paths.env_file, backup_dir / "jarvis.env")
                 os.chmod(backup_dir / "jarvis.env", 0o600)
             if requested_worker_slots is not None:
-                if not paths.env_file.is_file() or paths.env_file.is_symlink():
-                    raise AutoUpdateError("Core EnvironmentFile unavailable for worker-slot update")
-                if not paths.worker_env_file.is_file() or paths.worker_env_file.is_symlink():
-                    raise AutoUpdateError("Worker EnvironmentFile unavailable for worker-slot update")
                 for path, backup_name in (
                     (paths.env_file, "jarvis.env"),
                     (paths.worker_env_file, "worker.env"),
                 ):
                     original = path.read_bytes()
-                    shutil.copy2(path, backup_dir / backup_name)
-                    os.chmod(backup_dir / backup_name, 0o600)
+                    _durable_copy(path, backup_dir / backup_name)
                     env_snapshots[path] = original
-                    set_worker_slots_in_env_file(path, requested_worker_slots)
             if previous_release:
-                (backup_dir / "previous-release.txt").write_text(previous_release + "\n", encoding="utf-8")
+                _durable_write_new(backup_dir / "previous-release.txt", (previous_release + "\n").encode("utf-8"))
+            if requested_worker_slots is not None:
+                for env_path in (paths.env_file, paths.worker_env_file):
+                    set_worker_slots_in_env_file(env_path, requested_worker_slots)
 
             run_env = os.environ.copy()
             run_env.update(env_values)

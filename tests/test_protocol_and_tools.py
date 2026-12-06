@@ -19,6 +19,45 @@ def test_diagnostics_tool_meta_uses_read_scope():
 
 
 @pytest.mark.asyncio
+async def test_request_core_update_rejects_coercion_through_real_mcp_tool(server, monkeypatch):
+    class FixedReleaseSource:
+        def resolve_release(self, _target):
+            return ReleaseCandidate(
+                tag="v0.2.7",
+                commit="d" * 40,
+                asset_name="jarvis-core-offline-" + "d" * 40 + ".tar.zst",
+                asset_sha256="e" * 64,
+                updater_asset_name=None,
+                updater_asset_sha256=None,
+                published_at="",
+                html_url="https://example.invalid/release",
+            )
+
+    monkeypatch.setattr(
+        self_update_module,
+        "get_installed_identity",
+        lambda: {"core": {"commit": "c" * 40, "version": "0.2.6"}},
+    )
+    manager = server.application.runtime.self_update
+    manager.release_source = FixedReleaseSource()
+    async with Client(server.url) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        schema = tools["request_core_update"].input_schema
+        slot_schema = schema["properties"]["worker_slots"]
+        schema_text = str(slot_schema)
+        assert "integer" in schema_text
+        for invalid in (True, 2.0, "2"):
+            result = await client.call_tool("request_core_update", {"target": "latest", "worker_slots": invalid})
+            assert result.is_error
+        assert not list(manager.pending_dir.glob("*.json"))
+
+        accepted = await client.call_tool("request_core_update", {"target": "latest", "worker_slots": 2})
+        assert accepted.is_error is False
+        assert accepted.structured_content["worker_slots"] == 2
+        assert len(list(manager.pending_dir.glob("*.json"))) == 1
+
+
+@pytest.mark.asyncio
 async def test_modern_discover_advertises_events_capability(server):
     async with httpx2.AsyncClient() as http:
         response = await rpc(http, server.url, "server/discover", modern_params(), request_id=1)

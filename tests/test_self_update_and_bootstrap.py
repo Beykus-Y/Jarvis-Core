@@ -26,9 +26,12 @@ if str(ROOT) not in sys.path:
 from deploy.updater.auto_updater import (  # noqa: E402
     AutoUpdateError,
     AutoUpdaterHooks,
+    apply_confirmed_request,
+    effective_worker_slots,
     process_pending_requests,
     set_worker_slots_in_env_file,
     validate_request_record,
+    validate_worker_slot_pair,
     verify_worker_slots_report,
 )
 from deploy.updater.bootstrap_install import (  # noqa: E402
@@ -292,6 +295,53 @@ def test_worker_slot_request_is_strict_and_legacy_request_remains_unchanged(tmp_
             {"resource_limits": {"max_concurrency": 2}, "worker_runtime": {"status": "unknown"}}, 2
         )
 
+    core_env = tmp_path / "control.env"
+    worker_env = tmp_path / "isolated-worker.env"
+    core_env.write_text("JARVIS_AGENT_MAX_CONCURRENCY=2\n", encoding="utf-8")
+    worker_env.write_text("JARVIS_AGENT_MAX_CONCURRENCY=1\n", encoding="utf-8")
+    before = (core_env.read_bytes(), worker_env.read_bytes())
+    with pytest.raises(AutoUpdateError, match="disagree"):
+        validate_worker_slot_pair(core_env, worker_env)
+    assert (core_env.read_bytes(), worker_env.read_bytes()) == before
+    worker_env.write_text("JARVIS_WORKER_ROOT=/tmp/worker\n", encoding="utf-8")
+    assert effective_worker_slots(worker_env) == 1
+
+
+def test_slot_pair_mismatch_fails_before_download_or_maintenance(tmp_path: Path):
+    paths = _make_bootstrap_paths(tmp_path)
+    core_before = paths.env_file.read_bytes()
+    worker_before = paths.worker_env_file.read_bytes()
+    paths.env_file.write_text(core_before.decode() + "JARVIS_AGENT_MAX_CONCURRENCY=2\n", encoding="utf-8")
+    paths.worker_env_file.write_text("JARVIS_AGENT_MAX_CONCURRENCY=1\n", encoding="utf-8")
+    before = (paths.env_file.read_bytes(), paths.worker_env_file.read_bytes())
+    calls: list[str] = []
+    request = {
+        "schema_version": 2,
+        "repository": "Beykus-Y/Jarvis-Core",
+        "update_id": "upd_test0002",
+        "release_tag": "v0.2.6",
+        "commit": COMMIT_NEW,
+        "asset_name": f"jarvis-core-offline-{COMMIT_NEW}.tar.zst",
+        "asset_sha256": "a" * 64,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "worker_slots": 3,
+    }
+    with pytest.raises(AutoUpdateError, match="disagree"):
+        apply_confirmed_request(
+            request,
+            paths=paths,
+            manage_systemd=False,
+            core_user=None,
+            hooks=AutoUpdaterHooks(
+                download_asset=lambda *_args: calls.append("download"),
+                begin_maintenance=lambda _token: calls.append("maintenance") or {},
+            ),
+        )
+    assert calls == []
+    assert (paths.env_file.read_bytes(), paths.worker_env_file.read_bytes()) == before
+    assert paths.env_file.read_bytes() != core_before
+    assert paths.worker_env_file.read_bytes() != worker_before
+
 
 def test_bootstrap_migrates_v4_to_v5_preserves_state_and_fences_first_boot(tmp_path: Path, monkeypatch):
     paths = _make_bootstrap_paths(tmp_path)
@@ -420,7 +470,7 @@ class _FakeReleaseSource:
         return self.candidate
 
 
-def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Path):
+def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Path, monkeypatch):
     paths = _make_bootstrap_paths(tmp_path)
     # Create outbox dir owned by current user with strict non-group-writable parent chain.
     for parent in (tmp_path / "var", tmp_path / "var/lib", paths.updater_state_root):
@@ -459,6 +509,26 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
             )
         ),
     )
+    monkeypatch.setattr(
+        "jarvis_core.self_update.get_installed_identity",
+        lambda: {"core": {"commit": "9" * 40, "version": "0.2.5"}},
+    )
+    release_source = app_obj.runtime.self_update.release_source
+    app_obj.runtime.self_update.release_source = _FakeReleaseSource(
+        ReleaseCandidate(
+            tag=TAG_V2,
+            commit="9" * 40,
+            asset_name=f"jarvis-core-offline-{'9' * 40}.tar.zst",
+            asset_sha256=bundle_sha,
+            updater_asset_name=None,
+            updater_asset_sha256=None,
+            published_at="2026-12-05T16:00:00Z",
+            html_url=f"https://github.com/Beykus-Y/Jarvis-Core/releases/tag/{TAG_V2}",
+        )
+    )
+    with pytest.raises(ValueError, match="currently installed release"):
+        app_obj.runtime.self_update.create_update_request("latest", worker_slots=2)
+    app_obj.runtime.self_update.release_source = release_source
     # Re-register route pointing to test manager via TestClient on custom manager route
     from jarvis_core.self_update import register_update_confirm_route
 
@@ -489,6 +559,27 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
         src = sums_file if name == "SHA256SUMS" else bundle
         dst.write_bytes(src.read_bytes())
         return dst
+
+    import deploy.updater.auto_updater as auto_updater_module
+
+    original_set_slots = auto_updater_module.set_worker_slots_in_env_file
+    expected_update_id = {"id": update_id}
+
+    def _assert_backups_precede_mutation(path: Path, slots: int) -> bytes:
+        backup_dir = paths.backup_root / expected_update_id["id"]
+        assert (backup_dir / "jarvis.env").is_file()
+        assert (backup_dir / "worker.env").is_file()
+        if path == paths.env_file:
+            assert (backup_dir / "jarvis.env").read_bytes() == paths.env_file.read_bytes()
+            assert (backup_dir / "worker.env").read_bytes() == paths.worker_env_file.read_bytes()
+            assert (backup_dir / "previous-release.txt").read_text(encoding="utf-8").strip() == os.readlink(
+                paths.current_link
+            )
+        assert stat.S_IMODE((backup_dir / "jarvis.env").stat().st_mode) == 0o600
+        assert stat.S_IMODE((backup_dir / "worker.env").stat().st_mode) == 0o600
+        return original_set_slots(path, slots)
+
+    monkeypatch.setattr(auto_updater_module, "set_worker_slots_in_env_file", _assert_backups_precede_mutation)
 
     outcomes = process_pending_requests(
         paths=paths,
@@ -529,6 +620,7 @@ def test_ssh_free_self_update_owner_confirm_auto_apply_and_rollback(tmp_path: Pa
     before_worker_env = paths.worker_env_file.read_bytes()
     req2 = app_obj.runtime.self_update.create_update_request("latest", worker_slots=3)
     uid2 = req2["update_id"]
+    expected_update_id["id"] = uid2
     tok2 = req2["confirm_url"].split("token=")[1]
     app_obj.runtime.self_update.approve_pending(uid2, tok2, "OwnerSecret123!")
 

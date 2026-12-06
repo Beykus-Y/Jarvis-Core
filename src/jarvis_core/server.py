@@ -12,6 +12,7 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import INVALID_PARAMS, ToolAnnotations
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
+from pydantic import StrictInt
 
 from . import __version__
 from .auth import MAINTENANCE_SCOPE, READ_SCOPE, WRITE_SCOPE
@@ -333,7 +334,7 @@ def register_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         annotations=WRITE_SAFE,
         meta=write_meta,
     )
-    async def request_core_update(target: str = "latest", worker_slots: int | None = None) -> dict[str, Any]:
+    async def request_core_update(target: str = "latest", worker_slots: StrictInt | None = None) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
             async with runtime.maintenance.async_admission():

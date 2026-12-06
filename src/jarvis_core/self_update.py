@@ -450,6 +450,15 @@ class SelfUpdateManager:
             raise SelfUpdateError("Too many pending update requests; confirm or wait for expiry")
 
         candidate = self.release_source.resolve_release(target)
+        if worker_slots is not None:
+            installed_core = get_installed_identity().get("core", {})
+            installed_commit = installed_core.get("commit") if isinstance(installed_core, Mapping) else None
+            if not isinstance(installed_commit, str) or not COMMIT_RE.fullmatch(installed_commit):
+                raise SelfUpdateError("Cannot change worker slots when the installed release SHA is unknown")
+            if candidate.commit == installed_commit:
+                raise SelfUpdateError(
+                    "Changing worker slots on the currently installed release is unsupported; request a distinct release"
+                )
         update_id = f"upd_{secrets.token_hex(12)}"
         confirm_token = secrets.token_urlsafe(24)
         token_hash = hashlib.sha256(confirm_token.encode("utf-8")).hexdigest()
