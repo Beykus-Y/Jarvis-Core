@@ -216,7 +216,7 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         meta=read_meta,
     )
     async def get_agent_limits() -> dict[str, Any]:
-        return service.limits()
+        return await service.limits_for_mcp()
 
     @mcp.tool(
         title="Preflight agent request",

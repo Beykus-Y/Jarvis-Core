@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -13,6 +14,7 @@ from jarvis_core.agents.worker_reservation import (
     read_reservation_ack,
     read_reservation_request,
     renew_reservation_request,
+    reservation_guard,
     reservation_is_confirmed,
     verify_reservation,
     write_reservation_ack,
@@ -37,6 +39,28 @@ def _request(*, now=None):
         now=now or datetime.now(timezone.utc),
         nonce="nonce_" + ("a" * 32),
     )
+
+
+def test_reservation_guard_inherits_setgid_spool_group_without_chown(tmp_path, monkeypatch):
+    root = tmp_path / "worker"
+    root.mkdir()
+    root.chmod(0o2770)
+    expected_gid = root.stat().st_gid
+
+    def forbidden_chown(*_args, **_kwargs):
+        raise PermissionError("RestrictSUIDSGID fixture")
+
+    monkeypatch.setattr(os, "chown", forbidden_chown)
+    monkeypatch.setattr(os, "fchown", forbidden_chown)
+
+    with reservation_guard(root):
+        lock_dir = root / ".reservation-lock"
+        lock_file = lock_dir / "lock"
+        assert lock_dir.stat().st_gid == expected_gid
+        assert stat.S_IMODE(lock_dir.stat().st_mode) & 0o027 == 0
+        assert lock_file.stat().st_gid == expected_gid
+        assert stat.S_IMODE(lock_file.stat().st_mode) & 0o060 == 0o060
+        assert stat.S_IMODE(lock_file.stat().st_mode) & 0o007 == 0
 
 
 def test_request_ack_round_trip_is_scoped_to_task_run_nonce_and_owner(tmp_path):

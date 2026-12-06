@@ -13,7 +13,7 @@ import os
 import re
 import secrets
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -73,11 +73,12 @@ def reservation_guard(root: Path):
     if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
         raise OSError(errno.EINVAL, "unsafe worker root")
     lock_dir = root / ".reservation-lock"
-    try:
-        os.mkdir(lock_dir, 0o2750)
-        os.chown(lock_dir, -1, root_info.st_gid)
-    except FileExistsError:
-        pass
+    with suppress(FileExistsError):
+        # The worker spool is provisioned as a setgid directory, so the kernel
+        # inherits its trusted group for this child. Do not request SGID or
+        # change ownership here: installed worker units run with
+        # RestrictSUIDSGID, where those operations can fail with EPERM.
+        os.mkdir(lock_dir, 0o750)
     info = lock_dir.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -89,7 +90,7 @@ def reservation_guard(root: Path):
     lock_path = lock_dir / "lock"
     try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o660)
-        os.fchown(fd, -1, root_info.st_gid)
+        # The setgid lock directory gives the file its trusted group too.
         os.fchmod(fd, 0o660)
     except FileExistsError:
         fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)

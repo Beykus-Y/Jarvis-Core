@@ -518,6 +518,9 @@ def _create_accounts_and_state(app_release: Path) -> None:
     shutil.chown(Path("/var/lib/jarvis-worker"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/home"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/tasks"), user="jarvis-exec", group="jarvis-worker")
+    # Control reads worker identity through the shared worker group. Match the
+    # installed spool contract: owner=executor, group=worker, setgid directory.
+    Path("/var/lib/jarvis-worker").chmod(0o2770)
     shutil.chown(app_release.parent, user="root", group="jarvis-core")
     # Test-only OAuth material stays in this disposable VM and is never printed.
     password_hash = _run(
@@ -541,6 +544,7 @@ def _create_accounts_and_state(app_release: Path) -> None:
                 "JARVIS_WORKER_ROOT=/var/lib/jarvis-worker",
                 "JARVIS_EXECUTOR_USER=jarvis-exec",
                 "JARVIS_EXECUTOR_GROUP=jarvis-worker",
+                "JARVIS_AGENT_MAX_CONCURRENCY=2",
                 "JARVIS_SUPERVISOR_POLL_SECONDS=0.05",
                 "JARVIS_OPENCODE_BIN=/usr/bin/false",
                 "JARVIS_LOG_LEVEL=WARNING",
@@ -555,6 +559,7 @@ def _create_accounts_and_state(app_release: Path) -> None:
                 "JARVIS_WORKER_ROOT=/var/lib/jarvis-worker",
                 "JARVIS_OPENCODE_BIN=/usr/bin/false",
                 "JARVIS_WORKER_POLL_SECONDS=0.05",
+                "JARVIS_AGENT_MAX_CONCURRENCY=2",
                 "JARVIS_LOG_LEVEL=WARNING",
                 "",
             )
@@ -594,7 +599,7 @@ def _probe_mcp(app_release: Path) -> None:
     os.close(probe_fd)
     probe = Path(probe_name)
     probe.write_text(
-        """import asyncio, base64, hashlib, json, os, secrets
+        """import asyncio, base64, hashlib, json, os, secrets, time
 from urllib.parse import parse_qs, urlsplit
 import httpx2
 
@@ -603,7 +608,7 @@ resource = base + '/mcp'
 password = os.environ['JARVIS_ACCEPTANCE_TEST_PASSWORD']
 
 async def main():
-    async with httpx2.AsyncClient(timeout=8, follow_redirects=False) as http:
+    async with httpx2.AsyncClient(timeout=15, follow_redirects=False) as http:
         deadline = asyncio.get_running_loop().time() + 15
         while True:
             try:
@@ -640,21 +645,51 @@ async def main():
             'client_id':client,'code_verifier':verifier})
         assert token_response.status_code == 200, f'token HTTP {token_response.status_code}'
         token = token_response.json()['access_token']
-        response = await http.post(resource, headers={
-            'Accept':'application/json, text/event-stream','Content-Type':'application/json',
-            'Mcp-Protocol-Version':'2026-07-28','Mcp-Method':'tools/call','Mcp-Name':'ping',
-            'Authorization':'Bearer ' + token}, json={
-            'jsonrpc':'2.0','id':1,'method':'tools/call','params':{
-                'name':'ping','arguments':{},'_meta':{
-                    'io.modelcontextprotocol/protocolVersion':'2026-07-28',
-                    'io.modelcontextprotocol/clientCapabilities':{}}}})
-        assert response.status_code == 200, f'authenticated ping HTTP {response.status_code}'
-        if response.headers.get('content-type','').startswith('text/event-stream'):
-            payload = next(json.loads(line[5:].strip()) for line in response.text.splitlines() if line.startswith('data:'))
-        else:
-            payload = response.json()
-        assert payload.get('result',{}).get('structuredContent',{}).get('status') == 'ok'
-        print('installed-release-oauth-metadata=passed authenticated-mcp-ping=passed')
+        async def call_tool(name, arguments, call_id):
+            response = await http.post(resource, headers={
+                'Accept':'application/json, text/event-stream','Content-Type':'application/json',
+                'Mcp-Protocol-Version':'2026-07-28','Mcp-Method':'tools/call','Mcp-Name':name,
+                'Authorization':'Bearer ' + token}, json={
+                'jsonrpc':'2.0','id':call_id,'method':'tools/call','params':{
+                    'name':name,'arguments':arguments,'_meta':{
+                        'io.modelcontextprotocol/protocolVersion':'2026-07-28',
+                        'io.modelcontextprotocol/clientCapabilities':{}}}})
+            assert response.status_code == 200, f'authenticated {name} HTTP {response.status_code}'
+            if response.headers.get('content-type','').startswith('text/event-stream'):
+                payload = next(json.loads(line[5:].strip()) for line in response.text.splitlines() if line.startswith('data:'))
+            else:
+                payload = response.json()
+            result = payload.get('result',{})
+            assert not result.get('isError'), f'authenticated {name} returned a tool error'
+            return result.get('structuredContent',{})
+
+        assert (await call_tool('ping',{},1)).get('status') == 'ok', 'authenticated ping did not report ok'
+        fence = await call_tool('begin_maintenance',{'timeout_seconds':5},2)
+        assert fence.get('mode') == 'health_only', 'fixture did not enter health-only maintenance'
+        stopped = await asyncio.create_subprocess_exec('/usr/bin/systemctl','stop','jarvis-core-worker.service')
+        assert await stopped.wait() == 0, 'fixture could not stop worker unit'
+        assert not os.path.exists('/var/lib/jarvis-worker/worker-identity.json'), 'worker identity remained after unit stop'
+
+        async def restart_worker_after_delay():
+            await asyncio.sleep(2)
+            process = await asyncio.create_subprocess_exec('/usr/bin/systemctl','start','jarvis-core-worker.service')
+            return await process.wait()
+
+        restart = asyncio.create_task(restart_worker_after_delay())
+        started = time.monotonic()
+        limits = await call_tool('get_agent_limits',{},3)
+        elapsed = time.monotonic() - started
+        assert await restart == 0, 'fixture could not restart worker unit'
+        worker = limits.get('worker_runtime',{})
+        assert limits.get('resource_limits',{}).get('max_concurrency') == 2, 'control slot count did not match fixture'
+        assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2, (
+            'one authenticated limits call did not confirm the restarted two-slot worker: '
+            + repr((worker.get('status'), worker.get('max_concurrency'), os.path.exists('/var/lib/jarvis-worker/worker-identity.json')))
+        )
+        assert 1.5 <= elapsed < 15, f'limits call did not wait within the bounded client budget: {elapsed:.2f}s'
+        resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
+        assert resumed.get('mode') == 'normal', 'fixture could not resume after health-only probe'
+        print('installed-release-oauth-metadata=passed authenticated-mcp-ping=passed worker-stop-start=passed single-limits-call-worker-ready=passed slots=2')
 
 asyncio.run(main())
 """,
