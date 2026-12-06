@@ -21,8 +21,8 @@ import uuid
 from pathlib import Path
 
 TIMEOUT_SECONDS = 45
-SLICE_NAME = "jarvisworkers.slice"
-SLICE_FILE = Path("/run/systemd/system/jarvisworkers.slice")
+SLICE_NAME = "system-jarvisworkers.slice"
+SLICE_FILE = Path("/run/systemd/system/system-jarvisworkers.slice")
 CGROUP_SLICE = Path("/sys/fs/cgroup/system.slice/jarvisworkers.slice")
 MAX_MEMORY_BYTES = 2 * 1024**3
 
