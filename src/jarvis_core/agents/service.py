@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import uuid
@@ -247,6 +248,18 @@ class AgentControlService:
         }
         if identity is None or set(identity) != required:
             return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+        if type(identity["pid"]) is not int or identity["pid"] <= 0:
+            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+        try:
+            os.kill(identity["pid"], 0)
+        except PermissionError:
+            pass
+        except OSError:
+            return {
+                "status": "stale",
+                "evidence": "reported_worker_not_running",
+                "measured_at": identity["heartbeat_at"],
+            }
         try:
             age = (utcnow() - parse_iso(identity["heartbeat_at"])).total_seconds()
         except (KeyError, TypeError, ValueError, OverflowError):

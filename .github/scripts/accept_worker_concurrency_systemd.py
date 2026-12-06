@@ -407,10 +407,15 @@ def main() -> int:
         )
         assert_queued_without_provider_spawn(fourth_evidence)
         worker_pid = int(command(["systemctl", "show", "--property=MainPID", "--value", unit]))
-        task_pids = [int(path.read_text(encoding="ascii")) for path in parent_markers()]
-        descendant_pids = [int((active_dir / f"{task_id}.child").read_text(encoding="ascii")) for task_id in ids[:3]]
-        cancelled_tree = {task_pids[0], descendant_pids[0]}
-        check_limits(control_group, [worker_pid, *task_pids, *descendant_pids])
+        # Directory iteration order is not task order. Pair each OpenCode PID
+        # with its own descendant marker so cancellation checks cannot mistake
+        # a still-running neighbor for the cancelled task (or vice versa).
+        task_pids = {task_id: int((active_dir / task_id).read_text(encoding="ascii")) for task_id in ids[:3]}
+        descendant_pids = {
+            task_id: int((active_dir / f"{task_id}.child").read_text(encoding="ascii")) for task_id in ids[:3]
+        }
+        cancelled_tree = {task_pids[ids[0]], descendant_pids[ids[0]]}
+        check_limits(control_group, [worker_pid, *task_pids.values(), *descendant_pids.values()])
 
         # Free exactly one occupied slot through normal task cancellation.
         (root / "tasks" / ids[0] / "cancel").write_text("cancelled\n", encoding="ascii")
@@ -432,10 +437,8 @@ def main() -> int:
         survivors = [ids[1], ids[2], ids[3]]
         if not all((active_dir / task_id).is_file() for task_id in survivors):
             raise RuntimeError("cancelling one task stopped a neighboring task")
-        survivor_pids = [int((active_dir / task_id).read_text(encoding="ascii")) for task_id in survivors]
-        survivor_children = [
-            int((active_dir / f"{task_id}.child").read_text(encoding="ascii")) for task_id in survivors
-        ]
+        survivor_pids = [task_pids[task_id] for task_id in survivors]
+        survivor_children = [descendant_pids[task_id] for task_id in survivors]
         if not all(pid_is_running(pid) for pid in [*survivor_pids, *survivor_children]):
             raise RuntimeError("a neighboring fake OpenCode process exited during cancellation")
         check_limits(control_group, [worker_pid, *survivor_pids, *survivor_children])
