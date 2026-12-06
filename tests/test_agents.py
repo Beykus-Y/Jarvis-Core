@@ -263,6 +263,39 @@ async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_iden
 
 
 @pytest.mark.asyncio
+async def test_mcp_limits_waits_for_worker_only_during_multislot_health_only(agent_cfg, monkeypatch):
+    runtime = JarvisRuntime(replace(agent_cfg, agent_max_concurrency=2))
+    await runtime.start()
+    try:
+        mode = "normal"
+        calls = 0
+
+        def report():
+            nonlocal calls
+            calls += 1
+            status = "unknown" if calls == 1 else "ready"
+            return {
+                "resource_limits": {"max_concurrency": 2},
+                "worker_runtime": {"status": status},
+            }
+
+        monkeypatch.setattr(runtime.agents, "limits", report)
+        monkeypatch.setattr(runtime.maintenance, "status", lambda: {"mode": mode})
+
+        normal = await runtime.agents.limits_for_mcp()
+        assert normal["worker_runtime"]["status"] == "unknown"
+        assert calls == 1
+
+        mode = "health_only"
+        calls = 0
+        ready = await runtime.agents.limits_for_mcp()
+        assert ready["worker_runtime"]["status"] == "ready"
+        assert calls == 2
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_terminal_event_without_start_keeps_unknown_quota(agent_cfg):
     runtime = JarvisRuntime(agent_cfg)
     await runtime.start()

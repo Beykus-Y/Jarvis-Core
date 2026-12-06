@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -62,6 +63,29 @@ class AgentControlService:
         self._artifact_uids = allowed_spool_uids(settings.executor_user)
 
     # ------------------------------------------------------------------ catalog
+
+    async def limits_for_mcp(self) -> dict[str, Any]:
+        """During health-only multi-slot startup, wait briefly for worker evidence."""
+        report = await asyncio.to_thread(self.limits)
+        if self.settings.agent_max_concurrency <= 1:
+            return report
+        maintenance = await asyncio.to_thread(self.maintenance.status)
+        if maintenance.get("mode") != "health_only":
+            return report
+
+        loop = asyncio.get_running_loop()
+        # The legacy updater's one-shot MCP request has a 15-second client
+        # timeout; leave 3 seconds for request handling and response delivery.
+        deadline = loop.time() + 12.0
+        while True:
+            worker = report.get("worker_runtime")
+            if not isinstance(worker, dict) or worker.get("status") not in {"unknown", "stale"}:
+                return report
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return report
+            await asyncio.sleep(min(0.25, remaining))
+            report = await asyncio.to_thread(self.limits)
 
     def list_executors(self) -> dict[str, Any]:
         states = self.repository.get_executor_states()
