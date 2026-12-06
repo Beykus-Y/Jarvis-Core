@@ -395,6 +395,13 @@ def main() -> int:
             raise RuntimeError("worker spool root does not inherit the fixed shared group")
         fake = root / "fake-opencode"
         make_fake_opencode(fake)
+        runtime_root = root / "runtime"
+        runtime_root.mkdir(mode=0o755)
+        shutil.copytree(
+            Path(__file__).resolve().parents[2] / "src" / "jarvis_core",
+            runtime_root / "jarvis_core",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
         ids = ["accept-1", "accept-2", "accept-3", "accept-4"]
         prepare_tasks(root, fake, ids, control_uid=control_uid, worker_gid=worker_gid)
         if any((root / "tasks" / task_id / "reservation-request.json").stat().st_uid != control_uid for task_id in ids):
@@ -418,6 +425,7 @@ def main() -> int:
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": str(root / "home"),
             "JARVIS_WORKER_ROOT": str(root),
+            "PYTHONPATH": str(runtime_root),
             "JARVIS_AGENT_MAX_CONCURRENCY": "3",
             "JARVIS_WORKER_POLL_SECONDS": "0.05",
             "JARVIS_WORKER_HEARTBEAT_SECONDS": "1",
@@ -426,6 +434,8 @@ def main() -> int:
             "JARVIS_WORKER_MEMORY_LIMIT_MB": "2048",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        if os.environ.get("LD_LIBRARY_PATH"):
+            env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
         Path(env["HOME"]).mkdir(mode=0o700)
         shutil.chown(env["HOME"], user=WORKER_USER, group=WORKER_GROUP)
         args = [
@@ -455,13 +465,62 @@ def main() -> int:
         def parent_markers() -> list[Path]:
             return [path for path in active_dir.iterdir() if not path.name.endswith(".child")]
 
-        wait_for(
-            lambda: len(parent_markers()) == 3
-            and all((active_dir / f"{task_id}.child").is_file() for task_id in ids[:3])
-            and all((root / "tasks" / task_id / "claimed").exists() for task_id in ids[:3])
-            and all((root / "tasks" / task_id / "started.json").exists() for task_id in ids[:3]),
-            "three live tasks",
-        )
+        try:
+            wait_for(
+                lambda: len(parent_markers()) == 3
+                and all((active_dir / f"{task_id}.child").is_file() for task_id in ids[:3])
+                and all((root / "tasks" / task_id / "claimed").exists() for task_id in ids[:3])
+                and all((root / "tasks" / task_id / "started.json").exists() for task_id in ids[:3]),
+                "three live tasks",
+            )
+        except RuntimeError:
+
+            def record(path: Path, fields: tuple[str, ...] = ()) -> dict:
+                try:
+                    value = read_json(path)
+                    return {"present": True, "uid": path.stat().st_uid, **{key: value.get(key) for key in fields}}
+                except OSError:
+                    return {"present": False}
+
+            unit_state = command(
+                ["systemctl", "show", "--property=ActiveState,SubState,MainPID", "--value", unit],
+                check=False,
+            )
+            per_task = {}
+            for task_id in ids[:3]:
+                task_dir = root / "tasks" / task_id
+                request = read_reservation_request(root, task_id, allowed_uids={control_uid})
+                ack = read_reservation_ack(root, request, allowed_uids={worker_uid}) if request else None
+                per_task[task_id] = {
+                    "request": record(task_dir / "reservation-request.json", ("state",)),
+                    "ack": record(
+                        task_dir / "reservation-ack.json",
+                        ("state", "reason", "memory_current_bytes", "memory_max_bytes"),
+                    ),
+                    "request_valid_for_control_uid": request is not None,
+                    "ack_valid_for_worker_uid": ack is not None,
+                    "claimed": (task_dir / "claimed").exists(),
+                    "started": record(task_dir / "started.json", ("pid",)),
+                    "status": record(task_dir / "status.json", ("state", "stop_reason")),
+                    "active_marker": (active_dir / task_id).is_file(),
+                }
+            print(
+                json.dumps(
+                    {
+                        "acceptance_diagnostic": "live_tasks_timeout",
+                        "worker_unit": unit_state,
+                        "worker_uid": worker_uid,
+                        "control_uid": control_uid,
+                        "worker_identity": record(
+                            root / "worker-identity.json", ("pid", "max_concurrency", "heartbeat_at")
+                        ),
+                        "tasks": per_task,
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            raise
         request_owners = {(root / "tasks" / task_id / "reservation-request.json").stat().st_uid for task_id in ids[:3]}
         if request_owners != {control_uid}:
             raise RuntimeError("reservation requests were not written by the fixed control account")
