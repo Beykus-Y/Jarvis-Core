@@ -13,6 +13,7 @@ import grp
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -370,7 +371,12 @@ def write_reservation_request_as_control(root: Path, request: dict) -> None:
         timeout=10,
     )
     if result.returncode:
-        raise RuntimeError(f"fixed control-account reservation writer failed; exit={result.returncode}")
+        last = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()), "")
+        match = re.match(r"([A-Za-z_][A-Za-z0-9_.]*)(?::\s*\[Errno\s+(\d+)\])?", last)
+        error_type, error_number = match.groups() if match else (None, None)
+        diagnostic = f"; error={error_type}" if error_type else ""
+        diagnostic += f"; errno={error_number}" if error_number else ""
+        raise RuntimeError(f"fixed control-account reservation writer failed; exit={result.returncode}{diagnostic}")
 
 
 def test_scaffold_contract() -> None:
