@@ -600,7 +600,7 @@ def _probe_mcp(app_release: Path) -> None:
     os.close(probe_fd)
     probe = Path(probe_name)
     probe.write_text(
-        """import asyncio, base64, hashlib, json, os, secrets, time
+        """import asyncio, base64, hashlib, json, os, re, secrets, time
 from urllib.parse import parse_qs, urlsplit
 import httpx2
 
@@ -691,6 +691,22 @@ async def main():
         active_probe = await asyncio.create_subprocess_exec(
             '/usr/bin/systemctl','is-active','--quiet','jarvis-core-worker.service')
         worker_active = await active_probe.wait() == 0
+        state_probe = await asyncio.create_subprocess_exec(
+            '/usr/bin/systemctl','show','--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus',
+            '--value','jarvis-core-worker.service', stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+        state_output, _ = await state_probe.communicate()
+        state_values = state_output.decode('utf-8', errors='replace').splitlines()
+        journal_probe = await asyncio.create_subprocess_exec(
+            '/usr/bin/journalctl','--unit','jarvis-core-worker.service','--no-pager','--output=cat','--lines=30',
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        journal_output, _ = await journal_probe.communicate()
+        journal_text = journal_output.decode('utf-8', errors='replace')
+        worker_started = 'Agent worker started under UID' in journal_text
+        worker_lock_busy = 'Another agent worker holds the lock' in journal_text
+        worker_identity_write_failed = 'Could not publish optional single-slot worker identity' in journal_text
+        worker_exception_classes = sorted(set(re.findall(
+            r'(?m)^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))(?::|$)', journal_text)))
         assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2, (
             'single MCP limits call returned worker status='
             + repr(worker.get('status'))
@@ -702,6 +718,16 @@ async def main():
             + repr(identity_readable)
             + ' worker_active='
             + repr(worker_active)
+            + ' worker_unit_state='
+            + repr(state_values)
+            + ' worker_started_log='
+            + repr(worker_started)
+            + ' worker_lock_busy_log='
+            + repr(worker_lock_busy)
+            + ' worker_identity_write_failed_log='
+            + repr(worker_identity_write_failed)
+            + ' worker_exception_classes='
+            + repr(worker_exception_classes)
         )
         assert 1.5 <= elapsed < 15, f'one limits call did not wait within the bounded client budget: {elapsed:.2f}s'
         resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
