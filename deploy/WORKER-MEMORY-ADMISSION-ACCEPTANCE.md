@@ -82,4 +82,27 @@ production headroom.
 До выполнения этих prerequisites эта ветка подтверждает только design/test matrix;
 она не доказывает работу memory admission и не разрешает повышать concurrency.
 
+## Исполняемый scaffold (без runtime integration)
+
+`.github/scripts/worker_memory_admission_fixture.py` предоставляет адаптерные
+утилиты для будущего isolated acceptance: `SyntheticReserve` моделирует запас
+памяти числами без выделения RAM; `wait_for_release` принимает injected clock и
+ограничен таймаутом; `evidence_from_markers` читает те же `claimed`,
+`started.json`, `active/<id>` и `active/<id>.child`, что и существующий fake
+OpenCode runner. Перед provider запуском будущий integration должен собрать
+состояние runtime в `AdmissionEvidence` и вызвать
+`assert_queued_without_provider_spawn`; после истечения/revoke старой reservation
+использовать `assert_stale_reservation_did_not_spawn`.
+
+Standalone contract tests (без systemd, provider, сети или изменения памяти):
+
+```sh
+python -m unittest discover -s .github/scripts -p 'test_worker_memory_admission_fixture.py'
+```
+
+Они подтверждают только сам helper и marker contract. Пока #39 не предоставляет
+runtime adapter, они не доказывают реальную постановку в очередь, отсутствие
+spawn, cgroup headroom или корректность stale-ack lifecycle. Integrated
+acceptance намеренно не запускался.
+
 Refs #8; complementary to (not a duplicate of) draft #39.
