@@ -239,7 +239,9 @@ async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_iden
     runtime = JarvisRuntime(cfg)
     await runtime.start()
     try:
-        assert runtime.agents.limits()["worker_runtime"]["status"] == "unknown"
+        unknown = runtime.agents.limits()["worker_runtime"]
+        assert unknown["status"] == "unknown"
+        assert unknown["reason_code"] == "worker_identity_unavailable_or_invalid"
         identity = {
             "worker_epoch": "epoch_" + ("a" * 32),
             "pid": os.getpid(),
@@ -251,13 +253,16 @@ async def test_agent_limits_reports_worker_runtime_only_from_fresh_matching_iden
         atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
         worker = runtime.agents.limits()["worker_runtime"]
         assert worker["status"] == "ready"
+        assert worker["reason_code"] == "worker_identity_verified"
         assert worker["max_concurrency"] == 2
         assert worker["evidence"] == "worker_reported_configuration"
         assert worker["worker_shared_usage"]["status"] == "unknown"
 
         identity["heartbeat_at"] = "2000-01-01T00:00:00+00:00"
         atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
-        assert runtime.agents.limits()["worker_runtime"]["status"] == "stale"
+        stale = runtime.agents.limits()["worker_runtime"]
+        assert stale["status"] == "stale"
+        assert stale["reason_code"] == "worker_identity_heartbeat_stale"
     finally:
         await runtime.stop()
 

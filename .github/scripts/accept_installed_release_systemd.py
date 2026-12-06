@@ -518,6 +518,11 @@ def _create_accounts_and_state(app_release: Path) -> None:
     shutil.chown(Path("/var/lib/jarvis-worker"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/home"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/tasks"), user="jarvis-exec", group="jarvis-worker")
+    # Match deploy/README.md: the control UID must traverse only the shared
+    # worker spool (the worker home remains private). StateDirectoryMode does
+    # not repair permissions on directories provisioned before systemd starts.
+    Path("/var/lib/jarvis-worker").chmod(0o2770)
+    Path("/var/lib/jarvis-worker/tasks").chmod(0o2770)
     shutil.chown(app_release.parent, user="root", group="jarvis-core")
     # Test-only OAuth material stays in this disposable VM and is never printed.
     password_hash = _run(
@@ -541,6 +546,7 @@ def _create_accounts_and_state(app_release: Path) -> None:
                 "JARVIS_WORKER_ROOT=/var/lib/jarvis-worker",
                 "JARVIS_EXECUTOR_USER=jarvis-exec",
                 "JARVIS_EXECUTOR_GROUP=jarvis-worker",
+                "JARVIS_AGENT_MAX_CONCURRENCY=2",
                 "JARVIS_SUPERVISOR_POLL_SECONDS=0.05",
                 "JARVIS_OPENCODE_BIN=/usr/bin/false",
                 "JARVIS_LOG_LEVEL=WARNING",
@@ -555,6 +561,7 @@ def _create_accounts_and_state(app_release: Path) -> None:
                 "JARVIS_WORKER_ROOT=/var/lib/jarvis-worker",
                 "JARVIS_OPENCODE_BIN=/usr/bin/false",
                 "JARVIS_WORKER_POLL_SECONDS=0.05",
+                "JARVIS_AGENT_MAX_CONCURRENCY=2",
                 "JARVIS_LOG_LEVEL=WARNING",
                 "",
             )
@@ -640,21 +647,42 @@ async def main():
             'client_id':client,'code_verifier':verifier})
         assert token_response.status_code == 200, f'token HTTP {token_response.status_code}'
         token = token_response.json()['access_token']
-        response = await http.post(resource, headers={
-            'Accept':'application/json, text/event-stream','Content-Type':'application/json',
-            'Mcp-Protocol-Version':'2026-07-28','Mcp-Method':'tools/call','Mcp-Name':'ping',
-            'Authorization':'Bearer ' + token}, json={
-            'jsonrpc':'2.0','id':1,'method':'tools/call','params':{
-                'name':'ping','arguments':{},'_meta':{
-                    'io.modelcontextprotocol/protocolVersion':'2026-07-28',
-                    'io.modelcontextprotocol/clientCapabilities':{}}}})
-        assert response.status_code == 200, f'authenticated ping HTTP {response.status_code}'
-        if response.headers.get('content-type','').startswith('text/event-stream'):
-            payload = next(json.loads(line[5:].strip()) for line in response.text.splitlines() if line.startswith('data:'))
-        else:
-            payload = response.json()
-        assert payload.get('result',{}).get('structuredContent',{}).get('status') == 'ok'
-        print('installed-release-oauth-metadata=passed authenticated-mcp-ping=passed')
+        async def call_tool(name, arguments, call_id):
+            response = await http.post(resource, headers={
+                'Accept':'application/json, text/event-stream','Content-Type':'application/json',
+                'Mcp-Protocol-Version':'2026-07-28','Mcp-Method':'tools/call','Mcp-Name':name,
+                'Authorization':'Bearer ' + token}, json={
+                'jsonrpc':'2.0','id':call_id,'method':'tools/call','params':{
+                    'name':name,'arguments':arguments,'_meta':{
+                        'io.modelcontextprotocol/protocolVersion':'2026-07-28',
+                        'io.modelcontextprotocol/clientCapabilities':{}}}})
+            assert response.status_code == 200, f'authenticated {name} HTTP {response.status_code}'
+            if response.headers.get('content-type','').startswith('text/event-stream'):
+                payload = next(json.loads(line[5:].strip()) for line in response.text.splitlines() if line.startswith('data:'))
+            else:
+                payload = response.json()
+            result = payload.get('result',{})
+            assert not result.get('isError'), f'authenticated {name} returned a tool error'
+            return result.get('structuredContent',{})
+
+        ping = await call_tool('ping',{},1)
+        assert ping.get('status') == 'ok'
+        fence = await call_tool('begin_maintenance',{'timeout_seconds':5},2)
+        assert fence.get('mode') == 'health_only', 'fixture did not enter health-only maintenance'
+        limits = None
+        for attempt in range(50):
+            limits = await call_tool('get_agent_limits',{},3 + attempt)
+            worker = limits.get('worker_runtime',{})
+            if worker.get('status') == 'ready':
+                break
+            await asyncio.sleep(0.1)
+        worker = limits.get('worker_runtime',{})
+        assert limits.get('resource_limits',{}).get('max_concurrency') == 2
+        assert worker.get('status') == 'ready', f'worker readiness reason={worker.get("reason_code", "missing")}'
+        assert worker.get('max_concurrency') == 2
+        resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
+        assert resumed.get('mode') == 'normal', 'fixture could not resume after health-only probe'
+        print('installed-release-oauth-metadata=passed authenticated-mcp-ping=passed health-only-get-agent-limits=ready-slots-2')
 
 asyncio.run(main())
 """,

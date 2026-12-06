@@ -292,9 +292,24 @@ def test_worker_slot_request_is_strict_and_legacy_request_remains_unchanged(tmp_
         {"resource_limits": {"max_concurrency": 2}, "worker_runtime": {"status": "ready", "max_concurrency": 2}},
         2,
     )
-    with pytest.raises(AutoUpdateError, match="worker"):
+    with pytest.raises(AutoUpdateError, match="worker_identity_unavailable_or_invalid"):
         verify_worker_slots_report(
-            {"resource_limits": {"max_concurrency": 2}, "worker_runtime": {"status": "unknown"}}, 2
+            {
+                "resource_limits": {"max_concurrency": 2},
+                "worker_runtime": {
+                    "status": "unknown",
+                    "reason_code": "worker_identity_unavailable_or_invalid",
+                },
+            },
+            2,
+        )
+    with pytest.raises(AutoUpdateError, match="worker_report_unavailable_or_invalid"):
+        verify_worker_slots_report(
+            {
+                "resource_limits": {"max_concurrency": 2},
+                "worker_runtime": {"status": "unknown", "reason_code": "untrusted-path-secret"},
+            },
+            2,
         )
 
     core_env = tmp_path / "control.env"

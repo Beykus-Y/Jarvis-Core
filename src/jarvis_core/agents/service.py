@@ -231,7 +231,12 @@ class AgentControlService:
     def _worker_runtime_limits(self) -> dict[str, Any]:
         root = self.settings.worker_root
         if root is None:
-            return {"status": "not_isolated", "evidence": "unknown", "measured_at": None}
+            return {
+                "status": "not_isolated",
+                "reason_code": "worker_not_isolated",
+                "evidence": "unknown",
+                "measured_at": None,
+            }
         identity = secure_read_json(
             root,
             root / "worker-identity.json",
@@ -247,9 +252,19 @@ class AgentControlService:
             "memory_limit_mb",
         }
         if identity is None or set(identity) != required:
-            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+            return {
+                "status": "unknown",
+                "reason_code": "worker_identity_unavailable_or_invalid",
+                "evidence": "unknown",
+                "measured_at": None,
+            }
         if type(identity["pid"]) is not int or identity["pid"] <= 0:
-            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+            return {
+                "status": "unknown",
+                "reason_code": "worker_identity_pid_invalid",
+                "evidence": "unknown",
+                "measured_at": None,
+            }
         try:
             os.kill(identity["pid"], 0)
         except PermissionError:
@@ -257,29 +272,47 @@ class AgentControlService:
         except OSError:
             return {
                 "status": "stale",
+                "reason_code": "worker_process_not_running",
                 "evidence": "reported_worker_not_running",
                 "measured_at": identity["heartbeat_at"],
             }
         try:
             age = (utcnow() - parse_iso(identity["heartbeat_at"])).total_seconds()
         except (KeyError, TypeError, ValueError, OverflowError):
-            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+            return {
+                "status": "unknown",
+                "reason_code": "worker_identity_heartbeat_invalid",
+                "evidence": "unknown",
+                "measured_at": None,
+            }
         if age < -5 or age > self.settings.worker_heartbeat_stale_seconds:
-            return {"status": "stale", "evidence": "reported_stale", "measured_at": identity["heartbeat_at"]}
+            return {
+                "status": "stale",
+                "reason_code": "worker_identity_heartbeat_stale",
+                "evidence": "reported_stale",
+                "measured_at": identity["heartbeat_at"],
+            }
         if any(
             type(identity[field]) is not int or identity[field] < 1
             for field in ("max_concurrency", "cpu_limit", "memory_limit_mb")
         ):
-            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+            return {
+                "status": "unknown",
+                "reason_code": "worker_identity_limits_invalid",
+                "evidence": "unknown",
+                "measured_at": None,
+            }
         if identity["max_concurrency"] != self.settings.agent_max_concurrency:
             return {
                 "status": "mismatch",
+                "reason_code": "worker_concurrency_mismatch",
                 "evidence": "worker_reported_configuration",
                 "measured_at": identity["heartbeat_at"],
                 "max_concurrency": identity["max_concurrency"],
             }
         return {
             "status": "ready",
+            "reason_code": "worker_identity_verified",
             "evidence": "worker_reported_configuration",
             "measured_at": identity["heartbeat_at"],
             "max_concurrency": identity["max_concurrency"],

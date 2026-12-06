@@ -439,7 +439,21 @@ def verify_worker_slots_report(report: Mapping[str, Any], slots: int) -> None:
         or type(worker.get("max_concurrency")) is not int
         or worker.get("max_concurrency") != slots
     ):
-        raise AutoUpdateError("Running isolated worker did not report the requested worker slots")
+        reason_code = worker.get("reason_code") if isinstance(worker, Mapping) else None
+        allowed_reasons = {
+            "worker_not_isolated",
+            "worker_identity_unavailable_or_invalid",
+            "worker_identity_pid_invalid",
+            "worker_process_not_running",
+            "worker_identity_heartbeat_invalid",
+            "worker_identity_heartbeat_stale",
+            "worker_identity_limits_invalid",
+            "worker_concurrency_mismatch",
+            "worker_identity_verified",
+        }
+        if reason_code not in allowed_reasons:
+            reason_code = "worker_report_unavailable_or_invalid"
+        raise AutoUpdateError(f"Running isolated worker verification failed: {reason_code}")
 
 
 class ReplayLedger:
