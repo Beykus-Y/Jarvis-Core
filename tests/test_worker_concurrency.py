@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -67,6 +68,30 @@ def _fake_slice_memory():
     return WorkerSliceMemory(current_bytes=300 * 1024 * 1024, maximum_bytes=2 * 1024 * 1024 * 1024)
 
 
+def test_multi_slot_control_uid_comes_from_fixed_control_account_not_worker_spool(tmp_path, monkeypatch):
+    worker_root = tmp_path / "worker"
+    worker_root.mkdir()
+    # Model the installed ownership contract: worker owns the shared root,
+    # while reservation files are written by jarvis-core.
+    worker = AgentWorker(WorkerConfig(worker_root=worker_root, home=str(tmp_path / "home"), max_concurrency=2))
+    expected_control_uid = os.getuid() + 100_000
+    monkeypatch.setattr(worker_module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=expected_control_uid))
+
+    assert worker._reservation_control_uid() == expected_control_uid
+    assert worker._reservation_control_uid() != worker_root.stat().st_uid
+
+
+def test_multi_slot_worker_fails_closed_without_fixed_control_account(tmp_path, monkeypatch):
+    worker = AgentWorker(WorkerConfig(worker_root=tmp_path, home=str(tmp_path / "home"), max_concurrency=2))
+
+    def missing_account(_name):
+        raise KeyError("jarvis-core")
+
+    monkeypatch.setattr(worker_module.pwd, "getpwnam", missing_account)
+    with pytest.raises(RuntimeError, match="requires the jarvis-core control account"):
+        worker._reservation_control_uid()
+
+
 def _fake_opencode(path: Path) -> Path:
     path.write_text(
         """import json, sys, time
@@ -99,6 +124,7 @@ def test_worker_runs_at_most_configured_lanes_and_keeps_cancel_scoped_to_task(tm
             heartbeat_seconds=1,
             cancel_grace_seconds=1,
             max_concurrency=2,
+            reservation_control_uid=os.getuid(),
         )
     )
     monkeypatch.setattr(
@@ -157,6 +183,7 @@ def test_worker_claims_no_fourth_task_when_three_lanes_are_active(tmp_path, monk
             max_concurrency=3,
             reservation_bytes=128 * 1024 * 1024,
             memory_safety_margin_bytes=0,
+            reservation_control_uid=os.getuid(),
         )
     )
     monkeypatch.setattr(
@@ -204,6 +231,7 @@ def test_worker_drain_stops_active_lanes_and_finalizes_queued_specs(tmp_path, mo
             heartbeat_seconds=1,
             cancel_grace_seconds=1,
             max_concurrency=2,
+            reservation_control_uid=os.getuid(),
         )
     )
     monkeypatch.setattr(
