@@ -693,10 +693,10 @@ async def main():
         worker_active = await active_probe.wait() == 0
         state_probe = await asyncio.create_subprocess_exec(
             '/usr/bin/systemctl','show','--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus',
-            '--value','jarvis-core-worker.service', stdout=asyncio.subprocess.PIPE,
+            'jarvis-core-worker.service', stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL)
         state_output, _ = await state_probe.communicate()
-        state_values = state_output.decode('utf-8', errors='replace').splitlines()
+        state_map = dict(line.split('=',1) for line in state_output.decode('utf-8', errors='replace').splitlines() if '=' in line)
         journal_probe = await asyncio.create_subprocess_exec(
             '/usr/bin/journalctl','--unit','jarvis-core-worker.service','--no-pager','--output=cat','--lines=30',
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -707,6 +707,9 @@ async def main():
         worker_identity_write_failed = 'Could not publish optional single-slot worker identity' in journal_text
         worker_exception_classes = sorted(set(re.findall(
             r'(?m)^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))(?::|$)', journal_text)))
+        worker_permission_errors = re.findall(
+            r"PermissionError: \\[Errno (\\d+)\\] ([^:\\n]+): '(/var/lib/jarvis-worker(?:/[A-Za-z0-9_.-]+)*)'",
+            journal_text)
         assert worker.get('status') == 'ready' and worker.get('max_concurrency') == 2, (
             'single MCP limits call returned worker status='
             + repr(worker.get('status'))
@@ -718,8 +721,8 @@ async def main():
             + repr(identity_readable)
             + ' worker_active='
             + repr(worker_active)
-            + ' worker_unit_state='
-            + repr(state_values)
+            + ' worker_unit_result/exit_status/state='
+            + repr((state_map.get('Result'), state_map.get('ExecMainStatus'), state_map.get('ActiveState'), state_map.get('SubState')))
             + ' worker_started_log='
             + repr(worker_started)
             + ' worker_lock_busy_log='
@@ -728,6 +731,8 @@ async def main():
             + repr(worker_identity_write_failed)
             + ' worker_exception_classes='
             + repr(worker_exception_classes)
+            + ' worker_permission_errors='
+            + repr(worker_permission_errors)
         )
         assert 1.5 <= elapsed < 15, f'one limits call did not wait within the bounded client budget: {elapsed:.2f}s'
         resumed = await call_tool('resume_maintenance',{'generation':fence['generation']},4)
