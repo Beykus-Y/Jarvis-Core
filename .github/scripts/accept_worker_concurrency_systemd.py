@@ -362,7 +362,17 @@ def write_reservation_request_as_control(root: Path, request: dict) -> None:
     if os.environ.get("LD_LIBRARY_PATH"):
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
     result = subprocess.run(
-        ["/usr/sbin/runuser", "-u", CONTROL_USER, "--", sys.executable, "-c", writer, str(root)],
+        [
+            "/usr/sbin/runuser",
+            "--preserve-environment",
+            "-u",
+            CONTROL_USER,
+            "--",
+            sys.executable,
+            "-c",
+            writer,
+            str(root),
+        ],
         input=json.dumps(request),
         text=True,
         env=env,
@@ -376,6 +386,8 @@ def write_reservation_request_as_control(root: Path, request: dict) -> None:
         error_type, error_number = match.groups() if match else (None, None)
         diagnostic = f"; error={error_type}" if error_type else ""
         diagnostic += f"; errno={error_number}" if error_number else ""
+        missing_module = re.search(r"No module named ['\"]([^'\"]+)['\"]", last)
+        diagnostic += f"; module={missing_module.group(1)}" if missing_module else ""
         raise RuntimeError(f"fixed control-account reservation writer failed; exit={result.returncode}{diagnostic}")
 
 
