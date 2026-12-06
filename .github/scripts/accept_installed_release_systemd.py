@@ -532,9 +532,11 @@ def _create_accounts_and_state(app_release: Path) -> None:
     shutil.chown(Path("/var/lib/jarvis-worker"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/home"), user="jarvis-exec", group="jarvis-worker")
     shutil.chown(Path("/var/lib/jarvis-worker/tasks"), user="jarvis-exec", group="jarvis-worker")
-    # Control reads worker identity through the shared worker group. Match the
-    # installed spool contract: owner=executor, group=worker, setgid directory.
-    Path("/var/lib/jarvis-worker").chmod(0o2770)
+    # The supervisor writes reservations into tasks as jarvis-core; the
+    # executor owns the spool and both services use the fixed shared group.
+    # Model the installed setgid directories, not the private HOME mode.
+    for directory in (Path("/var/lib/jarvis-worker"), Path("/var/lib/jarvis-worker/tasks")):
+        directory.chmod(0o2770)
     for path in (
         Path("/var/lib/jarvis-worker/projects"),
         Path("/var/lib/jarvis-worker/worktrees"),
@@ -657,7 +659,7 @@ def _probe_mcp(app_release: Path) -> None:
     os.close(probe_fd)
     probe = Path(probe_name)
     probe.write_text(
-        """import asyncio, base64, hashlib, json, os, secrets, sys, time
+        """import asyncio, base64, hashlib, json, os, secrets, sqlite3, sys, time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 import httpx2
@@ -751,13 +753,14 @@ async def main():
                 diagnostic = json.dumps({
                     'acceptance_diagnostic':'task_timeout',
                     'task_status':{key:status.get(key) for key in ('status','attempts','started_at','stop_reason','result_available')},
-                    'worker_runtime':worker_limits.get('worker_runtime',{}),
+                    'worker_runtime':{key:worker_limits.get('worker_runtime',{}).get(key) for key in ('status','max_concurrency')},
+                    'task_directory':task_root.is_dir(),
                     'reservation_request':record_state('reservation-request.json',('state','reservation_bytes')),
                     'reservation_ack':record_state('reservation-ack.json',('state','reason','memory_current_bytes','memory_max_bytes')),
                     'claimed':(task_root / 'claimed').exists(),
                     'started':(task_root / 'started.json').exists(),
                     'worker_status':record_state('status.json',('state','stop_reason')),
-                },sort_keys=True)
+                },sort_keys=True,separators=(',',':'))
                 print(diagnostic, file=sys.stderr, flush=True)
                 raise AssertionError('MCP task did not reach a terminal state within 20 seconds')
             await asyncio.sleep(0.1)
