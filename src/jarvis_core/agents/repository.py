@@ -8,7 +8,8 @@ from typing import Any
 
 from ..db import Database
 from ..errors import AgentTaskConflict, AgentTaskNotFound
-from ..timeutil import isoformat, utcnow
+from ..timeutil import isoformat, parse_iso, utcnow
+from .worker_reservation import VerifiedReservation
 
 ACTIVE_STATUSES = ("queued", "starting", "running")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled", "interrupted")
@@ -122,6 +123,28 @@ class AgentRepository:
             if changed.rowcount != 1:
                 return None
             return dict(conn.execute("SELECT * FROM agent_tasks WHERE id=?", (row["id"],)).fetchone())
+
+    def claim_reserved(self, reservation: VerifiedReservation) -> dict[str, Any] | None:
+        """Claim only the exact unexpired run for which an isolated worker confirmed capacity."""
+
+        with self.db.transaction() as conn:
+            current = utcnow()
+            if parse_iso(reservation.expires_at) <= current:
+                return None
+            now = isoformat(current)
+            changed = conn.execute(
+                "UPDATE agent_tasks SET status='starting', heartbeat_at=?, attempts=attempts+1 "
+                "WHERE id=? AND run_id=? AND status='queued' AND cancel_requested=0",
+                (now, reservation.task_id, reservation.run_id),
+            )
+            if changed.rowcount != 1:
+                return None
+            return dict(
+                conn.execute(
+                    "SELECT * FROM agent_tasks WHERE id=? AND run_id=?",
+                    (reservation.task_id, reservation.run_id),
+                ).fetchone()
+            )
 
     def next_queued_id(self) -> str | None:
         row = self.db.fetchone("SELECT id FROM agent_tasks WHERE status='queued' ORDER BY queued_at,id LIMIT 1")
