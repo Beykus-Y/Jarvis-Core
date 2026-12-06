@@ -434,6 +434,9 @@ def main() -> int:
         wait_for(lambda: (root / "active" / ids[3]).is_file(), "fourth task to enter the released slot")
         if not (fourth / "claimed").exists() or not (fourth / "started.json").exists():
             raise RuntimeError("fourth task entered a lane without a worker claim and start record")
+        wait_for(lambda: (active_dir / f"{ids[3]}.child").is_file(), "fourth task descendant to start")
+        task_pids[ids[3]] = int((active_dir / ids[3]).read_text(encoding="ascii"))
+        descendant_pids[ids[3]] = int((active_dir / f"{ids[3]}.child").read_text(encoding="ascii"))
         survivors = [ids[1], ids[2], ids[3]]
         if not all((active_dir / task_id).is_file() for task_id in survivors):
             raise RuntimeError("cancelling one task stopped a neighboring task")
