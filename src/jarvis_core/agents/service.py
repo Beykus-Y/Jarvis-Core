@@ -44,6 +44,12 @@ from .util import (
     validate_task_id,
     validate_variant,
 )
+from .worker_usage import (
+    WORKER_USAGE_FILENAME,
+    WORKER_USAGE_MAX_BYTES,
+    normalize_worker_shared_usage,
+    unknown_worker_shared_usage,
+)
 
 
 class AgentControlService:
@@ -216,6 +222,7 @@ class AgentControlService:
         projects = self._project_names()
         active = len(self.repository.list_active())
         worker_runtime = self._worker_runtime_limits()
+        worker_shared_usage = worker_runtime.get("worker_shared_usage") or unknown_worker_shared_usage()
         return {
             "resource_limits": {
                 "cpu_limit": self.settings.agent_cpu_limit,
@@ -231,7 +238,7 @@ class AgentControlService:
                 "worker": worker_runtime,
                 "scope": "configured_shared_budget",
                 "verification": "declared_not_measured",
-                "worker_shared_usage": {"status": "unknown", "measured_at": None},
+                "worker_shared_usage": worker_shared_usage,
                 "enforcement": [
                     "systemd MemoryMax/CPUQuota for supervisor unit",
                     "CPU affinity for child tree",
@@ -261,13 +268,19 @@ class AgentControlService:
 
     def _worker_runtime_limits(self) -> dict[str, Any]:
         root = self.settings.worker_root
+        unknown_usage = unknown_worker_shared_usage()
         if root is None:
-            return {"status": "not_isolated", "evidence": "unknown", "measured_at": None}
+            return {
+                "status": "not_isolated",
+                "evidence": "unknown",
+                "measured_at": None,
+                "worker_shared_usage": unknown_usage,
+            }
         identity = secure_read_json(
             root,
             root / "worker-identity.json",
             allowed_uids=self._artifact_uids,
-            max_bytes=1024,
+            max_bytes=WORKER_USAGE_MAX_BYTES,
         )
         required = {
             "worker_epoch",
@@ -277,10 +290,41 @@ class AgentControlService:
             "cpu_limit",
             "memory_limit_mb",
         }
-        if identity is None or set(identity) != required:
-            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
-        if type(identity["pid"]) is not int or identity["pid"] <= 0:
-            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+        optional_usage = {"worker_shared_usage", "shared_usage"}
+        identity_keys = set(identity) if identity is not None else set()
+        if (
+            identity is None
+            or not required.issubset(identity_keys)
+            or not identity_keys.issubset(required | optional_usage)
+        ):
+            return {
+                "status": "unknown",
+                "evidence": "unknown",
+                "measured_at": None,
+                "worker_shared_usage": unknown_usage,
+            }
+        if (
+            type(identity["pid"]) is not int
+            or identity["pid"] <= 0
+            or not isinstance(identity["worker_epoch"], str)
+            or not identity["worker_epoch"].startswith("epoch_")
+            or len(identity["worker_epoch"]) < 32
+        ):
+            return {
+                "status": "unknown",
+                "evidence": "unknown",
+                "measured_at": None,
+                "worker_shared_usage": unknown_usage,
+            }
+        try:
+            age = (utcnow() - parse_iso(identity["heartbeat_at"])).total_seconds()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {
+                "status": "unknown",
+                "evidence": "unknown",
+                "measured_at": None,
+                "worker_shared_usage": unknown_usage,
+            }
         try:
             os.kill(identity["pid"], 0)
         except PermissionError:
@@ -290,24 +334,38 @@ class AgentControlService:
                 "status": "stale",
                 "evidence": "reported_worker_not_running",
                 "measured_at": identity["heartbeat_at"],
+                "worker_shared_usage": self._worker_shared_usage(root, identity, worker_running=False),
             }
-        try:
-            age = (utcnow() - parse_iso(identity["heartbeat_at"])).total_seconds()
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
-        if age < -5 or age > self.settings.worker_heartbeat_stale_seconds:
-            return {"status": "stale", "evidence": "reported_stale", "measured_at": identity["heartbeat_at"]}
         if any(
             type(identity[field]) is not int or identity[field] < 1
             for field in ("max_concurrency", "cpu_limit", "memory_limit_mb")
         ):
-            return {"status": "unknown", "evidence": "unknown", "measured_at": None}
+            return {
+                "status": "unknown",
+                "evidence": "unknown",
+                "measured_at": None,
+                "worker_shared_usage": unknown_usage,
+            }
+        heartbeat_stale = age < -5 or age > self.settings.worker_heartbeat_stale_seconds
+        usage = self._worker_shared_usage(
+            root,
+            identity,
+            force_stale=heartbeat_stale,
+        )
+        if heartbeat_stale:
+            return {
+                "status": "stale",
+                "evidence": "reported_stale",
+                "measured_at": identity["heartbeat_at"],
+                "worker_shared_usage": usage,
+            }
         if identity["max_concurrency"] != self.settings.agent_max_concurrency:
             return {
                 "status": "mismatch",
                 "evidence": "worker_reported_configuration",
                 "measured_at": identity["heartbeat_at"],
                 "max_concurrency": identity["max_concurrency"],
+                "worker_shared_usage": usage,
             }
         return {
             "status": "ready",
@@ -316,8 +374,35 @@ class AgentControlService:
             "max_concurrency": identity["max_concurrency"],
             "cpu_limit": identity["cpu_limit"],
             "memory_limit_mb": identity["memory_limit_mb"],
-            "worker_shared_usage": {"status": "unknown", "measured_at": None},
+            "worker_shared_usage": usage,
         }
+
+    def _worker_shared_usage(
+        self,
+        root: Path,
+        identity: dict[str, Any],
+        *,
+        worker_running: bool = True,
+        force_stale: bool = False,
+    ) -> dict[str, Any]:
+        snapshot = secure_read_json(
+            root,
+            root / WORKER_USAGE_FILENAME,
+            allowed_uids=self._artifact_uids,
+            max_bytes=WORKER_USAGE_MAX_BYTES,
+        )
+        if snapshot is None:
+            # Compatibility for a worker that carries the same validated
+            # document inside its identity heartbeat instead of the sibling file.
+            snapshot = identity.get("worker_shared_usage", identity.get("shared_usage"))
+        return normalize_worker_shared_usage(
+            snapshot,
+            worker_epoch=identity.get("worker_epoch"),
+            worker_pid=identity.get("pid"),
+            stale_after_seconds=self.settings.worker_heartbeat_stale_seconds,
+            worker_running=worker_running,
+            force_stale=force_stale,
+        )
 
     def preflight(self, *, project: str, model: str, executor: str = "opencode") -> dict[str, Any]:
         """Aggregate read-only readiness evidence for one project/model request."""
@@ -361,6 +446,8 @@ class AgentControlService:
             )
         )
         observed_resources = resource_evidence(project_path)
+        worker_runtime = self._worker_runtime_limits()
+        worker_shared_usage = worker_runtime.get("worker_shared_usage") or unknown_worker_shared_usage()
         return {
             "measured_at": now,
             "request": {"project": project, "model": model, "executor": executor},
@@ -396,7 +483,8 @@ class AgentControlService:
                     "memory_limit_mb": self.settings.agent_memory_limit_mb,
                 },
                 "observed_control_process": observed_resources,
-                "worker_shared_budget": {"status": "unknown", "measured_at": None},
+                "worker_shared_budget": worker_shared_usage,
+                "worker_shared_usage": worker_shared_usage,
             },
             "quota": {
                 "provider": provider_name,

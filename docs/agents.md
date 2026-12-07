@@ -125,6 +125,11 @@ stop the supervisor.
   share the same slice.
 - Worker CPU affinity pins the child tree to at most two CPUs; worker RSS is
   sampled and the slice cgroup is the hard production boundary.
+- The worker publishes a small cgroup-v2 snapshot beside its identity heartbeat:
+  configured/current CPU and memory, OOM/throttle counters, and a UTC
+  `measured_at` value. Control re-validates it and exposes it read-only as
+  `worker_shared_usage`; missing or stale snapshots remain `unknown`/`stale`.
+  Control cgroup values and per-run peaks are never used as shared evidence.
 - The control supervisor has only a small control-plane budget and never runs
   OpenCode.
 - Large logs remain on disk and are fetched in bounded chunks; they are never

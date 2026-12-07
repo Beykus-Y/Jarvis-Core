@@ -17,8 +17,16 @@ configuration as configured data. `resource_limits.worker` is populated only
 from the worker's fresh identity heartbeat and is labelled
 `worker_reported_configuration`; it is not an independent systemd/cgroup
 verification. A missing or stale identity is `unknown`/`stale`, never treated
-as zero workers or spare capacity. Shared cgroup usage remains unknown unless
-there is a fresh measurement from inside the worker slice.
+as zero workers or spare capacity.
+
+Shared cgroup usage is reported only from the worker-authored
+`worker-shared-usage.json` snapshot written beside `worker-identity.json`.
+Control validates the worker epoch, timestamp, configured/current CPU and
+memory values, and the OOM/throttle counters before exposing the same
+`worker_shared_usage` evidence in `get_agent_limits` and
+`resources.worker_shared_budget` in `get_agent_preflight`. A missing, stale,
+future, or malformed snapshot is `unknown`/`stale`; control-process cgroup data
+and per-run RSS/CPU peaks are never substituted for shared worker usage.
 
 The worker accepts values from one through three. Keep the value at one unless
 the exact source SHA has passed the systemd acceptance and the control process

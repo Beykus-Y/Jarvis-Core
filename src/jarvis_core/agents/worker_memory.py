@@ -7,8 +7,11 @@ the snapshot by itself is not an atomic reservation or a memory guarantee.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path, PurePosixPath
+
+from ..timeutil import isoformat, utcnow
 
 DEFAULT_WORKER_SLICE = "/jarvisworkers.slice"
 EXPECTED_WORKER_SLICE_MAX_BYTES = 2 * 1024 * 1024 * 1024
@@ -25,6 +28,24 @@ class WorkerSliceMemory:
     maximum_bytes: int
     oom_events: int | None = None
     oom_kill_events: int | None = None
+    events: dict[str, int] | None = None
+
+
+@dataclass(frozen=True)
+class WorkerSliceCpu:
+    configured_quota_usec: int | None
+    period_usec: int
+    observed_usage_usec: int
+    nr_periods: int | None = None
+    nr_throttled: int | None = None
+    throttled_usec: int | None = None
+
+
+@dataclass(frozen=True)
+class WorkerSliceUsage:
+    measured_at: str
+    cpu: WorkerSliceCpu
+    memory: WorkerSliceMemory
 
 
 @dataclass(frozen=True)
@@ -43,19 +64,13 @@ def memory_gate_required(max_concurrency: int) -> bool:
     return max_concurrency > 1
 
 
-def read_worker_slice_memory(
+def _worker_slice_root(
     *,
-    proc_cgroup: Path = Path("/proc/self/cgroup"),
-    cgroup_mount: Path = Path("/sys/fs/cgroup"),
-    worker_slice: str = DEFAULT_WORKER_SLICE,
-) -> WorkerSliceMemory:
-    """Read the exact shared system slice after verifying this process belongs to it.
-
-    The process may be in the slice root or any descendant. Measurements always
-    come from the slice root so they cover the shared budget, not a leaf service.
-    Missing, malformed, unlimited, escaped, or already-over-limit evidence fails
-    closed by raising :class:`WorkerMemoryUnavailable`.
-    """
+    proc_cgroup: Path,
+    cgroup_mount: Path,
+    worker_slice: str,
+) -> Path:
+    """Resolve the exact shared system slice after verifying process membership."""
 
     expected = _validated_slice(worker_slice)
     try:
@@ -76,7 +91,10 @@ def read_worker_slice_memory(
         raise WorkerMemoryUnavailable("worker slice root is not the exact cgroup directory")
     if member != mount / membership.lstrip("/") or not member.is_dir() or not member.is_relative_to(root):
         raise WorkerMemoryUnavailable("process cgroup is not a verified worker-slice descendant")
+    return root
 
+
+def _read_slice_memory(root: Path) -> WorkerSliceMemory:
     current = _read_integer(root / "memory.current", minimum=0)
     maximum = _read_integer(root / "memory.max", minimum=1)
     if maximum > EXPECTED_WORKER_SLICE_MAX_BYTES:
@@ -89,6 +107,75 @@ def read_worker_slice_memory(
         maximum_bytes=maximum,
         oom_events=events.get("oom") if events is not None else None,
         oom_kill_events=events.get("oom_kill") if events is not None else None,
+    )
+
+
+def _read_slice_cpu(root: Path) -> WorkerSliceCpu:
+    try:
+        quota_text = (root / "cpu.max").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError) as exc:
+        raise WorkerMemoryUnavailable("required cgroup CPU quota evidence is unavailable") from exc
+    parts = quota_text.split()
+    if len(parts) != 2:
+        raise WorkerMemoryUnavailable("cgroup CPU quota evidence is malformed")
+    quota_raw, period_raw = parts
+    period = _parse_integer(period_raw, minimum=1, message="cgroup CPU period is invalid")
+    quota = None if quota_raw == "max" else _parse_integer(quota_raw, minimum=1, message="cgroup CPU quota is invalid")
+
+    stat = _read_event_counters(root / "cpu.stat", required={"usage_usec"})
+    usage = stat["usage_usec"]
+    return WorkerSliceCpu(
+        configured_quota_usec=quota,
+        period_usec=period,
+        observed_usage_usec=usage,
+        nr_periods=stat.get("nr_periods"),
+        nr_throttled=stat.get("nr_throttled"),
+        throttled_usec=stat.get("throttled_usec"),
+    )
+
+
+def read_worker_slice_memory(
+    *,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_mount: Path = Path("/sys/fs/cgroup"),
+    worker_slice: str = DEFAULT_WORKER_SLICE,
+) -> WorkerSliceMemory:
+    """Read the exact shared system slice after verifying this process belongs to it.
+
+    The process may be in the slice root or any descendant. Measurements always
+    come from the slice root so they cover the shared budget, not a leaf service.
+    Missing, malformed, unlimited, escaped, or already-over-limit evidence fails
+    closed by raising :class:`WorkerMemoryUnavailable`.
+    """
+
+    root = _worker_slice_root(
+        proc_cgroup=proc_cgroup,
+        cgroup_mount=cgroup_mount,
+        worker_slice=worker_slice,
+    )
+    return _read_slice_memory(root)
+
+
+def read_worker_slice_usage(
+    *,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_mount: Path = Path("/sys/fs/cgroup"),
+    worker_slice: str = DEFAULT_WORKER_SLICE,
+    now: datetime | None = None,
+) -> WorkerSliceUsage:
+    """Read configured/current CPU and memory evidence from the shared slice root."""
+
+    root = _worker_slice_root(
+        proc_cgroup=proc_cgroup,
+        cgroup_mount=cgroup_mount,
+        worker_slice=worker_slice,
+    )
+    memory = _read_slice_memory(root)
+    events = _read_optional_events(root / "memory.events")
+    return WorkerSliceUsage(
+        measured_at=isoformat(now or utcnow()),
+        cpu=_read_slice_cpu(root),
+        memory=replace(memory, events=events),
     )
 
 
@@ -170,33 +257,50 @@ def _unified_membership(contents: str) -> str:
     return value
 
 
+def _parse_integer(raw: str, *, minimum: int, message: str) -> int:
+    if not raw or not raw.isascii() or not raw.isdecimal():
+        raise WorkerMemoryUnavailable(message)
+    value = int(raw)
+    if value < minimum:
+        raise WorkerMemoryUnavailable(message)
+    return value
+
+
 def _read_integer(path: Path, *, minimum: int) -> int:
     try:
         raw = path.read_text(encoding="ascii").strip()
     except (OSError, UnicodeError) as exc:
         raise WorkerMemoryUnavailable("required cgroup memory evidence is unavailable") from exc
-    if not raw or not raw.isascii() or not raw.isdecimal():
-        raise WorkerMemoryUnavailable("cgroup memory evidence is not a finite integer")
-    value = int(raw)
-    if value < minimum:
-        raise WorkerMemoryUnavailable("cgroup memory evidence is outside the valid range")
-    return value
+    return _parse_integer(raw, minimum=minimum, message="cgroup memory evidence is not a finite integer")
 
 
-def _read_optional_events(path: Path) -> dict[str, int] | None:
+def _read_event_counters(
+    path: Path,
+    *,
+    required: set[str] | None = None,
+    missing_ok: bool = False,
+) -> dict[str, int] | None:
     try:
         raw = path.read_text(encoding="ascii")
-    except FileNotFoundError:
-        return None
+    except FileNotFoundError as exc:
+        if missing_ok:
+            return None
+        raise WorkerMemoryUnavailable("required cgroup counters are unavailable") from exc
     except (OSError, UnicodeError) as exc:
-        raise WorkerMemoryUnavailable("cgroup memory event counters are unreadable") from exc
+        raise WorkerMemoryUnavailable("cgroup event counters are unreadable") from exc
     result: dict[str, int] = {}
     for line in raw.splitlines():
         parts = line.split()
         if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal() or parts[0] in result:
-            raise WorkerMemoryUnavailable("cgroup memory event counters are malformed")
+            raise WorkerMemoryUnavailable("cgroup event counters are malformed")
         result[parts[0]] = int(parts[1])
+    if required is not None and not required.issubset(result):
+        raise WorkerMemoryUnavailable("required cgroup counters are missing")
     return result
+
+
+def _read_optional_events(path: Path) -> dict[str, int] | None:
+    return _read_event_counters(path, missing_ok=True)
 
 
 def _valid_integer(value: object, *, minimum: int) -> bool:
