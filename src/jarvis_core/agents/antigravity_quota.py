@@ -8,7 +8,18 @@ from typing import Literal, TypedDict
 
 QuotaGroup = Literal["gemini", "claude_and_gpt"]
 QuotaWindow = Literal["weekly", "rolling_5h"]
-QuotaUnknownReason = Literal["command_failed", "invalid_observation_time", "unrecognized_output"]
+QuotaUnknownReason = Literal[
+    "capture_failed",
+    "command_failed",
+    "empty_output",
+    "invalid_observation_time",
+    "nonzero_exit",
+    "output_limit_exceeded",
+    "profile_unverified",
+    "spawn_failed",
+    "timeout",
+    "unrecognized_output",
+]
 
 
 class AntigravityQuotaWindow(TypedDict):
@@ -33,7 +44,7 @@ _ROW = re.compile(
     r"(0|[1-9][0-9]{0,2})%[ \t]+"
     r"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}) UTC"
 )
-_MAX_STDOUT = 4096
+ANTIGRAVITY_QUOTA_OUTPUT_LIMIT = 4096
 _NO_RESET = "1970-01-01 00:00"
 
 
@@ -52,6 +63,12 @@ def _unknown(measured_at: str | None, reason: QuotaUnknownReason) -> Antigravity
     }
 
 
+def unavailable_antigravity_quota(reason: QuotaUnknownReason, *, measured_at: datetime) -> AntigravityQuotaSnapshot:
+    if measured_at.utcoffset() is None:
+        return _unknown(None, "invalid_observation_time")
+    return _unknown(_utc_iso(measured_at), reason)
+
+
 def parse_antigravity_quota(stdout: str, *, returncode: int, measured_at: datetime) -> AntigravityQuotaSnapshot:
     """Parse one complete, successful observation, using its timezone-aware sample time.
 
@@ -63,7 +80,7 @@ def parse_antigravity_quota(stdout: str, *, returncode: int, measured_at: dateti
     observed_at = _utc_iso(measured_at)
     if returncode != 0:
         return _unknown(observed_at, "command_failed")
-    if len(stdout) > _MAX_STDOUT or not stdout.isascii():
+    if len(stdout) > ANTIGRAVITY_QUOTA_OUTPUT_LIMIT or not stdout.isascii():
         return _unknown(observed_at, "unrecognized_output")
 
     lines = stdout.strip(" \t\r\n").split("\n", maxsplit=5)

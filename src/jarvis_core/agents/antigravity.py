@@ -16,7 +16,13 @@ from os import getuid
 from pathlib import Path
 from typing import Any
 
-from .antigravity_quota import AntigravityQuotaSnapshot, parse_antigravity_quota
+from .antigravity_quota import (
+    ANTIGRAVITY_QUOTA_OUTPUT_LIMIT,
+    AntigravityQuotaSnapshot,
+    QuotaUnknownReason,
+    parse_antigravity_quota,
+    unavailable_antigravity_quota,
+)
 from .opencode import LaunchSpec, OpenCodeUsage
 from .util import ANSI, child_environment, secure_read_json
 
@@ -133,41 +139,57 @@ def _probe(binary: str, home: Path, argument: str, timeout: int) -> str | None:
 
 def observe_quota(binary: str, home: Path, *, timeout: float = 3.0) -> AntigravityQuotaSnapshot:
     """Bound time and memory; report a fresh account-level result, never raw output."""
+
+    def unavailable(reason: QuotaUnknownReason) -> AntigravityQuotaSnapshot:
+        return unavailable_antigravity_quota(reason, measured_at=datetime.now(timezone.utc))
+
+    if not subscription_profile_ready(home):
+        return unavailable("profile_unverified")
     stdout = b""
-    returncode = -1
     deadline = time.monotonic() + timeout
     try:
-        if subscription_profile_ready(home):
-            with subprocess.Popen(
-                [binary, "-p", "/usage", "--output-format", "text", "--settings", '{"useG1Credits":false}'],
-                cwd=home,
-                env={**child_environment(home=str(home)), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            ) as process:
-                try:
-                    assert process.stdout is not None
-                    with selectors.DefaultSelector() as selector:
-                        selector.register(process.stdout, selectors.EVENT_READ)
-                        while len(stdout) <= 4096:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0 or not selector.select(remaining):
-                                break
-                            chunk = os.read(process.stdout.fileno(), 4097 - len(stdout))
-                            if not chunk:
-                                returncode = process.wait(timeout=max(0.0, deadline - time.monotonic()))
-                                break
-                            stdout += chunk
-                finally:
-                    with suppress(OSError):
-                        os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    return parse_antigravity_quota(
-        stdout.decode("ascii", errors="replace"), returncode=returncode, measured_at=datetime.now(timezone.utc)
-    )
+        process = subprocess.Popen(
+            [binary, "-p", "/usage", "--output-format", "text", "--settings", '{"useG1Credits":false}'],
+            cwd=home,
+            env={**child_environment(home=str(home)), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except (OSError, ValueError):
+        return unavailable("spawn_failed")
+
+    with process:
+        try:
+            assert process.stdout is not None
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while len(stdout) <= ANTIGRAVITY_QUOTA_OUTPUT_LIMIT:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        return unavailable("timeout")
+                    chunk = os.read(process.stdout.fileno(), ANTIGRAVITY_QUOTA_OUTPUT_LIMIT + 1 - len(stdout))
+                    if not chunk:
+                        returncode = process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                        if returncode != 0:
+                            return unavailable("nonzero_exit")
+                        if not stdout.strip():
+                            return unavailable("empty_output")
+                        return parse_antigravity_quota(
+                            stdout.decode("ascii", errors="replace"),
+                            returncode=returncode,
+                            measured_at=datetime.now(timezone.utc),
+                        )
+                    stdout += chunk
+            return unavailable("output_limit_exceeded")
+        except subprocess.TimeoutExpired:
+            return unavailable("timeout")
+        except OSError:
+            return unavailable("capture_failed")
+        finally:
+            with suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
 
 
 def catalog(binary: str, home: Path) -> tuple[list[str] | None, str | None]:
