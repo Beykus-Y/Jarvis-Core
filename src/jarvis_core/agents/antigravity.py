@@ -91,11 +91,7 @@ def subscription_profile_ready(home: Path) -> bool:
     if not isinstance(shared, dict):
         return False
     settings = shared.get("userSettings", {})
-    return (
-        isinstance(settings, dict)
-        and _personal_provider_config(shared)
-        and _personal_provider_config(settings)
-    )
+    return isinstance(settings, dict) and _personal_provider_config(shared) and _personal_provider_config(settings)
 
 
 def _personal_provider_config(settings: dict[str, Any]) -> bool:
