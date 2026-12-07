@@ -72,10 +72,38 @@ def subscription_profile_ready(home: Path) -> bool:
         allowed_uids={getuid()},
         max_bytes=64 * 1024,
     )
+    if (
+        not isinstance(profile, dict)
+        or profile.get("useG1Credits") is not False
+        or not _personal_provider_config(profile)
+    ):
+        return False
+
+    # Google also documents ADC under the shared Antigravity app config.
+    shared_path = home / ".gemini" / "config" / "config.json"
+    try:
+        shared_path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    shared = secure_read_json(home, shared_path, allowed_uids={getuid()}, max_bytes=64 * 1024)
+    if not isinstance(shared, dict):
+        return False
+    settings = shared.get("userSettings", {})
     return (
-        isinstance(profile, dict)
-        and profile.get("useG1Credits") is False
-        and profile.get("modelProvider") in (None, "")
+        isinstance(settings, dict)
+        and _personal_provider_config(shared)
+        and _personal_provider_config(settings)
+    )
+
+
+def _personal_provider_config(settings: dict[str, Any]) -> bool:
+    endpoints = ("geminiApiEndpoint", "geminiAPIEndpoint", "vertexEndpoint")
+    return (
+        settings.get("enableAdc", False) is False
+        and settings.get("modelProvider") in (None, "")
+        and all(settings.get(key) in (None, "") for key in endpoints)
     )
 
 

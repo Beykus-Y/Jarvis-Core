@@ -165,6 +165,7 @@ def _fake_antigravity(path: Path) -> Path:
         f"#!{sys.executable}\n"
         """import json, os, sys, time
 args = sys.argv[1:]
+assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
 if args == ["--version"]:
     print("1.5.24")
     sys.exit(0)

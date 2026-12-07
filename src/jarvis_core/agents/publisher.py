@@ -109,7 +109,10 @@ class AgentEventPublisher:
         duration_ms = metrics.get("duration_ms")
         if duration_ms is None and started_at:
             duration_ms = int((parse_iso(finished_at) - parse_iso(started_at)).total_seconds() * 1000)
-        message = row["result_summary"] or row["error"] or row["stop_reason"] or row["status"]
+        if row["executor"] == "antigravity":
+            message = "Antigravity task finished; read the authorized MCP result for details."
+        else:
+            message = row["result_summary"] or row["error"] or row["stop_reason"] or row["status"]
         quota = self._quota_payload(row, metrics, terminal=True)
         data: dict[str, Any] = {
             "task_id": row["id"],

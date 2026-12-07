@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from jarvis_core.agents.antigravity import build_launch, parse_models, parse_output
+from jarvis_core.agents.antigravity import build_launch, parse_models, parse_output, subscription_profile_ready
 from jarvis_core.agents.quota import normalize_snapshot
 from jarvis_core.errors import AgentValidationError, ConfigurationError, ExecutorUnavailable
 from jarvis_core.runtime import JarvisRuntime
@@ -101,3 +101,51 @@ def test_antigravity_quota_uses_existing_event_schema_without_opencode_source(se
         jsonschema.validate(quota, definition.payload_schema["properties"]["quota"])
     assert quota["source"] == "unknown"
     assert quota["before"]["status"] == quota["after"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"userSettings": {"enableAdc": True}},
+        {"userSettings": {"modelProvider": "gemini"}},
+        {"userSettings": {"geminiApiEndpoint": "https://example.invalid"}},
+        {"userSettings": []},
+        "{bad-json",
+    ],
+)
+def test_antigravity_profile_refuses_unverified_or_alternate_auth(tmp_path, config):
+    home = tmp_path / "home"
+    cli = home / ".gemini" / "antigravity-cli" / "settings.json"
+    cli.parent.mkdir(parents=True)
+    cli.write_text('{"useG1Credits":false}', encoding="utf-8")
+    assert subscription_profile_ready(home)
+    shared = home / ".gemini" / "config" / "config.json"
+    shared.parent.mkdir()
+    shared.write_text(config if isinstance(config, str) else json.dumps(config), encoding="utf-8")
+    assert not subscription_profile_ready(home)
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_antigravity_terminal_webhook_omits_response_and_error(settings, status):
+    publisher = JarvisRuntime(settings).agents.publisher
+    row = {
+        "id": "test",
+        "run_id": "run_test",
+        "executor": "antigravity",
+        "provider": "antigravity",
+        "subscription": None,
+        "model": "antigravity/gemini-4-neon-medium",
+        "reasoning": None,
+        "session_id": None,
+        "status": status,
+        "started_at": None,
+        "finished_at": None,
+        "exit_code": None,
+        "result_available": True,
+        "stop_reason": status,
+        "result_summary": "response-canary",
+        "error": "diagnostic-canary",
+    }
+    payload = publisher._terminal_payload(row)
+    assert payload["result_available"] is True
+    assert "canary" not in json.dumps(payload)
