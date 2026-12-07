@@ -192,6 +192,7 @@ def read_worker_slice_usage(
         memory=memory,
     )
 
+
 def decide_additional_lanes(
     memory: WorkerSliceMemory | None,
     *,
