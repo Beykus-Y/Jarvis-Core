@@ -24,11 +24,6 @@ from .resources import ProcessTracker, ResourceGovernor, sample_process_tree
 from .util import child_environment, disk_usage, read_tail, secure_read_text
 from .worker_memory import WorkerMemoryUnavailable, decide_additional_lanes, read_worker_slice_memory
 from .worker_process_readiness import SNAPSHOT, idle_process_evidence
-from .worker_usage import (
-    WORKER_USAGE_FILENAME,
-    capture_worker_usage_snapshot,
-    unknown_worker_usage_snapshot,
-)
 from .worker_protocol import (
     WorkerProtocolError,
     atomic_write_json,
@@ -45,6 +40,11 @@ from .worker_reservation import (
     reservation_required,
     verify_reservation,
     write_reservation_ack,
+)
+from .worker_usage import (
+    WORKER_USAGE_FILENAME,
+    capture_worker_usage_snapshot,
+    unknown_worker_usage_snapshot,
 )
 
 logger = logging.getLogger(__name__)
