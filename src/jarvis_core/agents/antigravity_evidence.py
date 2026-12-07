@@ -25,6 +25,7 @@ class WorktreeSnapshot:
     identity: tuple[object, ...]
     tree: bytes
     dirty: bool
+    commit: bytes
 
 
 def _git(
@@ -119,7 +120,7 @@ def _repo_metadata(workdir: Path) -> tuple[tuple[object, ...], Path, Path] | Non
 
 def _snapshot_in_view(
     workdir: Path, view: Path, admin: Path, common: Path, *, deadline: float
-) -> tuple[bytes, bool] | None:
+) -> tuple[bytes, bool, bytes] | None:
     # Use an independent, config-free Git directory, not the worktree's
     # discovery/config: repo filters, hooks, fsmonitor, helpers and includes
     # cannot run. Unsupported metadata and index formats fail closed.
@@ -139,6 +140,9 @@ def _snapshot_in_view(
     tree = _git(workdir, view, ["rev-parse", "--verify", "HEAD^{tree}"], capped_bytes=65, deadline=deadline)
     if not tree or not _SHA.fullmatch(tree.strip()):
         return None
+    commit = _git(workdir, view, ["rev-parse", "--verify", "HEAD^{commit}"], capped_bytes=65, deadline=deadline)
+    if not commit or not _SHA.fullmatch(commit.strip()):
+        return None
     dirty = _git(
         workdir,
         view,
@@ -147,7 +151,7 @@ def _snapshot_in_view(
         deadline=deadline,
         output_is_flag=True,
     )
-    return (tree.strip(), bool(dirty)) if dirty is not None else None
+    return (tree.strip(), bool(dirty), commit.strip()) if dirty is not None else None
 
 
 def snapshot(

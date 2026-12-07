@@ -628,3 +628,52 @@ def _init_git_worktree(path: Path) -> None:
         ],
     ):
         subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+
+def test_antigravity_pool_checks_exact_clean_checkout_and_release_identity(tmp_path):
+    worker_root = tmp_path / "worker"
+    agy = _fake_antigravity(tmp_path / "agy")
+    settings = tmp_path / "agy-home/.gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    artifact = _write_launch(worker_root, "pooled", _fake_opencode(tmp_path / "opencode"))
+    spec = json.loads((artifact / "launch.json").read_text())
+    worktree = worker_root / "worktrees" / ".antigravity-slots" / "slot-1"
+    worktree.parent.mkdir()
+    Path(spec["cwd"]).rename(worktree)
+    _init_git_worktree(worktree)
+    exact_sha = subprocess.run(
+        ["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, check=True, text=True
+    ).stdout.strip()
+    task = {"model": "antigravity/gemini-4-neon-medium", "prompt": "plain response"}
+    spec.update(task, cwd=str(worktree), executor="antigravity", provider="antigravity")
+    spec["argv"] = antigravity.build_launch(str(agy), task, worktree).argv
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(tmp_path / "opencode-home"),
+            antigravity_binary=str(agy),
+            antigravity_home=settings.parents[2],
+        ),
+    )
+    settings.write_text('{"useG1Credits":false}')
+    spec["base_sha"] = exact_sha
+    assert worker._execute(spec, artifact)
+    status = artifact / "status.json"
+    assert json.loads(status.read_text())["stop_reason"] == "antigravity_workspace_untrusted"
+    assert not (artifact / "started.json").exists()
+    settings.write_text(json.dumps({"useG1Credits": False, "trustedWorkspaces": [str(worktree)]}))
+
+    spec["base_sha"] = "0" * 40
+    assert worker._execute(spec, artifact)
+    assert json.loads(status.read_text())["stop_reason"] == "antigravity_pool_checkout_unverified"
+    assert not (artifact / "started.json").exists()
+
+    spec["base_sha"] = exact_sha
+    assert worker._execute(spec, artifact)
+    result = json.loads(status.read_text())
+    assert result["state"] == "completed"
+    assert result["pool_release"] == {
+        "task_id": spec["task_id"],
+        "run_id": spec["run_id"],
+        "workdir": str(worktree),
+    }

@@ -72,6 +72,10 @@ def build_launch(binary: str, task: dict[str, Any], workdir: Path) -> LaunchSpec
     )
 
 
+def is_pool_path(workdir: Path) -> bool:
+    return workdir.parent.name == ".antigravity-slots" and workdir.name in {"slot-1", "slot-2", "slot-3"}
+
+
 def parse_models(output: str) -> list[str]:
     """Parse documented slug/label rows without assigning entitlement or effort."""
     models: set[str] = set()

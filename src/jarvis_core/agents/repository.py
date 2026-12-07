@@ -196,6 +196,17 @@ class AgentRepository:
             (branch, base_sha, base_ref, workdir, task_id),
         )
 
+    def archive_worktree(self, task_id: str, run_id: str, old: str, new: str) -> None:
+        """Keep terminal worktree lineage pointing at the preserved checkout."""
+        with self.db.transaction() as conn:
+            updated = conn.execute(
+                "UPDATE agent_tasks SET workdir=? WHERE id=? AND run_id=? AND workdir=? "
+                "AND executor='antigravity' AND status IN ('completed','failed','cancelled','interrupted')",
+                (new, task_id, run_id, old),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("Antigravity worktree archive no longer matches the terminal task")
+
     def heartbeat(self, task_id: str, *, at: str | None = None) -> None:
         self.db.execute(
             "UPDATE agent_tasks SET heartbeat_at=? WHERE id=? AND status IN ('starting','running')",

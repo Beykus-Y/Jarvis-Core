@@ -645,6 +645,8 @@ class AgentControlService:
             raise ExecutorUnavailable(f"Unknown or disabled executor: {executor}")
         elif model not in self.settings.opencode_allowed_models:
             raise AgentValidationError("model is not in JARVIS_OPENCODE_ALLOWED_MODELS")
+        if executor == antigravity.EXECUTOR and self.settings.antigravity_pool_size and not expected_base_sha:
+            raise AgentValidationError("Antigravity pool requires the explicit full expected_base_sha")
         if not prompt or not prompt.strip():
             raise AgentValidationError("prompt must not be empty")
         if len(prompt.encode("utf-8")) > 64 * 1024:

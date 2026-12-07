@@ -30,12 +30,13 @@ from ..secrets import SecretBox
 from ..timeutil import isoformat, parse_iso, utcnow
 from ..webhooks import WebhookPolicy, WebhookSender
 from . import antigravity
+from .antigravity_pool import AntigravityPool
 from .git_sync import ProjectGitSync, project_sync_lock, validate_remote_branch
 from .git_sync_ipc import MAX_FRAME, same_user, socket_path
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .publisher import AgentEventPublisher
 from .quota import normalize_snapshot, snapshot_from_limits, unknown_snapshot
-from .repository import AgentRepository
+from .repository import TERMINAL_STATUSES, AgentRepository
 from .resources import ProcessTracker, ResourceGovernor
 from .util import (
     allowed_spool_uids,
@@ -88,6 +89,13 @@ class AgentSupervisor:
         self.publisher = AgentEventPublisher(self.db, self.events, self.repository)
         self.adapter = OpenCodeAdapter(settings)
         self.worktrees = WorktreeManager(settings)
+        self.antigravity_pool = (
+            AntigravityPool(
+                settings, self.worktrees, stopped=self._pooled_task_stopped, set_archive=self._record_pool_archive
+            )
+            if settings.antigravity_pool_size
+            else None
+        )
         self.governor = ResourceGovernor(
             cpu_limit=settings.agent_cpu_limit,
             memory_limit_mb=settings.agent_memory_limit_mb,
@@ -1166,6 +1174,30 @@ class AgentSupervisor:
             if stderr_handle is not None:
                 stderr_handle.close()
 
+    def _pooled_task_stopped(self, lease: dict[str, Any]) -> bool:
+        task_id, run_id, slot = (lease.get(key) for key in ("task_id", "run_id", "slot"))
+        if not isinstance(task_id, str):
+            return False
+        task = self.repository.get_if_exists(task_id)
+        if (
+            task is None
+            or task["executor"] != antigravity.EXECUTOR
+            or task["status"] not in TERMINAL_STATUSES
+            or task["run_id"] != run_id
+            or task.get("workdir") != slot
+            or task.get("project_path") != lease.get("project")
+        ):
+            return False
+        status = self._spool_json(self._trusted_task_dir(task_id) / "status.json")
+        return (
+            status is not None
+            and status.get("state") in TERMINAL_STATUSES
+            and status.get("pool_release") == {"task_id": task_id, "run_id": run_id, "workdir": slot}
+        )
+
+    def _record_pool_archive(self, lease: dict[str, Any], archive: str) -> None:
+        self.repository.archive_worktree(lease["task_id"], lease["run_id"], lease["slot"], archive)
+
     async def _run_worker_task(self, task: dict[str, Any]) -> None:
         task_id = task["id"]
         task_dir = worker_task_dir(self.settings.worker_root, task_id)  # type: ignore[arg-type]
@@ -1181,22 +1213,28 @@ class AgentSupervisor:
                 return
             try:
                 project_path = resolve_project(self.settings, task["project"])
-                workdir, actual_branch, actual_base_sha = await asyncio.to_thread(
-                    self.worktrees.prepare,
-                    task_id=task_id,
-                    project_path=project_path,
-                    branch=task.get("branch"),
-                    worktree_label=task.get("worktree"),
-                    base_sha=task.get("base_sha"),
-                    run_id=task["run_id"],
-                    retry_worktree=(
-                        task.get("workdir")
-                        if not task.get("started_at")
-                        and not task.get("started_event_emitted")
-                        and not task.get("artifact_dir")
-                        else None
-                    ),
+                retry_worktree = (
+                    task.get("workdir")
+                    if not task.get("started_at")
+                    and not task.get("started_event_emitted")
+                    and not task.get("artifact_dir")
+                    else None
                 )
+                if self.antigravity_pool is not None and task["executor"] == antigravity.EXECUTOR:
+                    workdir, actual_branch, actual_base_sha = await asyncio.to_thread(
+                        self.antigravity_pool.prepare, task, project_path, retry_worktree=retry_worktree
+                    )
+                else:
+                    workdir, actual_branch, actual_base_sha = await asyncio.to_thread(
+                        self.worktrees.prepare,
+                        task_id=task_id,
+                        project_path=project_path,
+                        branch=task.get("branch"),
+                        worktree_label=task.get("worktree"),
+                        base_sha=task.get("base_sha"),
+                        run_id=task["run_id"],
+                        retry_worktree=retry_worktree,
+                    )
                 # Persist the private worktree association before publishing
                 # launch.json: the worker may defer as soon as it sees the spec.
                 self.repository.set_git_context(

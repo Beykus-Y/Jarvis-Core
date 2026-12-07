@@ -163,6 +163,7 @@ def build_spec(
         "provider": task.get("provider"),
         "subscription": task.get("subscription"),
         "model": task.get("model"),
+        "base_sha": task.get("base_sha"),
         "argv": argv,
         "cwd": str(cwd),
         "task_dir": str(task_dir),

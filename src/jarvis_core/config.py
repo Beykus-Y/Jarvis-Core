@@ -83,6 +83,8 @@ class Settings:
     opencode_allowed_models: tuple[str, ...] = ("opencode/deepseek-v4.1-flash-free",)
     antigravity_binary: str | None = None
     antigravity_allowed_models: tuple[str, ...] = ()
+    antigravity_pool_size: int = 0
+    antigravity_pool_parallel_verified: bool = False
     agent_max_concurrency: int = 1
     agent_cpu_limit: int = 2
     agent_memory_limit_mb: int = 2048
@@ -155,6 +157,10 @@ class Settings:
                 for model in self.antigravity_allowed_models
             ):
                 raise ConfigurationError("Invalid allowed Antigravity model")
+        if self.antigravity_pool_size not in (0, 2, 3) or (self.antigravity_pool_size and not self.antigravity_binary):
+            raise ConfigurationError("Antigravity pool requires Antigravity and 2 or 3 stable paths")
+        if self.antigravity_pool_parallel_verified and self.antigravity_pool_size < self.agent_max_concurrency:
+            raise ConfigurationError("Parallel Antigravity pool requires at least one path per worker lane")
         if not 1 <= self.agent_max_concurrency <= 3:
             raise ConfigurationError("agent_max_concurrency must be between 1 and 3")
         if self.agent_cpu_limit < 1 or self.agent_memory_limit_mb < 128:
@@ -286,6 +292,8 @@ class Settings:
             antigravity_allowed_models=tuple(
                 model.strip() for model in os.environ.get("JARVIS_AGY_ALLOWED_MODELS", "").split(",") if model.strip()
             ),
+            antigravity_pool_size=int(os.environ.get("JARVIS_AGY_POOL_SIZE", 0)),
+            antigravity_pool_parallel_verified=_env_bool("JARVIS_AGY_POOL_PARALLEL_VERIFIED", False),
             agent_max_concurrency=int(os.environ.get("JARVIS_AGENT_MAX_CONCURRENCY", 1)),
             agent_cpu_limit=int(os.environ.get("JARVIS_AGENT_CPU_LIMIT", 2)),
             agent_memory_limit_mb=int(os.environ.get("JARVIS_AGENT_MEMORY_LIMIT_MB", 2048)),
