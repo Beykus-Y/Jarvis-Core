@@ -9,6 +9,7 @@ from conftest import make_settings, modern_params, read_json, rpc
 from mcp import Client
 
 import jarvis_core.self_update as self_update_module
+from jarvis_core import __version__
 from jarvis_core.auth import READ_SCOPE
 from jarvis_core.self_update import ReleaseCandidate, _render_confirm_page
 from jarvis_core.server import _tool_meta
@@ -155,7 +156,7 @@ async def test_modern_client_tools_lifecycle(server):
 
         ping = (await client.call_tool("ping")).structured_content
         assert ping["status"] == "ok"
-        assert ping["version"] == "0.2.10"
+        assert ping["version"] == __version__
         assert ping["installed"]["core"]["version"] != "unknown"
         assert ping["installed"]["core"]["commit"] == "unknown"
 
