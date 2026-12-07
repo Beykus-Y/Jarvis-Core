@@ -149,7 +149,11 @@ def test_worker_snapshot_marks_missing_or_malformed_cgroup_values_unknown(tmp_pa
 def test_worker_snapshot_rejects_unbounded_dataclass_counters():
     usage = _usage()
     oversized_cpu = replace(usage.cpu, configured_quota_usec=10**400)
-    snapshot = snapshot_from_worker_usage(replace(usage, cpu=oversized_cpu), worker_epoch=EPOCH, pid=os.getpid())
+    snapshot = snapshot_from_worker_usage(
+        replace(usage, cpu=oversized_cpu),
+        worker_epoch=EPOCH,
+        pid=os.getpid(),
+    )
 
     assert snapshot["status"] == "unknown"
     assert snapshot["reason"] == "cgroup_unavailable"
