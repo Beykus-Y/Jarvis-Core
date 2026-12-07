@@ -40,6 +40,7 @@ def test_reads_shared_slice_root_for_verified_descendant(tmp_path):
         maximum_bytes=2147483648,
         oom_events=2,
         oom_kill_events=1,
+        events={"low": 0, "high": 0, "max": 0, "oom": 2, "oom_kill": 1},
     )
 
 

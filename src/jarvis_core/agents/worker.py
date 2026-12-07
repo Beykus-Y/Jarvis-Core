@@ -41,6 +41,11 @@ from .worker_reservation import (
     verify_reservation,
     write_reservation_ack,
 )
+from .worker_usage import (
+    WORKER_USAGE_FILENAME,
+    capture_worker_usage_snapshot,
+    unknown_worker_usage_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -238,7 +243,31 @@ class AgentWorker:
     def _on_signal(self, _signum, _frame) -> None:
         self._stop.set()
 
+    def _shared_usage_snapshot(self) -> dict[str, Any]:
+        try:
+            return capture_worker_usage_snapshot(
+                worker_epoch=self._worker_epoch,
+                pid=os.getpid(),
+            )
+        except Exception:  # noqa: BLE001 - observability must not stop execution
+            logger.exception("Could not sample the shared worker cgroup")
+            return unknown_worker_usage_snapshot(
+                worker_epoch=self._worker_epoch,
+                pid=os.getpid(),
+                reason="capture_error",
+            )
+
     def _write_worker_identity(self) -> None:
+        shared_usage = self._shared_usage_snapshot()
+        try:
+            atomic_write_json(
+                self.worker_root / WORKER_USAGE_FILENAME,
+                shared_usage,
+                root=self.worker_root,
+                mode=0o660,
+            )
+        except (OSError, WorkerProtocolError):
+            logger.warning("Could not publish shared worker usage snapshot")
         with reservation_guard(self.worker_root):
             atomic_write_json(
                 self.worker_root / "worker-identity.json",
@@ -295,11 +324,16 @@ class AgentWorker:
 
     def _remove_worker_identity(self) -> None:
         path = self.worker_root / "worker-identity.json"
+        remove_usage_snapshot = False
         with reservation_guard(self.worker_root):
             identity = read_json(path, root=self.worker_root, allowed_uids={os.getuid()}, max_bytes=1024)
             if identity is not None and identity.get("worker_epoch") == self._worker_epoch:
                 with suppress(OSError):
                     path.unlink()
+                remove_usage_snapshot = True
+        if remove_usage_snapshot:
+            with suppress(OSError):
+                (self.worker_root / WORKER_USAGE_FILENAME).unlink()
 
     def _service_reservations(self) -> None:
         if self._control_uid is None:
