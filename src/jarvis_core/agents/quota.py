@@ -177,6 +177,18 @@ def snapshot_from_limits(
 
     normalized_measured_at = _utc_timestamp(measured_at)
     normalized_status = status if isinstance(status, str) and status in _SNAPSHOT_STATUSES else "unknown"
+    if provider == "antigravity":
+        return {
+            "schema_version": QUOTA_SCHEMA_VERSION,
+            "measured_at": None,
+            "status": "unknown",
+            "source": "unknown",
+            "provider": provider,
+            "subscription": subscription,
+            "scope": QUOTA_SCOPE,
+            "windows": {name: unknown_window(source=_WINDOW_SOURCES[name]) for name in WINDOW_ORDER},
+            "attribution": _base_attribution(),
+        }
     if not _is_go_task(provider, subscription):
         return {
             "schema_version": QUOTA_SCHEMA_VERSION,

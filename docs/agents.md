@@ -303,3 +303,49 @@ Future adapters: Codex CLI, Antigravity via an officially supported automation
 interface, Alibaba Model Studio API, and others. Each must be checked against its
 provider terms; no modified clients, quota bypasses, or hidden provider
 substitution.
+
+### Antigravity CLI (отдельный opt-in)
+
+Antigravity использует ту же изолированную очередь, рабочие деревья, общий
+`jarvisworkers.slice`, отмену и события, что OpenCode. По умолчанию исполнитель
+выключен. Оператор указывает доступный worker абсолютный путь к той же
+проверенной сборке CLI. Допустим администраторский однофайловый read-only bind
+mount (например, `/opt/jarvis-tools/agy`), не копия и не изменение исходной
+установки. После замены inode исходного файла обновляйте mount только после
+завершения активных задач и повторной проверки новой сборки. Worker отключает
+самообновление CLI только в своём окружении. Не подключайте сторонние обёртки
+и не переносите credential store другой учётной записи.
+
+- На control/supervisor явно задать `JARVIS_AGY_BIN` и
+  `JARVIS_AGY_ALLOWED_MODELS` (список `antigravity/<точный-slug>` через запятую).
+  Worker также независимо настраивается на тот же `JARVIS_AGY_BIN` и отдельный
+  `JARVIS_AGY_HOME`, отличный от HOME OpenCode.
+- Выполнить штатный первичный вход для обычного Google-аккаунта от имени
+  изолированного пользователя в его профиле. До этого наличие CLI и каталога
+  не подтверждают авторизацию. Не включать API key, ADC или платный fallback.
+  В settings.json профиля Antigravity явно установить `useG1Credits: false`,
+  не задавать альтернативный `modelProvider`. Флаг отключения кредитов
+  передаётся также на сеанс. Не использовать обход разрешений. При необходимости
+  оператор отдельно задаёт узкие правила разрешённых инструментов для профиля.
+- Перед запуском worker выполняет штатный `agy models` с тем же HOME, в общем
+  бюджетном контуре. Допускается только наблюдавшийся slug из allowlist. В
+  `start_agent_task` передать `executor="antigravity"`; reasoning выбирается
+  через точный slug, например фактически присутствующий вариант `-medium`.
+  Если параметр reasoning передан отдельно, он должен совпадать с вариантом
+  slug; фактическое reasoning остаётся unknown без поля протокола.
+- Запуск использует изолированный `--sandbox`, проверяемый режим
+  `accept-edits` без автоматического одобрения терминальных команд,
+  `--output-format stream-json` и закрытый stdin. Полные worker-логи локальны:
+  MCP не выдаёт сырые stderr и исходные JSONL записи Antigravity. Нормализованные
+  результаты, идентификатор сессии, токены (если представлены CLI) и ресурсные
+  метрики остаются доступны. Журнал таблицы заполняет оркестратор.
+- Интерактивная команда Google `/usage` не является подтверждённым машинным
+  контрактом. Квота, план аккаунта и списания остаются unknown. Лимиты других
+  провайдеров не подставляются. После установки проверяйте фактические флаги,
+  каталог, штатную авторизацию и совместный smoke со вторым OpenCode под общей
+  памятью/CPU. Не увеличивайте лимиты ради приёмки.
+
+Документация провайдера:
+[headless](https://antigravity.google/docs/cli/headless/),
+[авторизация](https://antigravity.google/docs/cli/install/),
+[просмотр квот](https://antigravity.google/docs/cli/commands/usage/).

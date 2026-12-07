@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from jarvis_core.agents import antigravity
 from jarvis_core.agents import worker as worker_module
 from jarvis_core.agents.worker import AgentWorker, UsageLimitsObservation, WorkerConfig
 from jarvis_core.agents.worker_memory import WorkerMemoryUnavailable, WorkerSliceMemory
@@ -153,6 +154,109 @@ def test_worker_runs_at_most_configured_lanes_and_keeps_cancel_scoped_to_task(tm
         assert [status["state"] for status in statuses] == ["cancelled", "completed", "completed"]
         assert len({status["child_pid"] for status in statuses}) == 3
         assert len({status["worker_pid"] for status in statuses}) == 1
+    finally:
+        worker._stop.set()
+        runner.join(timeout=5)
+    assert not runner.is_alive()
+
+
+def _fake_antigravity(path: Path) -> Path:
+    path.write_text(
+        f"#!{sys.executable}\n"
+        """import json, os, sys, time
+args = sys.argv[1:]
+assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+if args == ["--version"]:
+    print("1.5.24")
+    sys.exit(0)
+if args == ["models"]:
+    print("gemini-4-neon-medium   Gemini Neon (Medium)")
+    sys.exit(0)
+assert args[:8] == ["--output-format", "stream-json", "--mode", "accept-edits", "--sandbox", "--settings", '{"useG1Credits":false}', "--model"]
+assert os.environ["HOME"].endswith("agy-home")
+assert "GEMINI_API_KEY" not in os.environ
+model = args[8]
+prompt = args[-1].splitlines()[-1]
+if prompt == "no-auth":
+    print("authentication required", file=sys.stderr)
+    sys.exit(1)
+print(json.dumps({"event":"init", "conversation_id":"agy-session","init":{"model":model}}), flush=True)
+if prompt == "slow":
+    time.sleep(5)
+if prompt == "denied":
+    print("tool requires approval", file=sys.stderr)
+print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":3}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def test_mixed_antigravity_and_opencode_share_slots_and_cancel(tmp_path, monkeypatch):
+    worker_root = tmp_path / "worker"
+    (worker_root / "worktrees").mkdir(parents=True)
+    agy = _fake_antigravity(tmp_path / "agy")
+    settings = tmp_path / "agy-home/.gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"useG1Credits":false}', encoding="utf-8")
+    oc = _fake_opencode(tmp_path / "fake-opencode.py")
+    common = 768 * 1024 * 1024
+    first = _write_launch(worker_root, "agent_01", oc, seconds=4.5, reservation_bytes=common)
+    mixed = _write_launch(worker_root, "agent_02", oc, reservation_bytes=common)
+    next_task = _write_launch(worker_root, "agent_03", oc, reservation_bytes=common)
+    for artifact, prompt in ((mixed, "slow"), (next_task, "ok")):
+        path = artifact / "launch.json"
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        task = {"model": "antigravity/gemini-4-neon-medium", "prompt": prompt}
+        spec.update(task, executor="antigravity", provider="antigravity", subscription=None)
+        spec["argv"] = antigravity.build_launch(str(agy), task, Path(spec["cwd"])).argv
+        path.write_text(json.dumps(spec), encoding="utf-8")
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(tmp_path / "opencode-home"),
+            poll_seconds=0.01,
+            heartbeat_seconds=1,
+            cancel_grace_seconds=1,
+            max_concurrency=2,
+            reservation_control_uid=os.getuid(),
+            antigravity_binary=str(agy),
+            antigravity_home=settings.parents[2],
+        )
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-must-not-be-inherited")
+    monkeypatch.setattr(
+        worker,
+        "_usage_limits",
+        lambda binary, *_: (
+            pytest.fail("Antigravity must not call OpenCode usage API")
+            if binary == str(agy)
+            else UsageLimitsObservation("test", "unavailable", None)
+        ),
+    )
+    monkeypatch.setattr(worker, "_export_session", lambda *_args: False)
+    monkeypatch.setattr(worker_module, "read_worker_slice_memory", _fake_slice_memory)
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+    runner = threading.Thread(target=worker.run, daemon=True)
+    runner.start()
+    try:
+        _wait_for(lambda: (first / "started.json").exists() and (mixed / "started.json").exists())
+        assert not (next_task / "claimed").exists()
+        (mixed / "cancel").write_text("cancelled\n", encoding="utf-8")
+        _wait_for(lambda: (next_task / "status.json").exists())
+        assert not (first / "status.json").exists()
+        _wait_for(lambda: (first / "status.json").exists(), timeout=8)
+        opened, cancelled, completed = (
+            json.loads((artifact / "status.json").read_text(encoding="utf-8")) for artifact in (first, mixed, next_task)
+        )
+        assert [opened["state"], cancelled["state"], completed["state"]] == ["completed", "cancelled", "completed"]
+        assert opened["worker_pid"] == cancelled["worker_pid"] == completed["worker_pid"]
+        assert completed["actual_model"] == "antigravity/gemini-4-neon-medium"
+        assert completed["actual_reasoning"] is None
+        assert completed["session_id"] == "agy-session"
+        assert completed["usage"]["input_tokens"] == 3
+        assert completed["quota_before"]["status"] == completed["quota_after"]["status"] == "unknown"
     finally:
         worker._stop.set()
         runner.join(timeout=5)
@@ -407,3 +511,48 @@ def test_worker_concurrency_defaults_to_one(monkeypatch, tmp_path):
     monkeypatch.delenv("JARVIS_AGENT_MAX_CONCURRENCY", raising=False)
 
     assert WorkerConfig.from_env().max_concurrency == 1
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        ("no-auth", "antigravity_authentication_required"),
+        ("denied", "antigravity_permission_denied"),
+        ("slow", "timeout"),
+        ("invalid-flag", "antigravity_invalid_invocation"),
+        ("catalog-mismatch", "antigravity_model_unavailable"),
+    ],
+)
+def test_antigravity_worker_failures_preserve_honest_outcome(tmp_path, prompt, expected):
+    worker_root = tmp_path / "worker"
+    agy = _fake_antigravity(tmp_path / "agy")
+    settings = tmp_path / "agy-home/.gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"useG1Credits":false}', encoding="utf-8")
+    oc = _fake_opencode(tmp_path / "fake-opencode.py")
+    artifact = _write_launch(worker_root, "agent_fail", oc)
+    path = artifact / "launch.json"
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    model = "antigravity/gemini-4-neon-medium" if prompt != "catalog-mismatch" else "antigravity/unseen-model"
+    task = {"model": model, "prompt": prompt}
+    spec.update(task, executor="antigravity", provider="antigravity", subscription=None, timeout_seconds=1)
+    spec["argv"] = antigravity.build_launch(str(agy), task, Path(spec["cwd"])).argv
+    if prompt == "invalid-flag":
+        spec["argv"].insert(1, "--dangerously-skip-permissions")
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(tmp_path / "opencode-home"),
+            poll_seconds=0.01,
+            cancel_grace_seconds=1,
+            antigravity_binary=str(agy),
+            antigravity_home=settings.parents[2],
+        )
+    )
+    assert worker._execute(spec, artifact)
+    result = json.loads((artifact / "status.json").read_text(encoding="utf-8"))
+    assert result["state"] == "failed"
+    assert result["stop_reason"] == expected
+    assert result["quota_after"]["status"] == "unknown"
+    if prompt in {"invalid-flag", "catalog-mismatch"}:
+        assert not (artifact / "started.json").exists()

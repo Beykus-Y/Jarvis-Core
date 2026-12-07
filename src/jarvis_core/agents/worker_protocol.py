@@ -159,6 +159,7 @@ def build_spec(
     return {
         "task_id": task["id"],
         "run_id": task["run_id"],
+        "executor": task.get("executor") or "opencode",
         "provider": task.get("provider"),
         "subscription": task.get("subscription"),
         "model": task.get("model"),

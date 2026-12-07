@@ -29,6 +29,7 @@ from ..maintenance import MaintenanceError, MaintenanceFenced, MaintenanceGate
 from ..secrets import SecretBox
 from ..timeutil import isoformat, parse_iso, utcnow
 from ..webhooks import WebhookPolicy, WebhookSender
+from . import antigravity
 from .git_sync import ProjectGitSync, project_sync_lock, validate_remote_branch
 from .git_sync_ipc import MAX_FRAME, same_user, socket_path
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
@@ -858,6 +859,9 @@ class AgentSupervisor:
         if self.settings.worker_isolated:
             await self._run_worker_task(task)
             return
+        if task.get("executor") == antigravity.EXECUTOR:
+            await self._finish_without_process(task, status="failed", stop_reason="executor_requires_isolation")
+            return
         task_id = task["id"]
         stdout_handle = None
         stderr_handle = None
@@ -1203,7 +1207,13 @@ class AgentSupervisor:
                     task, status="failed", stop_reason="worktree_error", error=str(exc)[:1000]
                 )
                 return
-            launch = self.adapter.build_launch(task=task, workdir=workdir, tmpdir=task_dir / "tmp")
+            if task.get("executor") == antigravity.EXECUTOR:
+                if not self.settings.antigravity_binary:
+                    await self._finish_without_process(task, status="failed", stop_reason="executor_disabled")
+                    return
+                launch = antigravity.build_launch(self.settings.antigravity_binary, task, workdir)
+            else:
+                launch = self.adapter.build_launch(task=task, workdir=workdir, tmpdir=task_dir / "tmp")
             spec = build_spec(
                 task=task,
                 argv=launch.argv,

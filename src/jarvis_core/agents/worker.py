@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import antigravity
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .quota import snapshot_from_limits
 from .resources import ProcessTracker, ResourceGovernor, sample_process_tree
@@ -69,6 +70,8 @@ class WorkerConfig:
     cpu_limit: int = 2
     memory_limit_mb: int = 2048
     max_concurrency: int = 1
+    antigravity_binary: str | None = None
+    antigravity_home: Path | None = None
     reservation_bytes: int = DEFAULT_RESERVATION_BYTES
     memory_safety_margin_bytes: int = DEFAULT_PRESSURE_MARGIN_BYTES
     # Internal fixture injection only. Production reads the fixed control
@@ -101,6 +104,8 @@ class WorkerConfig:
             cpu_limit=int(os.environ.get("JARVIS_WORKER_CPU_LIMIT", 2)),
             memory_limit_mb=int(os.environ.get("JARVIS_WORKER_MEMORY_LIMIT_MB", 2048)),
             max_concurrency=int(os.environ.get("JARVIS_AGENT_MAX_CONCURRENCY", 1)),
+            antigravity_binary=os.environ.get("JARVIS_AGY_BIN") or None,
+            antigravity_home=Path(os.environ["JARVIS_AGY_HOME"]) if os.environ.get("JARVIS_AGY_HOME") else None,
         )
 
 
@@ -641,6 +646,7 @@ class AgentWorker:
         reason = "unknown"
         active_started = time.monotonic()
         session_id: str | None = None
+        is_agy = spec.get("executor") == antigravity.EXECUTOR
         provider = spec.get("provider")
         subscription = spec.get("subscription")
         quota_before = snapshot_from_limits(
@@ -669,7 +675,25 @@ class AgentWorker:
             env = self._task_child_environment(workdir, directory / "tmp")
             env["GIT_TERMINAL_PROMPT"] = "0"
             os.makedirs(directory / "tmp", mode=0o700, exist_ok=True)
-            limits_before_observation = self._usage_limits(spec["argv"][0], workdir, directory)
+            if not is_agy and self.config.antigravity_binary == spec["argv"][0]:
+                raise WorkerProtocolError("Antigravity invocation requires its dedicated executor")
+            if is_agy:
+                stop_reason = self._prepare_antigravity(spec, env)
+                if stop_reason:
+                    self._write_status(
+                        directory,
+                        {
+                            "state": "failed",
+                            "stop_reason": stop_reason,
+                            "finished_at": _now(),
+                            "quota_before": quota_before,
+                            "quota_after": quota_after,
+                        },
+                    )
+                    return True
+                limits_before_observation = UsageLimitsObservation(_now(), "unknown", None)
+            else:
+                limits_before_observation = self._usage_limits(spec["argv"][0], workdir, directory)
             limits_before = limits_before_observation.data
             quota_before = snapshot_from_limits(
                 limits_before,
@@ -681,6 +705,18 @@ class AgentWorker:
             cancel_reason = _read_cancel(self.worker_root, cancel_path)
             if self._stop.is_set() or cancel_reason:
                 self._write_stopped_before_start(directory, cancel_reason or "worker_shutdown")
+                return True
+            if is_agy and time.monotonic() - active_started >= timeout_seconds:
+                self._write_status(
+                    directory,
+                    {
+                        "state": "failed",
+                        "stop_reason": "timeout",
+                        "finished_at": _now(),
+                        "quota_before": quota_before,
+                        "quota_after": quota_after,
+                    },
+                )
                 return True
             spawn_kwargs = {
                 "args": spec["argv"],
@@ -764,7 +800,7 @@ class AgentWorker:
                 if now - last_heartbeat >= self.config.heartbeat_seconds:
                     write_text_atomic(heartbeat_path, _now() + "\n", root=self.worker_root, mode=0o660)
                     last_heartbeat = now
-                session = read_session_id(stdout_path)
+                session = (antigravity.read_session_id if is_agy else read_session_id)(stdout_path)
                 if session and session != last_session:
                     session_id = session
                     last_session = session_id
@@ -795,9 +831,10 @@ class AgentWorker:
             else:
                 self._governor.terminate_group(pgid, signal.SIGKILL)
             exit_code = process.returncode
-            parsed = parse_jsonl_stdout(stdout_path)
+            agy_result = antigravity.parse_output(stdout_path) if is_agy else None
+            parsed = agy_result if agy_result is not None else parse_jsonl_stdout(stdout_path)
             session_id = parsed.session_id or session_id
-            summary = parsed.summary or read_tail(stdout_path, self.config.log_tail_bytes)
+            summary = parsed.summary or ("" if is_agy else read_tail(stdout_path, self.config.log_tail_bytes))
             if reason in {"cancelled", "worker_shutdown", "timeout", "memory_limit"}:
                 status = {
                     "cancelled": "cancelled",
@@ -806,13 +843,26 @@ class AgentWorker:
                     "memory_limit": "failed",
                 }[reason]
                 stop_reason = reason
+            elif is_agy and (
+                diagnostic := antigravity.classify_diagnostics(read_tail(stderr_path, self.config.log_tail_bytes))
+            ):
+                status, stop_reason = "failed", diagnostic
+                summary = ""
+            elif agy_result is not None and (
+                exit_code != 0
+                or not agy_result.terminal_observed
+                or agy_result.provider_stop_reason != "SUCCESS"
+                or (agy_result.actual_model is not None and agy_result.actual_model != spec["model"])
+            ):
+                status, stop_reason = "failed", "antigravity_result_unverified"
+                summary = ""
             elif exit_code == 0:
                 status, stop_reason = "completed", "exit_0"
             else:
                 status, stop_reason = "failed", "exit_nonzero"
 
             export_ok = False
-            if session_id and status in {"completed", "failed"}:
+            if not is_agy and session_id and status in {"completed", "failed"}:
                 export_ok = self._export_session(spec["argv"][0], session_id, workdir, session_export_path, directory)
             export_info = None
             if export_ok:
@@ -820,7 +870,11 @@ class AgentWorker:
             limits_after_observation = (
                 UsageLimitsObservation(_now(), "worker_shutdown", None)
                 if self._stop.is_set() or reason == "worker_shutdown"
-                else self._usage_limits(spec["argv"][0], workdir, directory)
+                else (
+                    UsageLimitsObservation(_now(), "unknown", None)
+                    if is_agy
+                    else self._usage_limits(spec["argv"][0], workdir, directory)
+                )
             )
             limits_after = limits_after_observation.data
             quota_after = snapshot_from_limits(
@@ -840,8 +894,8 @@ class AgentWorker:
                 "steps": parsed.steps,
                 "cost_usd": parsed.cost_usd,
             }
-            actual_model = None
-            actual_reasoning = None
+            actual_model = agy_result.actual_model if agy_result else None
+            actual_reasoning = agy_result.actual_effort if agy_result else None
             if export_info:
                 for key in (
                     "input_tokens",
@@ -956,6 +1010,41 @@ class AgentWorker:
                 "child_pgid": None,
             },
         )
+
+    def _prepare_antigravity(self, spec: dict[str, Any], env: dict[str, str]) -> str | None:
+        binary, home = self.config.antigravity_binary, self.config.antigravity_home
+        if (
+            not binary
+            or not Path(binary).is_absolute()
+            or spec["argv"][0] != binary
+            or home is None
+            or not home.is_absolute()
+            or home.resolve() == Path(self.config.home).resolve()
+            or not antigravity.subscription_profile_ready(home)
+        ):
+            return "antigravity_profile_unverified"
+        model = spec.get("model")
+        if (
+            not isinstance(model, str)
+            or not model.startswith("antigravity/")
+            or not antigravity.SLUG_RE.fullmatch(model.split("/", 1)[1])
+            or spec["argv"][:-1] != antigravity.argv_prefix(binary, model)
+            or not spec["argv"][-1].startswith("Task specification:\n\n")
+        ):
+            return "antigravity_invalid_invocation"
+        models, version = antigravity.catalog(binary, home)
+        atomic_write_json(
+            self.worker_root / antigravity.CATALOG_FILENAME,
+            {"models": models, "version": version, "checked_at": _now()},
+            root=self.worker_root,
+        )
+        if models is None:
+            return "antigravity_catalog_unavailable"
+        if model.split("/", 1)[1] not in models:
+            return "antigravity_model_unavailable"
+        env["HOME"] = str(home)
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        return None
 
     def _task_child_environment(self, workdir: Path, tmpdir: Path) -> dict[str, str]:
         """Trust only this validated task worktree for Git subprocesses."""
