@@ -23,6 +23,7 @@ from .quota import snapshot_from_limits
 from .resources import ProcessTracker, ResourceGovernor, sample_process_tree
 from .util import child_environment, disk_usage, read_tail, secure_read_text
 from .worker_memory import WorkerMemoryUnavailable, decide_additional_lanes, read_worker_slice_memory
+from .worker_process_readiness import SNAPSHOT, idle_process_evidence
 from .worker_protocol import (
     WorkerProtocolError,
     atomic_write_json,
@@ -266,6 +267,31 @@ class AgentWorker:
             if not best_effort:
                 raise
             logger.warning("Could not publish optional single-slot worker identity; worker remains active")
+            return
+        self._publish_process_readiness()
+
+    def _publish_process_readiness(self) -> None:
+        # Called by the coordinator before it assigns new lanes; lane threads
+        # cannot introduce an in-flight task while this sampling runs.
+        with self._inflight_lock:
+            has_inflight = bool(self._inflight)
+        pid = os.getpid()
+        count, reason = idle_process_evidence(pid=pid, has_inflight=has_inflight)
+        try:
+            atomic_write_json(
+                self.worker_root / SNAPSHOT,
+                {
+                    "worker_epoch": self._worker_epoch,
+                    "pid": pid,
+                    "measured_at": _now(),
+                    "other_process_count": count,
+                    "reason": reason,
+                },
+                root=self.worker_root,
+                mode=0o660,
+            )
+        except (OSError, WorkerProtocolError):
+            logger.warning("Could not publish optional idle worker process evidence")
 
     def _remove_worker_identity(self) -> None:
         path = self.worker_root / "worker-identity.json"

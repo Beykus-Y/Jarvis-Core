@@ -85,3 +85,16 @@ RAM or real-world RAM headroom. The jobs use real temporary Git worktrees. The
 separate MCP integration test checks completed events; the systemd fixture
 does not exercise a live provider, production host, or the full MCP request
 path.
+
+### Диагностика процессов в простаивающем worker
+
+`get_agent_preflight.resources.idle_service_processes` и
+`get_agent_limits.worker_runtime.idle_service_processes` показывают количество
+других процессов в cgroup штатной службы worker на момент замера. Ноль означает,
+что в проверенной cgroup остался только сам worker. По этому полю нельзя отнести
+процесс к конкретной задаче или делать вывод о других службах и cgroup.
+
+Замер выполняет сам worker на такте heartbeat и только без задач в его очереди
+исполнения. При активной задаче, устаревшем замере, дочерней cgroup или недоступных
+данных статус неизвестен, а количество равно `null`. Это диагностика: она
+не останавливает процессы и не меняет правила допуска новых задач.
