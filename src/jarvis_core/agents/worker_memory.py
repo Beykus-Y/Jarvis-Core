@@ -177,6 +177,7 @@ def read_worker_slice_usage(
         memory=memory,
     )
 
+
 def decide_additional_lanes(
     memory: WorkerSliceMemory | None,
     *,
@@ -303,6 +304,7 @@ def _read_event_counters(
 
 def _read_optional_events(path: Path) -> dict[str, int] | None:
     return _read_event_counters(path, missing_ok=True)
+
 
 def _valid_integer(value: object, *, minimum: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
