@@ -1010,6 +1010,7 @@ async def test_parallel_tasks_complete_without_event_loss(
     try:
         project = cfg.resolved_projects_root / "demo"
         base_sha = subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"], text=True).strip()
+
         def start(task_id):
             return runtime.agents.start(
                 project="demo",

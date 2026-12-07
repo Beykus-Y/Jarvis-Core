@@ -137,9 +137,7 @@ def test_retry_git_failure_identifies_stage_without_disclosing_diagnostics(
         if command in argv:
             if failure == "timeout":
                 raise subprocess.TimeoutExpired(argv, timeout=30, stderr=private_path)
-            raise subprocess.CalledProcessError(
-                128, argv, stderr=f"fatal: Permission denied: {private_path}".encode()
-            )
+            raise subprocess.CalledProcessError(128, argv, stderr=f"fatal: Permission denied: {private_path}".encode())
         return real_run(argv, *args, **kwargs)
 
     with monkeypatch.context() as scoped:
