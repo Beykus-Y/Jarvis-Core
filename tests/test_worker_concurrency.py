@@ -172,6 +172,15 @@ if args == ["--version"]:
 if args == ["models"]:
     print("gemini-4-neon-medium   Gemini Neon (Medium)")
     sys.exit(0)
+if args == ["-p", "/usage", "--output-format", "text", "--settings", '{"useG1Credits":false}']:
+    assert os.environ["HOME"].endswith("agy-home")
+    assert "GEMINI_API_KEY" not in os.environ
+    print("Quota:")
+    print("Gemini Models Weekly Limit Remaining 100% 2026-12-14 09:35 UTC")
+    print("Gemini Models Five Hour Limit Remaining 100% 2026-12-07 14:35 UTC")
+    print("Claude and GPT models Weekly Limit Remaining 50% 2026-12-09 10:04 UTC")
+    print("Claude and GPT models Five Hour Limit Remaining 100% 1970-01-01 00:00 UTC")
+    sys.exit(0)
 assert args[:8] == ["--output-format", "stream-json", "--mode", "accept-edits", "--sandbox", "--settings", '{"useG1Credits":false}', "--model"]
 assert os.environ["HOME"].endswith("agy-home")
 assert "GEMINI_API_KEY" not in os.environ
@@ -257,6 +266,16 @@ def test_mixed_antigravity_and_opencode_share_slots_and_cancel(tmp_path, monkeyp
         assert completed["session_id"] == "agy-session"
         assert completed["usage"]["input_tokens"] == 3
         assert completed["quota_before"]["status"] == completed["quota_after"]["status"] == "unknown"
+        assert "provider_quota" not in opened
+        for phase in ("before", "after"):
+            sample = completed["provider_quota"][phase]
+            assert sample["status"] == "observed"
+            assert sample["source"] == "antigravity_cli_usage"
+            assert sample["groups"]["claude_and_gpt"]["weekly"]["remaining_percent"] == 50
+        started = json.loads((mixed / "started.json").read_text())
+        assert started["provider_quota"]["before"]["status"] == "observed"
+        assert started["provider_quota"]["after"] is None
+
     finally:
         worker._stop.set()
         runner.join(timeout=5)

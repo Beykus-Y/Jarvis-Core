@@ -208,7 +208,9 @@ class AgentRepository:
             (json.dumps(metrics, ensure_ascii=False), task_id),
         )
 
-    def record_quota_before(self, task_id: str, snapshot: dict[str, Any]) -> None:
+    def record_quota_before(
+        self, task_id: str, snapshot: dict[str, Any], provider_quota: dict[str, Any] | None = None
+    ) -> None:
         """Persist the pre-start quota snapshot independently of terminal metrics.
 
         Recovery and a replay of ``task.started`` need the same before snapshot
@@ -224,6 +226,8 @@ class AgentRepository:
             except ValueError:
                 metrics = {}
             metrics["quota_before"] = snapshot
+            if provider_quota is not None:
+                metrics["provider_quota"] = provider_quota
             conn.execute(
                 "UPDATE agent_tasks SET metrics_json=? WHERE id=?",
                 (json.dumps(metrics, ensure_ascii=False), task_id),

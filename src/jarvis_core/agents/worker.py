@@ -647,6 +647,7 @@ class AgentWorker:
         active_started = time.monotonic()
         session_id: str | None = None
         is_agy = spec.get("executor") == antigravity.EXECUTOR
+        provider_quota: dict[str, Any] = {"before": None, "after": None} if is_agy else {}
         provider = spec.get("provider")
         subscription = spec.get("subscription")
         quota_before = snapshot_from_limits(
@@ -688,9 +689,16 @@ class AgentWorker:
                             "finished_at": _now(),
                             "quota_before": quota_before,
                             "quota_after": quota_after,
+                            **({"provider_quota": provider_quota} if is_agy else {}),
                         },
                     )
                     return True
+                if (
+                    not self._stop.is_set()
+                    and not _read_cancel(self.worker_root, cancel_path)
+                    and timeout_seconds - (time.monotonic() - active_started) > 4
+                ):
+                    provider_quota["before"] = antigravity.observe_quota(spec["argv"][0], Path(env["HOME"]))
                 limits_before_observation = UsageLimitsObservation(_now(), "unknown", None)
             else:
                 limits_before_observation = self._usage_limits(spec["argv"][0], workdir, directory)
@@ -715,6 +723,7 @@ class AgentWorker:
                         "finished_at": _now(),
                         "quota_before": quota_before,
                         "quota_after": quota_after,
+                        **({"provider_quota": provider_quota} if is_agy else {}),
                     },
                 )
                 return True
@@ -769,6 +778,7 @@ class AgentWorker:
                     "heartbeat_at": _now(),
                     "session_id": None,
                     "quota_before": quota_before,
+                    **({"provider_quota": provider_quota} if is_agy else {}),
                 },
                 root=self.worker_root,
             )
@@ -813,6 +823,7 @@ class AgentWorker:
                             "heartbeat_at": _now(),
                             "session_id": session_id,
                             "quota_before": quota_before,
+                            **({"provider_quota": provider_quota} if is_agy else {}),
                         },
                         root=self.worker_root,
                     )
@@ -867,6 +878,8 @@ class AgentWorker:
             export_info = None
             if export_ok:
                 export_info = OpenCodeAdapter.session_export_info(session_export_path)
+            if is_agy and not self._stop.is_set() and reason != "worker_shutdown":
+                provider_quota["after"] = antigravity.observe_quota(spec["argv"][0], Path(env["HOME"]))
             limits_after_observation = (
                 UsageLimitsObservation(_now(), "worker_shutdown", None)
                 if self._stop.is_set() or reason == "worker_shutdown"
@@ -933,6 +946,7 @@ class AgentWorker:
                 "limits_after": limits_after,
                 "quota_before": quota_before,
                 "quota_after": quota_after,
+                **({"provider_quota": provider_quota} if is_agy else {}),
                 "session_export_path": str(session_export_path) if export_ok else None,
                 "error": parsed.errors[0] if parsed.errors else None,
                 "worker_pid": os.getpid(),
@@ -953,6 +967,7 @@ class AgentWorker:
                     "finished_at": _now(),
                     "quota_before": quota_before,
                     "quota_after": quota_after,
+                    **({"provider_quota": provider_quota} if is_agy else {}),
                     "error": str(exc)[:1000],
                 },
             )

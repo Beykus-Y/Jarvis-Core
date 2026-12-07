@@ -137,7 +137,7 @@ class AgentControlService:
                     "checked_at": catalog_health["checked_at"],
                     "supervisor_running": not stale,
                     "isolation": self._isolation(),
-                    "capabilities": {"quota_source": None, "shell_permission_bypass": False},
+                    "capabilities": {"quota_source": "antigravity_cli_usage", "shell_permission_bypass": False},
                 }
             )
         return result

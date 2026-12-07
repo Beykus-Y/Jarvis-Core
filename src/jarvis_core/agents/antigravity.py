@@ -5,14 +5,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
 import signal
 import subprocess
+import time
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from os import getuid
 from pathlib import Path
 from typing import Any
 
+from .antigravity_quota import AntigravityQuotaSnapshot, parse_antigravity_quota
 from .opencode import LaunchSpec, OpenCodeUsage
 from .util import ANSI, child_environment, secure_read_json
 
@@ -125,6 +129,45 @@ def _probe(binary: str, home: Path, argument: str, timeout: int) -> str | None:
         return stdout if process.returncode == 0 else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
+
+
+def observe_quota(binary: str, home: Path, *, timeout: float = 3.0) -> AntigravityQuotaSnapshot:
+    """Bound time and memory; report a fresh account-level result, never raw output."""
+    stdout = b""
+    returncode = -1
+    deadline = time.monotonic() + timeout
+    try:
+        if subscription_profile_ready(home):
+            with subprocess.Popen(
+                [binary, "-p", "/usage", "--output-format", "text", "--settings", '{"useG1Credits":false}'],
+                cwd=home,
+                env={**child_environment(home=str(home)), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            ) as process:
+                try:
+                    assert process.stdout is not None
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        while len(stdout) <= 4096:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or not selector.select(remaining):
+                                break
+                            chunk = os.read(process.stdout.fileno(), 4097 - len(stdout))
+                            if not chunk:
+                                returncode = process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                                break
+                            stdout += chunk
+                finally:
+                    with suppress(OSError):
+                        os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return parse_antigravity_quota(
+        stdout.decode("ascii", errors="replace"), returncode=returncode, measured_at=datetime.now(timezone.utc)
+    )
 
 
 def catalog(binary: str, home: Path) -> tuple[list[str] | None, str | None]:

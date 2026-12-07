@@ -212,6 +212,13 @@ _AGENT_PROPERTIES = {
     "quota": _AGENT_QUOTA_SCHEMA,
     "quota_before": _QUOTA_SNAPSHOT_SCHEMA,
     "quota_after": {"anyOf": [_QUOTA_SNAPSHOT_SCHEMA, {"type": "null"}]},
+    "provider_quota": {
+        "type": "object",
+        "description": "Independent account model-group quota observations; not per-task consumption.",
+        "properties": {"before": {"type": ["object", "null"]}, "after": {"type": ["object", "null"]}},
+        "required": ["before", "after"],
+        "additionalProperties": False,
+    },
 }
 
 

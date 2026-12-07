@@ -68,6 +68,8 @@ class AgentEventPublisher:
                 "quota_before": quota["before"],
                 "quota_after": None,
             }
+            if row["executor"] == "antigravity":
+                data["provider_quota"] = self._metrics(dict(row)).get("provider_quota", {"before": None, "after": None})
             self.events.emit_in_transaction(
                 conn,
                 event_id="evt_" + uuid.uuid4().hex,
@@ -137,6 +139,8 @@ class AgentEventPublisher:
             "quota_before": quota["before"],
             "quota_after": quota["after"],
         }
+        if row["executor"] == "antigravity":
+            data["provider_quota"] = metrics.get("provider_quota", {"before": None, "after": None})
         if row["status"] == "completed":
             data["label"] = None
             data["completed_at"] = finished_at
