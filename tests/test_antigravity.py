@@ -163,9 +163,12 @@ def test_antigravity_terminal_webhook_omits_response_and_error(settings, status)
 @pytest.mark.parametrize(
     ("code", "reason"),
     [
-        ("import time; time.sleep(20)", "command_failed"),
+        ("import time; time.sleep(20)", "timeout"),
         ("print('unrecognized format')", "unrecognized_output"),
-        ("print('x' * 8192)", "command_failed"),
+        ("print('x' * 8192)", "output_limit_exceeded"),
+        ("pass", "empty_output"),
+        ("import sys; print('canary', file=sys.stderr); sys.exit(7)", "nonzero_exit"),
+        ("import os, time; os.close(1); time.sleep(20)", "timeout"),
         ("import sys; sys.stdout.buffer.write(b'\\xff')", "unrecognized_output"),
     ],
 )
@@ -184,3 +187,16 @@ def test_antigravity_usage_capture_fails_safely(tmp_path, code, reason):
     assert sample["status"] == "unknown"
     assert sample["reason"] == reason
     assert sample["groups"] == {}
+
+
+@pytest.mark.parametrize(("configured", "reason"), [(False, "profile_unverified"), (True, "spawn_failed")])
+def test_antigravity_usage_capture_never_launches_unverified_profile(tmp_path, configured, reason):
+    from jarvis_core.agents.antigravity import observe_quota
+
+    if configured:
+        profile = tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+        profile.parent.mkdir(parents=True)
+        profile.write_text('{"useG1Credits":false}')
+    sample = observe_quota(str(tmp_path / "nonexistent-agy"), tmp_path)
+    assert sample["status"] == "unknown"
+    assert sample["reason"] == reason
