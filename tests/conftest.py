@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -165,20 +164,17 @@ class OwnedSubprocess:
         return self._guard is not None and self._guard.poll() is None
 
     def crash_child_only(self) -> None:
-        pid = self.pid
-        os.kill(pid, signal.SIGKILL)
+        if self._owner_fd is None:
+            raise RuntimeError("Owned subprocess owner pipe is closed")
+        with suppress(BrokenPipeError):
+            os.write(self._owner_fd, b"K")
         self._wait_for_state("child_exited", timeout=10)
 
     def stop(self, *, force: bool = False) -> None:
-        if force and self._guard is not None:
-            try:
-                state = self._wait_for_state("running", "child_exited", "owner_closed")
-            except RuntimeError:
-                state = self.state()
-            if state is not None and isinstance(state.get("pid"), int):
-                with suppress(ProcessLookupError):
-                    os.killpg(int(state["pid"]), signal.SIGKILL)
         if self._owner_fd is not None:
+            if force:
+                with suppress(BrokenPipeError):
+                    os.write(self._owner_fd, b"F")
             os.close(self._owner_fd)
             self._owner_fd = None
         if self._guard is None:
@@ -186,12 +182,6 @@ class OwnedSubprocess:
         try:
             self._guard.wait(timeout=15)
         except subprocess.TimeoutExpired as exc:
-            state = self.state()
-            if state is not None and isinstance(state.get("pid"), int):
-                with suppress(ProcessLookupError):
-                    os.killpg(int(state["pid"]), signal.SIGKILL)
-            self._guard.kill()
-            self._guard.wait(timeout=5)
             raise RuntimeError("Subprocess owner guard failed to stop after owner pipe closed") from exc
         self._guard = None
 

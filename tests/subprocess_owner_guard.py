@@ -18,18 +18,20 @@ def _write_state(path: Path, value: dict[str, object]) -> None:
     temporary.replace(path)
 
 
-def _parent_closed(fd: int) -> bool:
+def _read_parent_command(fd: int) -> bytes | None:
     readable, _, _ = select.select([fd], [], [], 0)
     if not readable:
-        return False
-    return os.read(fd, 1) == b""
+        return None
+    return os.read(fd, 1)
 
 
-def _observe_exit(pid: int) -> int | None:
+def _observe_exit(process: subprocess.Popen[bytes]) -> int | None:
     """Observe without reaping so the process-group id cannot be reused before cleanup."""
+    if process.returncode is not None:
+        return process.returncode
     if not hasattr(os, "waitid"):
         return None
-    info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     if info is None or info.si_pid == 0:
         return None
     if info.si_code == os.CLD_EXITED:
@@ -37,14 +39,36 @@ def _observe_exit(pid: int) -> int | None:
     return -info.si_status
 
 
-def _stop_group(process: subprocess.Popen[bytes]) -> int:
+def _owns_process_group(process: subprocess.Popen[bytes]) -> bool:
+    """Prove the unreaped session leader still owns the group before signaling it."""
+    if process.returncode is not None:
+        return False
+    try:
+        return os.getpgid(process.pid) == process.pid and os.getsid(process.pid) == process.pid
+    except ProcessLookupError:
+        return False
+
+
+def _signal_group(process: subprocess.Popen[bytes], sig: int) -> None:
+    if _owns_process_group(process):
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, sig)
+
+
+def _kill_leader(process: subprocess.Popen[bytes]) -> None:
+    """Kill only the guard's direct child for supervisor crash-recovery tests."""
     with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
+        process.kill()
+
+
+def _stop_group(process: subprocess.Popen[bytes], *, force: bool = False) -> int:
+    _signal_group(process, signal.SIGKILL if force else signal.SIGTERM)
+    if force:
+        return process.wait(timeout=5)
     try:
         return process.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
+        _signal_group(process, signal.SIGKILL)
         return process.wait(timeout=5)
 
 
@@ -55,35 +79,48 @@ def main() -> int:
     child: subprocess.Popen[bytes] | None = None
     try:
         # The owner may die after starting this guard but before this process spawns its target.
-        if _parent_closed(owner_fd):
+        command = _read_parent_command(owner_fd)
+        if command == b"":
             _write_state(state_path, {"state": "owner_closed_before_start"})
             return 0
 
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
         _write_state(state_path, {"state": "running", "pid": child.pid})
+        force = command == b"F"
+        if command == b"K":
+            _kill_leader(child)
         exit_status: int | None = None
         while True:
-            observed = _observe_exit(child.pid)
+            observed = _observe_exit(child)
             if observed is not None and observed != exit_status:
                 exit_status = observed
                 _write_state(
                     state_path,
                     {"state": "child_exited", "pid": child.pid, "returncode": exit_status},
                 )
-            readable, _, _ = select.select([owner_fd], [], [], 0.05)
-            if readable and os.read(owner_fd, 1) == b"":
+            command = _read_parent_command(owner_fd)
+            if command == b"K":
+                _kill_leader(child)
+            elif command == b"F":
+                force = True
+                break
+            elif command == b"":
                 break
 
-        returncode = _stop_group(child)
+        child_pid = child.pid
+        returncode = _stop_group(child, force=force)
+        child = None
         _write_state(
             state_path,
-            {"state": "owner_closed", "pid": child.pid, "returncode": returncode},
+            {"state": "owner_closed", "pid": child_pid, "returncode": returncode},
         )
         return 0
     except BaseException as exc:  # noqa: BLE001 - the guard must clean up even on an unexpected setup error.
         if child is not None:
+            owned_child = child
+            child = None
             with suppress(OSError, subprocess.TimeoutExpired):
-                _stop_group(child)
+                _stop_group(owned_child)
         with suppress(OSError):
             _write_state(state_path, {"state": "guard_error", "error_type": type(exc).__name__})
         return 2

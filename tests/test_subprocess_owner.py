@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
+import subprocess_owner_guard as owner_guard
 from conftest import OwnedSubprocess
 
 
@@ -88,6 +91,91 @@ def test_owner_pipe_close_stops_child_and_preserves_normal_cleanup(tmp_path: Pat
         assert stopped.exists()
     finally:
         owner.stop()
+
+
+def test_force_stop_is_sent_to_guard_without_parent_group_signal(tmp_path: Path, monkeypatch) -> None:
+    owner = OwnedSubprocess(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        state_path=tmp_path / "guard-state.json",
+        log_path=tmp_path / "child.log",
+    )
+    owner.start()
+    wait_for_state(owner.state_path, "running")
+    parent_group_signals: list[tuple[int, int]] = []
+
+    def record_parent_group_signal(pgid: int, sig: int) -> None:
+        parent_group_signals.append((pgid, sig))
+
+    monkeypatch.setattr(os, "killpg", record_parent_group_signal)
+    owner.stop(force=True)
+
+    assert parent_group_signals == []
+    state = wait_for_state(owner.state_path, "owner_closed")
+    assert state["returncode"] == -signal.SIGKILL
+
+
+def test_reaped_guard_child_is_not_treated_as_owned_group(tmp_path: Path, monkeypatch) -> None:
+    child = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    child.wait(timeout=5)
+    group_signals: list[tuple[int, int]] = []
+
+    def record_group_signal(pgid: int, sig: int) -> None:
+        group_signals.append((pgid, sig))
+
+    monkeypatch.setattr(owner_guard.os, "killpg", record_group_signal)
+    owner_guard._signal_group(child, signal.SIGTERM)
+
+    assert group_signals == []
+
+
+def test_final_state_write_error_does_not_resignal_reaped_child(tmp_path: Path, monkeypatch) -> None:
+    read_fd, write_fd = os.pipe()
+    state_path = tmp_path / "guard-state.json"
+    original_write_state = owner_guard._write_state
+    original_stop_group = owner_guard._stop_group
+    stopped_pids: list[int] = []
+
+    def record_stop_group(child: subprocess.Popen[bytes], *, force: bool = False) -> int:
+        stopped_pids.append(child.pid)
+        return original_stop_group(child, force=force)
+
+    def fail_final_state(path: Path, value: dict[str, object]) -> None:
+        if value.get("state") == "owner_closed":
+            raise OSError("synthetic final-state write failure")
+        original_write_state(path, value)
+
+    monkeypatch.setattr(owner_guard, "_stop_group", record_stop_group)
+    monkeypatch.setattr(owner_guard, "_write_state", fail_final_state)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "subprocess_owner_guard.py",
+            str(read_fd),
+            str(state_path),
+            "--",
+            sys.executable,
+            "-c",
+            "import time; time.sleep(120)",
+        ],
+    )
+    result: list[int] = []
+    guard_thread = threading.Thread(target=lambda: result.append(owner_guard.main()))
+    guard_thread.start()
+    try:
+        wait_for_state(state_path, "running")
+        os.close(write_fd)
+        write_fd = -1
+        guard_thread.join(timeout=5)
+        assert not guard_thread.is_alive()
+        assert result == [2]
+        assert len(stopped_pids) == 1
+        assert wait_for_state(state_path, "guard_error")["error_type"] == "OSError"
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        if guard_thread.is_alive():
+            guard_thread.join(timeout=15)
 
 
 def test_owner_closed_before_guard_starts_does_not_spawn_child(tmp_path: Path) -> None:
