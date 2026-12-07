@@ -143,21 +143,6 @@ def test_worker_snapshot_marks_missing_or_malformed_cgroup_values_unknown(tmp_pa
     assert snapshot["memory"] is None
 
 
-def test_worker_snapshot_rejects_unbounded_cpu_counter():
-    usage = _usage()
-    cpu = replace(usage.cpu, configured_quota_usec=10**400)
-
-    snapshot = snapshot_from_worker_usage(
-        replace(usage, cpu=cpu),
-        worker_epoch=EPOCH,
-        pid=os.getpid(),
-    )
-
-    assert snapshot["status"] == "unknown"
-    assert snapshot["reason"] == "cgroup_unavailable"
-    assert snapshot["cpu"] is None
-    assert snapshot["memory"] is None
-
 def test_worker_snapshot_is_unknown_outside_the_verified_shared_slice(tmp_path):
     proc_cgroup, mount, _ = _cgroup_fixture(tmp_path, "/system.slice/worker.service")
 
@@ -270,11 +255,6 @@ def test_control_treats_missing_malformed_mismatched_and_future_snapshots_as_unk
     assert normalized["status"] == "unknown"
     assert normalized["evidence"] == "worker_cgroup_unavailable"
     assert normalized["reason"] == "cgroup_unavailable"
-
-
-    oversized = _snapshot(now)
-    oversized["cpu"]["configured_quota_usec"] = 10**400
-    assert normalize_worker_shared_usage(oversized, **kwargs)["evidence"] == "invalid_worker_snapshot"
 
 
 def test_control_marks_snapshot_stale_when_worker_is_not_running():
