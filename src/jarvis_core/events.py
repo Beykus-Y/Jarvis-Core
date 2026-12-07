@@ -434,6 +434,9 @@ class EventService:
         self._wake = asyncio.Event()
         self._worker: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
+        self._last_iteration_started_at: str | None = None
+        self._last_iteration_finished_at: str | None = None
+        self._last_iteration_error_at: str | None = None
 
     # ------------------------------------------------------------------ catalog
 
@@ -451,12 +454,25 @@ class EventService:
 
         from .delivery_diagnostics import terminal_delivery_report
 
-        return terminal_delivery_report(
+        report = terminal_delivery_report(
             self.db,
             task_id=task_id,
             run_id=run_id,
             principal=principal or self.principal,
         )
+        if report["deliveries"]:
+            worker_state = "not_running"
+            if self._worker is not None:
+                worker_state = "exited" if self._worker.done() else "running"
+            report["dispatcher"] = {
+                "scope": "serving_process",
+                "state": worker_state,
+                "last_iteration_started_at": self._last_iteration_started_at,
+                "last_iteration_finished_at": self._last_iteration_finished_at,
+                "last_error_at": self._last_iteration_error_at,
+                "last_error": "dispatch_iteration_failed" if self._last_iteration_error_at is not None else None,
+            }
+        return report
 
     # -------------------------------------------------------------- subscriptions
 
@@ -786,6 +802,9 @@ class EventService:
                 (isoformat(now),),
             )
         self._stopping.clear()
+        self._last_iteration_started_at = None
+        self._last_iteration_finished_at = None
+        self._last_iteration_error_at = None
         self._worker = asyncio.create_task(self._worker_loop(), name="jarvis-event-delivery")
 
     async def stop_worker(self) -> None:
@@ -799,13 +818,16 @@ class EventService:
 
     async def _worker_loop(self) -> None:
         while not self._stopping.is_set():
+            self._last_iteration_started_at = isoformat(utcnow())
             try:
                 processed = await self.dispatch_once()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - transient outbox/database failures must not kill delivery
+                self._last_iteration_error_at = isoformat(utcnow())
                 logger.exception("Event delivery iteration failed; the worker will retry")
                 processed = False
+            self._last_iteration_finished_at = isoformat(utcnow())
             if processed:
                 continue
             with suppress(asyncio.TimeoutError):

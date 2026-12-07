@@ -147,6 +147,8 @@ async def test_report_filters_by_task_id_and_shows_missing_delivery(server):
         receiver.close()
 
     assert report_a["status"] == "sent"
+    assert report_a["dispatcher"]["scope"] == "serving_process"
+    assert report_a["dispatcher"]["state"] == "running"
     assert report_a["event_found"] is True
     assert report_a["event"]["name"] == "task.completed"
     assert report_a["event"]["event_id"].startswith("evt_")
@@ -167,6 +169,7 @@ async def test_report_filters_by_task_id_and_shows_missing_delivery(server):
     assert report_b["event"]["event_id"] != report_a["event"]["event_id"]
     assert report_b["status"] == "not-subscribed"
     assert report_b["deliveries"] == []
+    assert "dispatcher" not in report_b
 
 
 @pytest.mark.asyncio
@@ -435,3 +438,93 @@ async def test_report_does_not_emit_duplicate_event(server, callback_receiver: C
     assert first["deliveries"][0]["status"] == "sent"
     assert second["deliveries"][0]["status"] == "sent"
     assert len(callback_receiver.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_report_distinguishes_unclaimed_in_flight_and_retry(settings, monkeypatch):
+    database, service = _open_event_service(settings)
+    task_id = "task_diagnostics_dispatcher"
+    try:
+        await service.subscribe(
+            name="task.completed",
+            arguments={},
+            callback_url="http://127.0.0.1/own-hook",
+            secret=TEST_SECRET,
+            ttl_ms=60_000,
+            principal="alice",
+        )
+        service.emit_event("task.completed", {"task_id": task_id})
+        pending = service.terminal_delivery_report(task_id=task_id, principal="alice")
+        assert pending["dispatcher"]["state"] == "not_running"
+        assert "dispatcher" not in service.terminal_delivery_report(task_id=task_id, principal="bob")
+        assert pending["deliveries"][0]["pending_phase"] == "awaiting_dispatch"
+        assert pending["deliveries"][0]["last_attempt_at"] is None
+
+        claimed = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold_delivery(delivery):
+            claimed.set()
+            await release.wait()
+            service._retry_delivery(delivery, utcnow(), "http_503")
+
+        monkeypatch.setattr(service, "_deliver", hold_delivery)
+        await service.start_worker()
+        await asyncio.wait_for(claimed.wait(), timeout=2)
+        in_flight = service.terminal_delivery_report(task_id=task_id, principal="alice")
+        dispatcher = in_flight["dispatcher"]
+        assert dispatcher["scope"] == "serving_process"
+        assert dispatcher["state"] == "running"
+        assert dispatcher["last_iteration_started_at"]
+        assert dispatcher["last_iteration_finished_at"] is None
+        row = in_flight["deliveries"][0]
+        assert row["pending_phase"] == "in_flight"
+        assert row["last_attempt_at"] == row["delivery_state_updated_at"]
+
+        release.set()
+        await asyncio.sleep(0)
+        await service.stop_worker()
+        retry = service.terminal_delivery_report(task_id=task_id, principal="alice")
+        assert retry["dispatcher"]["state"] == "not_running"
+        assert retry["dispatcher"]["last_iteration_finished_at"]
+        assert retry["deliveries"][0]["pending_phase"] == "retry_scheduled"
+        assert retry["deliveries"][0]["reason"] == "http_503"
+        assert retry["deliveries"][0]["last_attempt_at"] is None
+    finally:
+        await service.stop_worker()
+        database.close()
+
+
+@pytest.mark.asyncio
+async def test_report_exposes_only_fixed_dispatch_error_code(settings, monkeypatch):
+    database, service = _open_event_service(settings)
+    task_id = "task_diagnostics_dispatch_error"
+    try:
+        await service.subscribe(
+            name="task.completed",
+            arguments={},
+            callback_url="http://127.0.0.1/own-hook",
+            secret=TEST_SECRET,
+            ttl_ms=60_000,
+            principal="alice",
+        )
+        service.emit_event("task.completed", {"task_id": task_id})
+        failed = asyncio.Event()
+
+        async def dispatch_error():
+            failed.set()
+            raise RuntimeError("https://private.example/path?secret=token")
+
+        monkeypatch.setattr(service, "dispatch_once", dispatch_error)
+        await service.start_worker()
+        await asyncio.wait_for(failed.wait(), timeout=2)
+        report = service.terminal_delivery_report(task_id=task_id, principal="alice")
+        assert report["dispatcher"]["state"] == "running"
+        assert report["dispatcher"]["last_error_at"]
+        assert report["dispatcher"]["last_error"] == "dispatch_iteration_failed"
+        assert "private.example" not in json.dumps(report)
+        assert report["deliveries"][0]["reason"] is None
+        assert report["deliveries"][0]["attempts"] == 0
+    finally:
+        await service.stop_worker()
+        database.close()

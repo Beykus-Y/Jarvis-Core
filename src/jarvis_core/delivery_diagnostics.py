@@ -12,6 +12,7 @@ import sqlite3
 from typing import Any
 
 from .db import Database
+from .timeutil import isoformat, utcnow
 
 TERMINAL_EVENT_NAMES = (
     "task.completed",
@@ -133,20 +134,31 @@ def _own_deliveries(db: Database, event_id: str, principal: str) -> list[dict[st
         (event_id, principal),
     )
     deliveries: list[dict[str, Any]] = []
+    now = isoformat(utcnow())
     for row in rows:
         status = _delivery_status(row["status"])
         attempts = int(row["attempts"])
         reason = _safe_reason(row["last_error"])
         if status == "abandoned" and reason is None and row["status"] == "cancelled":
             reason = "subscription_cancelled"
+        pending_phase = None
+        if row["status"] == "delivering":
+            pending_phase = "in_flight"
+        elif row["status"] == "pending":
+            due = row["next_attempt_at"] <= now
+            if attempts == 0:
+                pending_phase = "awaiting_dispatch" if due else "scheduled"
+            else:
+                pending_phase = "retry_due" if due else "retry_scheduled"
         deliveries.append(
             {
                 "subscription_id": row["subscription_id"],
                 "status": status,
                 "attempts": attempts,
-                # The schema has no attempt timestamp; updated_at is rewritten by
-                # retries, cancellation, recovery, and expiry transitions.
-                "last_attempt_at": None,
+                "pending_phase": pending_phase,
+                # The current delivering state sets updated_at at the claim.
+                # Other transitions overwrite it, so do not infer a past claim.
+                "last_attempt_at": row["updated_at"] if pending_phase == "in_flight" else None,
                 "delivery_state_updated_at": row["updated_at"],
                 "next_attempt_at": row["next_attempt_at"] if status == "pending" else None,
                 "delivered_at": row["delivered_at"] if status == "sent" else None,
