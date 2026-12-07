@@ -115,3 +115,37 @@ def test_replacing_prepared_path_with_symlink_does_not_authorize_target(prepared
     with pytest.raises(WorktreeError, match="not a real directory"):
         manager.prepare(**args, retry_worktree=str(path))
     assert path.is_symlink() and (moved / "tracked").read_text(encoding="utf-8") == "initial"
+
+
+@pytest.mark.parametrize(
+    ("command", "failure", "category"),
+    [
+        ("worktree", "timeout", "git_registration_timeout"),
+        ("status", "timeout", "git_status_timeout"),
+        ("status", "permission", "git_status_permission_denied (exit 128)"),
+    ],
+)
+def test_retry_git_failure_identifies_stage_without_disclosing_diagnostics(
+    prepared, monkeypatch, command, failure, category
+):
+    manager, args, path = prepared
+    manager.prepare(**args)
+    real_run = subprocess.run
+    private_path = "/fixture/private/repository"
+
+    def fail_check(argv, *args, **kwargs):
+        if command in argv:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout=30, stderr=private_path)
+            raise subprocess.CalledProcessError(128, argv, stderr=f"fatal: Permission denied: {private_path}".encode())
+        return real_run(argv, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(subprocess, "run", fail_check)
+        with pytest.raises(WorktreeError) as exc:
+            manager.prepare(**args, retry_worktree=str(path))
+        assert str(exc.value) == f"could not validate the prepared worktree: {category}"
+        assert private_path not in str(exc.value)
+    # Rejection does not change, recreate, or dirty the same clean checkout.
+    assert _git(path, "status", "--porcelain") == ""
+    assert manager.prepare(**args, retry_worktree=str(path))[0] == path
