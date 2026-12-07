@@ -90,7 +90,7 @@ async def test_worker_report_is_visible_from_preflight_and_limits(settings, tmp_
     worker_root = tmp_path / "worker"
     worker_root.mkdir()
     identity = {
-        "worker_epoch": "epoch-example",
+        "worker_epoch": "epoch_" + "x" * 43,
         "pid": os.getpid(),
         "heartbeat_at": utcnow().isoformat(),
         "max_concurrency": settings.agent_max_concurrency,
