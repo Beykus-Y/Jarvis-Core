@@ -27,7 +27,7 @@ RAW = {
 }
 
 
-def test_three_windows_keep_raw_percent_and_explicit_unknown_semantics():
+def test_three_go_windows_keep_raw_and_report_verified_used_and_remaining():
     snapshot = snapshot_from_limits(
         RAW,
         provider="opencode-go",
@@ -39,11 +39,16 @@ def test_three_windows_keep_raw_percent_and_explicit_unknown_semantics():
     assert snapshot["scope"] == "workspace"
     assert set(snapshot["windows"]) == {"rolling_5h", "weekly", "monthly"}
     assert snapshot["windows"]["rolling_5h"]["percent"] == 10
-    assert snapshot["windows"]["rolling_5h"]["percent_semantics"] == "unknown"
+    assert snapshot["windows"]["rolling_5h"]["percent_semantics"] == "used"
+    assert snapshot["windows"]["rolling_5h"]["used_percent"] == 10
+    assert snapshot["windows"]["rolling_5h"]["remaining_percent"] == 90
+    assert snapshot["windows"]["rolling_5h"]["measured_at"] == "2026-12-04T12:00:00.000Z"
     assert snapshot["windows"]["rolling_5h"]["limited"] is False
     assert snapshot["windows"]["rolling_5h"]["resets_at"] == "2026-12-04T15:36:54.000Z"
     assert snapshot["windows"]["weekly"]["percent"] == 25.5
     assert snapshot["windows"]["weekly"]["limited"] is True
+    assert snapshot["windows"]["weekly"]["remaining_percent"] == 74.5
+    assert snapshot["windows"]["monthly"]["remaining_percent"] == 100
     assert snapshot["windows"]["monthly"]["percent"] == 0
     assert snapshot["attribution"] == {
         "scope": "workspace",
@@ -66,6 +71,9 @@ def test_missing_windows_are_null_and_unknown_not_zero():
     for window in snapshot["windows"].values():
         assert window["status"] == "unknown"
         assert window["percent"] is None
+        assert window["used_percent"] is None
+        assert window["remaining_percent"] is None
+        assert window["measured_at"] is None
         assert window["limited"] is None
         assert window["resets_at"] is None
 
@@ -273,3 +281,44 @@ def test_reset_or_drop_marks_delta_non_attributable():
     assert "window_reset_or_unknown" in attribution["reasons"]
     assert "local_task_overlap" in attribution["reasons"]
     assert attribution["personal"] is False
+
+
+def test_only_verified_go_envelopes_get_normalized_percent_and_bounds_fail_soft():
+    meter = {"percent": 100, "status": "rate-limited", "resetsAt": RESET_MS}
+    common = {"provider": "opencode-go", "subscription": "OpenCode Go", "measured_at": None}
+    direct = snapshot_from_limits({"usage": {"rolling": meter}}, **common)["windows"]["rolling_5h"]
+    assert direct["used_percent"] == 100
+    assert direct["remaining_percent"] == 0
+    assert direct["limited"] is True
+    assert direct["measured_at"] is None
+
+    legacy = snapshot_from_limits({"rolling": meter}, **common)["windows"]["rolling_5h"]
+    assert legacy["percent"] == 100
+    assert legacy["percent_semantics"] == "unknown"
+    assert legacy["used_percent"] is None and legacy["remaining_percent"] is None
+
+    for raw_percent in (-1, 101, 10**400, True, float("nan")):
+        invalid = snapshot_from_limits({"go": {"rolling": {"percent": raw_percent, "resetsAt": 10**400}}}, **common)[
+            "windows"
+        ]["rolling_5h"]
+        assert invalid["used_percent"] is None and invalid["remaining_percent"] is None
+        assert invalid["resets_at"] is None
+
+
+def test_normalized_snapshot_recalculates_derived_fields_and_unknown_drop_is_not_reset():
+    common = {"provider": "opencode-go", "subscription": "OpenCode Go"}
+    old = {"status": "observed", "percent": 30, "percent_semantics": "unknown", "remaining_percent": 100}
+    new = {**old, "percent": 20}
+    before = normalize_snapshot({"windows": {"rolling_5h": old}}, **common)
+    after = normalize_snapshot({"windows": {"rolling_5h": new}}, **common)
+    assert before["windows"]["rolling_5h"]["remaining_percent"] is None
+    assert window_reset_detected(before, after) is False
+
+    verified = {**old, "percent_semantics": "remaining", "used_percent": 99, "measured_at": "2020-01-01T00:00:00Z"}
+    snapshot = normalize_snapshot(
+        {"windows": {"rolling_5h": verified}, "measured_at": "2026-12-04T12:00:00Z"}, **common
+    )
+    rolling = snapshot["windows"]["rolling_5h"]
+    assert rolling["remaining_percent"] == 30
+    assert rolling["used_percent"] == 70
+    assert rolling["measured_at"] == "2026-12-04T12:00:00.000Z"
