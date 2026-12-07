@@ -218,6 +218,7 @@ _AGENT_PROPERTIES = {
         "properties": {
             "worktree": {"enum": ["changes_present", "no_changes", "unknown"]},
             "response_present": {"type": "boolean"},
+            "patch": {"enum": ["observed", "none", "unknown"]},
             "diagnostic": {
                 "enum": [
                     None,

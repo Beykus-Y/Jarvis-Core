@@ -230,13 +230,23 @@ def test_workspace_policy_accepts_only_existing_exact_owner_trust(tmp_path):
         assert settings.read_bytes() == before
 
 
-def test_usage_never_turns_a_disabled_slash_command_into_model_prompt(tmp_path):
+def test_usage_uses_only_model_free_subcommand_with_disabled_slash_prompts(tmp_path):
+    import sys
+
     from jarvis_core.agents.antigravity import observe_quota
 
     settings = tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
     settings.parent.mkdir(parents=True)
     settings.write_text('{"useG1Credits":false,"disableSlashCommands":true}', encoding="utf-8")
-    assert observe_quota("/must-not-execute", tmp_path)["reason"] == "slash_commands_disabled"
+    fake = tmp_path / "fake-agy"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert sys.argv[1:] == ['usage', '--output-format', 'text']\n"
+        "print('arbitrary format must remain unknown')\n"
+    )
+    fake.chmod(0o755)
+    assert observe_quota(str(fake), tmp_path)["reason"] == "unrecognized_output"
 
 
 def test_model_response_must_not_be_reclassified_as_permission_error(tmp_path):

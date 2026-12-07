@@ -85,10 +85,12 @@ def parse_antigravity_quota(stdout: str, *, returncode: int, measured_at: dateti
         return _unknown(observed_at, "unrecognized_output")
 
     lines = stdout.strip(" \t\r\n").split("\n", maxsplit=5)
-    if len(lines) != 5 or lines[0].strip(" \t\r") != "Quota:":
+    if lines and lines[0].strip(" \t\r") == "Quota:":
+        lines = lines[1:]
+    if len(lines) != 4:
         return _unknown(observed_at, "unrecognized_output")
     groups: dict[QuotaGroup, dict[QuotaWindow, AntigravityQuotaWindow]] = {}
-    for line in lines[1:]:
+    for line in lines:
         match = _ROW.fullmatch(line.strip(" \t\r"))
         if match is None:
             return _unknown(observed_at, "unrecognized_output")

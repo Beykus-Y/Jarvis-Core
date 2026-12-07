@@ -26,11 +26,10 @@ class WorktreeSnapshot:
     tree: bytes
     dirty: bool
     commit: bytes
+    tracked_dirty: bool
 
 
-def _git(
-    workdir: Path, view: Path, args: list[str], *, capped_bytes: int, deadline: float, output_is_flag=False
-) -> bytes | None:
+def _git(workdir: Path, view: Path, args: list[str], *, capped_bytes: int, deadline: float) -> bytes | None:
     try:
         process = subprocess.Popen(
             [
@@ -80,8 +79,6 @@ def _git(
                                 if process.wait(timeout=max(0.0, deadline - time.monotonic())) == 0
                                 else None
                             )
-                        if output_is_flag:
-                            return b"1"
                         data.extend(chunk)
                 return None
             finally:
@@ -120,7 +117,7 @@ def _repo_metadata(workdir: Path) -> tuple[tuple[object, ...], Path, Path] | Non
 
 def _snapshot_in_view(
     workdir: Path, view: Path, admin: Path, common: Path, *, deadline: float
-) -> tuple[bytes, bool, bytes] | None:
+) -> tuple[bytes, bool, bytes, bool] | None:
     # Use an independent, config-free Git directory, not the worktree's
     # discovery/config: repo filters, hooks, fsmonitor, helpers and includes
     # cannot run. Unsupported metadata and index formats fail closed.
@@ -147,11 +144,23 @@ def _snapshot_in_view(
         workdir,
         view,
         ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=all"],
-        capped_bytes=1,
+        capped_bytes=128 * 1024,
         deadline=deadline,
-        output_is_flag=True,
     )
-    return (tree.strip(), bool(dirty), commit.strip()) if dirty is not None else None
+    if dirty is None:
+        return None
+    tracked = (
+        _git(
+            workdir,
+            view,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all"],
+            capped_bytes=128 * 1024,
+            deadline=deadline,
+        )
+        if dirty
+        else b""
+    )
+    return (tree.strip(), bool(dirty), commit.strip(), bool(tracked)) if tracked is not None else None
 
 
 def snapshot(
@@ -175,7 +184,9 @@ def snapshot(
 def delivery_evidence(
     before: WorktreeSnapshot | None, after: WorktreeSnapshot | None, *, response_present: bool
 ) -> dict[str, Any]:
-    state = "unknown"
+    state = patch = "unknown"
     if before is not None and after is not None and not before.dirty:
-        state = "changes_present" if before.tree != after.tree or after.dirty else "no_changes"
-    return {"worktree": state, "response_present": response_present}
+        tree_changed = before.tree != after.tree
+        state = "changes_present" if tree_changed or after.dirty else "no_changes"
+        patch = "observed" if tree_changed or after.tracked_dirty else "none"
+    return {"worktree": state, "patch": patch, "response_present": response_present}

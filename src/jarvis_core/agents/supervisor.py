@@ -1254,6 +1254,8 @@ class AgentSupervisor:
                 launch = antigravity.build_launch(self.settings.antigravity_binary, task, workdir)
             else:
                 launch = self.adapter.build_launch(task=task, workdir=workdir, tmpdir=task_dir / "tmp")
+            if task["executor"] == antigravity.EXECUTOR:
+                task = {**task, "expected_result": self._stored_metrics(task).get("expected_result", "auto")}
             spec = build_spec(
                 task=task,
                 argv=launch.argv,
@@ -1470,6 +1472,12 @@ class AgentSupervisor:
         limits_before = status.get("limits_before")
         limits_after = status.get("limits_after")
         stored_metrics = self._stored_metrics(self.repository.get(task_id))
+        stop_reason = status.get("stop_reason") or state
+        outcome = antigravity.normalize_outcome(status.get("provider_outcome"))
+        if task["executor"] == antigravity.EXECUTOR and state == "completed":
+            failure = antigravity.expected_result_failure(stored_metrics.get("expected_result", "auto"), outcome)
+            if failure:
+                state, stop_reason = "failed", failure
         quota_before_value = status.get("quota_before") or stored_metrics.get("quota_before")
         if quota_before_value is None and isinstance(limits_before, dict):
             quota_before_value = snapshot_from_limits(
@@ -1525,7 +1533,7 @@ class AgentSupervisor:
             "usage": usage,
             "resource_usage": resources,
             "exit_code": status.get("exit_code"),
-            "stop_reason": status.get("stop_reason") or state,
+            "stop_reason": stop_reason,
             "provider_stop_reason": status.get("provider_stop_reason"),
             "limits_before": limits_before,
             "limits_after": limits_after,
@@ -1540,10 +1548,9 @@ class AgentSupervisor:
             metrics["provider_quota"] = (
                 status.get("provider_quota") or stored_metrics.get("provider_quota") or {"before": None, "after": None}
             )
-            outcome = antigravity.normalize_outcome(status.get("provider_outcome"))
             if outcome is not None:
                 metrics["provider_outcome"] = outcome
-        summary = status.get("summary") or status.get("error") or status.get("stop_reason") or state
+        summary = status.get("summary") or status.get("error") or stop_reason
         session_export = status.get("session_export_path")
         session_export_path = None
         if isinstance(session_export, str) and session_export:
@@ -1560,7 +1567,7 @@ class AgentSupervisor:
             started_at=started_at,
             finished_at=finished_at,
             exit_code=status.get("exit_code"),
-            stop_reason=status.get("stop_reason") or state,
+            stop_reason=stop_reason,
             result_available=bool(summary),
             result_summary=str(summary)[: self.settings.agent_log_tail_bytes],
             metrics=metrics,

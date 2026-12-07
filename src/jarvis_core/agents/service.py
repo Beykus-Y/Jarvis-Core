@@ -635,6 +635,7 @@ class AgentControlService:
         base_ref: str | None = None,
         expected_base_sha: str | None = None,
         remote_branch: str | None = None,
+        expected_result: str = "auto",
     ) -> dict[str, Any]:
         if executor == antigravity.EXECUTOR and self.settings.antigravity_binary:
             if model not in self.settings.antigravity_allowed_models:
@@ -645,6 +646,10 @@ class AgentControlService:
             raise ExecutorUnavailable(f"Unknown or disabled executor: {executor}")
         elif model not in self.settings.opencode_allowed_models:
             raise AgentValidationError("model is not in JARVIS_OPENCODE_ALLOWED_MODELS")
+        if expected_result not in antigravity.EXPECTED_RESULTS or (
+            expected_result != "auto" and executor != antigravity.EXECUTOR
+        ):
+            raise AgentValidationError("expected_result must be auto, or response/worktree_changes for Antigravity")
         if executor == antigravity.EXECUTOR and self.settings.antigravity_pool_size and not expected_base_sha:
             raise AgentValidationError("Antigravity pool requires the explicit full expected_base_sha")
         if not prompt or not prompt.strip():
@@ -686,6 +691,7 @@ class AgentControlService:
             "timeout_seconds": timeout,
             "branch": branch,
             "worktree": worktree,
+            **({"expected_result": expected_result} if expected_result != "auto" else {}),
         }
         legacy_fingerprint = request_fingerprint(request_fields)
         fingerprint = request_fingerprint(
@@ -806,6 +812,7 @@ class AgentControlService:
                 worktree=worktree,
                 base_ref=base_ref,
                 base_sha=base_sha,
+                expected_result=expected_result if expected_result != "auto" else None,
             )
         view = self._view(row)
         view["idempotent"] = not created
@@ -1004,6 +1011,7 @@ class AgentControlService:
             "base_ref": row.get("base_ref"),
             "base_sha": row.get("base_sha"),
             "worktree": row.get("worktree"),
+            **({"expected_result": metrics.get("expected_result", "auto")} if row["executor"] == "antigravity" else {}),
             "status": row["status"],
             "created_at": row["created_at"],
             "started_at": row["started_at"],

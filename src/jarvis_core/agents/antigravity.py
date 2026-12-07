@@ -27,6 +27,7 @@ from .opencode import LaunchSpec, OpenCodeUsage
 from .util import ANSI, child_environment, secure_read_json
 
 EXECUTOR = "antigravity"
+EXPECTED_RESULTS = ("auto", "response", "worktree_changes")
 CATALOG_FILENAME = "antigravity-catalog.json"
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 QUOTA_TIMEOUT = 5.0
@@ -191,15 +192,11 @@ def observe_quota(
 
     if not subscription_profile_ready(home):
         return unavailable("profile_unverified")
-    settings = _settings(home)
-    if settings is None or settings.get("disableSlashCommands", False) is not False:
-        # A disabled slash command is passed to the model as a normal prompt.
-        return unavailable("slash_commands_disabled")
     stdout = b""
     deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen(
-            [binary, "-p", "/usage", "--output-format", "text", "--settings", '{"useG1Credits":false}'],
+            [binary, "usage", "--output-format", "text"],
             cwd=home,
             env={
                 **child_environment(home=str(home), tmpdir=str(tmpdir) if tmpdir is not None else None),
@@ -312,11 +309,30 @@ def normalize_outcome(value: object) -> dict[str, str | bool | None] | None:
     if not isinstance(value, dict):
         return None
     worktree, response, diagnostic = (value.get(name) for name in ("worktree", "response_present", "diagnostic"))
-    return {
+    normalized = {
         "worktree": worktree if worktree in ("changes_present", "no_changes", "unknown") else "unknown",
         "response_present": response if type(response) is bool else False,
         "diagnostic": diagnostic if diagnostic in DIAGNOSTICS else None,
     }
+    if "patch" in value:
+        patch = value["patch"]
+        normalized["patch"] = patch if patch in ("observed", "none", "unknown") else "unknown"
+    return normalized
+
+
+def expected_result_failure(expected: str, outcome: dict | None) -> str | None:
+    evidence = outcome or {}
+    if expected == "worktree_changes" and not (
+        evidence.get("patch") == "observed" and evidence.get("worktree") == "changes_present"
+    ):
+        return (
+            "antigravity_expected_patch_missing"
+            if evidence.get("patch") == "none"
+            else "antigravity_expected_patch_unverified"
+        )
+    if expected == "response" and evidence.get("response_present") is not True:
+        return "antigravity_expected_response_missing"
+    return None
 
 
 # Seen in v1.5.24 task history; output has no reliable generic exit status.

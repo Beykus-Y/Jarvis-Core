@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -97,7 +97,9 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
             "in an isolated git worktree created from base_ref (default HEAD); expected_base_sha "
             "can require an exact commit match. Set remote_branch or use canonical "
             "base_ref=refs/remotes/origin/<branch> to fetch that exact origin branch before the SHA check; "
-            "other explicit base_ref values remain local. Large logs/results are retrieved separately. Write operation."
+            "other explicit base_ref values remain local. For Antigravity, expected_result=worktree_changes requires "
+            "an observable Git patch and response requires a final response. Default auto preserves legacy behavior. "
+            "Large logs/results are retrieved separately. Write operation."
         ),
         annotations=WRITE_SAFE,
         meta=write_meta,
@@ -115,6 +117,7 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
         base_ref: str | None = None,
         expected_base_sha: str | None = None,
         remote_branch: str | None = None,
+        expected_result: Literal["auto", "response", "worktree_changes"] = "auto",
     ) -> dict[str, Any]:
         require_tool_scope(WRITE_SCOPE)
         try:
@@ -132,6 +135,7 @@ def register_agent_tools(mcp: MCPServer, runtime: JarvisRuntime) -> None:
                 base_ref=base_ref,
                 expected_base_sha=expected_base_sha,
                 remote_branch=remote_branch,
+                expected_result=expected_result,
             )
         except (AgentValidationError, AgentTaskConflict, ExecutorUnavailable, ProjectNotAllowed) as exc:
             raise ToolError(str(exc)) from exc

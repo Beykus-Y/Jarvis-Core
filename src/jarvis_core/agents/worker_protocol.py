@@ -164,6 +164,7 @@ def build_spec(
         "subscription": task.get("subscription"),
         "model": task.get("model"),
         "base_sha": task.get("base_sha"),
+        **({"expected_result": task["expected_result"]} if "expected_result" in task else {}),
         "argv": argv,
         "cwd": str(cwd),
         "task_dir": str(task_dir),

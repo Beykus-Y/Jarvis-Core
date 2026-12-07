@@ -24,18 +24,21 @@ def test_evidence_tracks_only_observed_clean_diff_or_commits(tmp_path):
         before, evidence.snapshot(worktree, env, expected=before), response_present=True
     ) == {
         "worktree": "no_changes",
+        "patch": "none",
         "response_present": True,
     }
     (worktree / "artifact.txt").write_text("only test data")
     dirty = evidence.snapshot(worktree, env, expected=before)
     assert dirty is not None and dirty.dirty
     assert evidence.delivery_evidence(before, dirty, response_present=False)["worktree"] == "changes_present"
+    assert evidence.delivery_evidence(before, dirty, response_present=False)["patch"] == "none"
     assert evidence.delivery_evidence(dirty, dirty, response_present=True)["worktree"] == "unknown"
     _git(worktree, "add", "artifact.txt")
     _git(worktree, "commit", "-qm", "deliver")
     after = evidence.snapshot(worktree, env, expected=before)
     assert after is not None and not after.dirty
     assert evidence.delivery_evidence(before, after, response_present=False)["worktree"] == "changes_present"
+    assert evidence.delivery_evidence(before, after, response_present=False)["patch"] == "observed"
 
 
 def test_evidence_will_not_reprobe_replaced_workspace(tmp_path):

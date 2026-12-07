@@ -48,6 +48,7 @@ class AgentRepository:
         worktree: str | None,
         base_ref: str | None = None,
         base_sha: str | None = None,
+        expected_result: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a queued task. Return ``(row, created)``; an identical retry is idempotent."""
 
@@ -63,9 +64,9 @@ class AgentRepository:
                 INSERT INTO agent_tasks(
                     id, run_id, request_hash, project, project_path, executor, provider,
                     model, reasoning, subscription, prompt, timeout_seconds, branch, worktree,
-                    base_ref, base_sha,
+                    base_ref, base_sha, metrics_json,
                     status, created_at, queued_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
                 """,
                 (
                     task_id,
@@ -84,6 +85,7 @@ class AgentRepository:
                     worktree,
                     base_ref,
                     base_sha,
+                    json.dumps({"expected_result": expected_result}) if expected_result is not None else None,
                     now,
                     now,
                 ),
@@ -291,6 +293,13 @@ class AgentRepository:
             if existing["status"] in TERMINAL_STATUSES:
                 # Terminal state is immutable; a late cleanup must not overwrite it.
                 return dict(existing)
+            # Keep the caller's acceptance contract across terminalization.
+            try:
+                metadata = json.loads(existing["metrics_json"] or "{}")
+            except (TypeError, ValueError):
+                metadata = {}
+            if isinstance(metadata, dict) and "expected_result" in metadata:
+                metrics = {**metrics, "expected_result": metadata["expected_result"]}
             conn.execute(
                 """
                 UPDATE agent_tasks SET

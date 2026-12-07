@@ -654,6 +654,7 @@ class AgentWorker:
         session_id: str | None = None
         is_agy = spec.get("executor") == antigravity.EXECUTOR
         is_pooled = is_agy and antigravity.is_pool_path(workdir)
+        expected_result = spec.get("expected_result", "auto")
         exclusive = self.config.antigravity_pool_enabled
         baseline = None
         evidence = None
@@ -691,6 +692,9 @@ class AgentWorker:
             self._write_status(directory, payload)
 
         try:
+            if expected_result not in antigravity.EXPECTED_RESULTS or (not is_agy and expected_result != "auto"):
+                self._write_status(directory, {"state": "failed", "stop_reason": "invalid_expected_result"})
+                return True
             if is_agy and is_pooled != exclusive:
                 self._write_status(directory, {"state": "failed", "stop_reason": "antigravity_pool_mode_mismatch"})
                 return True
@@ -924,6 +928,7 @@ class AgentWorker:
                 evidence = antigravity_evidence.delivery_evidence(
                     baseline, after, response_present=bool(summary.strip())
                 )
+            expectation_failure = antigravity.expected_result_failure(expected_result, evidence)
             if reason in {"cancelled", "worker_shutdown", "timeout", "memory_limit"}:
                 status = {
                     "cancelled": "cancelled",
@@ -946,6 +951,8 @@ class AgentWorker:
             ):
                 status, stop_reason = "failed", "antigravity_result_unverified"
                 summary = ""
+            elif expectation_failure:
+                status, stop_reason = "failed", expectation_failure
             elif evidence and not evidence["response_present"] and evidence["worktree"] != "changes_present":
                 status = "failed"
                 stop_reason = (
