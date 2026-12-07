@@ -304,6 +304,7 @@ class WorktreeManager:
         record = secure_read_json(root, root / f"{task_id}.json", allowed_uids={os.getuid()}, max_bytes=8192)
         if record is None or record != self._record(project_path, path, branch, base_sha, run_id):
             raise WorktreeError("existing worktree is not owned by this run")
+        stage = "registration"
         try:
             registered = subprocess.run(
                 ["git", "-C", str(project_path), "worktree", "list", "--porcelain", "-z"],
@@ -316,6 +317,7 @@ class WorktreeManager:
             expected = {f"worktree {path}", f"HEAD {base_sha}", f"branch refs/heads/{branch}"}
             if not any(set(entry.split("\0")) == expected for entry in registered.strip("\0").split("\0\0")):
                 raise WorktreeError("prepared worktree registration, branch or base commit changed")
+            stage = "status"
             status_env = {
                 **env,
                 "GIT_CONFIG_COUNT": "2",
@@ -342,7 +344,28 @@ class WorktreeManager:
                 timeout=30,
                 check=True,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise WorktreeError("could not validate the prepared worktree") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise WorktreeError(f"could not validate the prepared worktree: git_{stage}_timeout") from exc
+        except subprocess.CalledProcessError as exc:
+            category = _safe_retry_git_failure(exc.stderr)
+            raise WorktreeError(
+                f"could not validate the prepared worktree: git_{stage}_{category} (exit {exc.returncode})"
+            ) from exc
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            raise WorktreeError(f"could not validate the prepared worktree: git_{stage}_unavailable") from exc
         if status.stdout:
             raise WorktreeError("prepared worktree has local modifications")
+
+
+def _safe_retry_git_failure(stderr: str | bytes | None) -> str:
+    """Return only fixed categories; this error is delivered through the task terminal event."""
+    if isinstance(stderr, bytes):
+        stderr = stderr[:4096].decode(errors="replace")
+    diagnostic = (stderr or "")[:4096].lower()
+    if "detected dubious ownership" in diagnostic:
+        return "dubious_ownership"
+    if "permission denied" in diagnostic or "operation not permitted" in diagnostic:
+        return "permission_denied"
+    if "index.lock" in diagnostic and ("file exists" in diagnostic or "another git process" in diagnostic):
+        return "index_locked"
+    return "failed"

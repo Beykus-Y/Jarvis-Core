@@ -989,7 +989,7 @@ async def test_parallel_tasks_complete_without_event_loss(
     deferred = threading.Event()
 
     def defer_once(request):
-        if request["task_id"] == "parallel-first" and not deferred.is_set():
+        if request["task_id"] == "parallel-second" and not deferred.is_set():
             deferred.set()
             return False
         return real_headroom(request)
@@ -1010,8 +1010,8 @@ async def test_parallel_tasks_complete_without_event_loss(
     try:
         project = cfg.resolved_projects_root / "demo"
         base_sha = subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"], text=True).strip()
-        tasks = [
-            runtime.agents.start(
+        def start(task_id):
+            return runtime.agents.start(
                 project="demo",
                 model="opencode/test-model",
                 prompt=task_id,
@@ -1019,13 +1019,15 @@ async def test_parallel_tasks_complete_without_event_loss(
                 expected_base_sha=base_sha,
                 timeout_seconds=10,
             )
-            for task_id in ("parallel-first", "parallel-second")
-        ]
-        first, second = tasks
+
+        first = start("parallel-first")
         await wait_status(runtime.agents, first["task_id"], {"running"}, timeout=10)
+        # The second task returns to the queue before spawn while the first is demonstrably active.
+        # It must re-validate and use its clean worktree without spending another attempt.
+        second = start("parallel-second")
         await wait_status(runtime.agents, second["task_id"], {"running"}, timeout=10)
         assert deferred.is_set()
-        rows = [runtime.agents.repository.get(task["task_id"]) for task in tasks]
+        rows = [runtime.agents.repository.get(task["task_id"]) for task in (first, second)]
         assert all(row["status"] == "running" and row["attempts"] == 1 for row in rows)
         worktrees = [Path(row["workdir"]) for row in rows]
         assert len(set(worktrees)) == 2
