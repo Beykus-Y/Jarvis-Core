@@ -44,6 +44,7 @@ from .util import (
     validate_task_id,
     validate_variant,
 )
+from .worker_process_readiness import SNAPSHOT, process_view
 
 
 class AgentControlService:
@@ -215,7 +216,7 @@ class AgentControlService:
             entry["reset_at"] = None
         projects = self._project_names()
         active = len(self.repository.list_active())
-        worker_runtime = self._worker_runtime_limits()
+        worker_runtime = self._worker_runtime_limits(has_active_tasks=bool(active))
         return {
             "resource_limits": {
                 "cpu_limit": self.settings.agent_cpu_limit,
@@ -259,7 +260,7 @@ class AgentControlService:
             "isolation": self._isolation(),
         }
 
-    def _worker_runtime_limits(self) -> dict[str, Any]:
+    def _worker_runtime_limits(self, *, has_active_tasks: bool = False) -> dict[str, Any]:
         root = self.settings.worker_root
         if root is None:
             return {"status": "not_isolated", "evidence": "unknown", "measured_at": None}
@@ -317,6 +318,13 @@ class AgentControlService:
             "cpu_limit": identity["cpu_limit"],
             "memory_limit_mb": identity["memory_limit_mb"],
             "worker_shared_usage": {"status": "unknown", "measured_at": None},
+            "idle_service_processes": {**process_view(None, None, 0), "reason": "active_task"}
+            if has_active_tasks
+            else process_view(
+                secure_read_json(root, root / SNAPSHOT, allowed_uids=self._artifact_uids, max_bytes=1024),
+                identity,
+                self.settings.worker_heartbeat_stale_seconds,
+            ),
         }
 
     def preflight(self, *, project: str, model: str, executor: str = "opencode") -> dict[str, Any]:
@@ -396,6 +404,9 @@ class AgentControlService:
                     "memory_limit_mb": self.settings.agent_memory_limit_mb,
                 },
                 "observed_control_process": observed_resources,
+                "idle_service_processes": self._worker_runtime_limits(has_active_tasks=bool(active)).get(
+                    "idle_service_processes", process_view(None, None, 0)
+                ),
                 "worker_shared_budget": {"status": "unknown", "measured_at": None},
             },
             "quota": {
