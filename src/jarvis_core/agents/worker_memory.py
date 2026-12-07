@@ -60,10 +60,7 @@ class LaneAdmission:
 def memory_gate_required(max_concurrency: int) -> bool:
     """Keep the legacy one-lane path ungated; require evidence for extra lanes."""
 
-    if (
-        not _valid_integer(max_concurrency, minimum=1)
-        or max_concurrency > MAX_WORKER_LANES
-    ):
+    if not _valid_integer(max_concurrency, minimum=1) or max_concurrency > MAX_WORKER_LANES:
         raise ValueError("worker concurrency must be between 1 and 3")
     return max_concurrency > 1
 
@@ -93,11 +90,7 @@ def _worker_slice_root(
         raise WorkerMemoryUnavailable("worker cgroup path is unavailable") from exc
     if root != mount / expected.lstrip("/") or not root.is_dir():
         raise WorkerMemoryUnavailable("worker slice root is not the exact cgroup directory")
-    if (
-        member != mount / membership.lstrip("/")
-        or not member.is_dir()
-        or not member.is_relative_to(root)
-    ):
+    if member != mount / membership.lstrip("/") or not member.is_dir() or not member.is_relative_to(root):
         raise WorkerMemoryUnavailable("process cgroup is not a verified worker-slice descendant")
     return root
 
@@ -129,15 +122,7 @@ def _read_slice_cpu(root: Path) -> WorkerSliceCpu:
         raise WorkerMemoryUnavailable("cgroup CPU quota evidence is malformed")
     quota_raw, period_raw = parts
     period = _parse_integer(period_raw, minimum=1, message="cgroup CPU period is invalid")
-    quota = (
-        None
-        if quota_raw == "max"
-        else _parse_integer(
-            quota_raw,
-            minimum=1,
-            message="cgroup CPU quota is invalid",
-        )
-    )
+    quota = None if quota_raw == "max" else _parse_integer(quota_raw, minimum=1, message="cgroup CPU quota is invalid")
     stat = _read_event_counters(root / "cpu.stat", required={"usage_usec"})
     return WorkerSliceCpu(
         configured_quota_usec=quota,
@@ -221,14 +206,11 @@ def decide_additional_lanes(
     ):
         return LaneAdmission(False, "invalid_memory_evidence", None, None)
     if pressure_threshold_bytes is not None and (
-        not _valid_integer(pressure_threshold_bytes, minimum=1)
-        or pressure_threshold_bytes > memory.maximum_bytes
+        not _valid_integer(pressure_threshold_bytes, minimum=1) or pressure_threshold_bytes > memory.maximum_bytes
     ):
         return LaneAdmission(False, "invalid_pressure_threshold", None, None)
 
-    projected = (
-        memory.current_bytes + reserved_bytes + reservation_per_lane_bytes * additional_lanes
-    )
+    projected = memory.current_bytes + reserved_bytes + reservation_per_lane_bytes * additional_lanes
     remaining = max(0, memory.maximum_bytes - memory.current_bytes - reserved_bytes)
     if pressure_threshold_bytes is not None and projected > pressure_threshold_bytes:
         return LaneAdmission(False, "pressure_threshold", projected, remaining)
@@ -247,10 +229,7 @@ def memory_event_deltas(
         return None
     if before.oom_kill_events is None or after.oom_kill_events is None:
         return None
-    if (
-        after.oom_events < before.oom_events
-        or after.oom_kill_events < before.oom_kill_events
-    ):
+    if after.oom_events < before.oom_events or after.oom_kill_events < before.oom_kill_events:
         return None
     return {
         "oom": after.oom_events - before.oom_events,
@@ -271,12 +250,7 @@ def _unified_membership(contents: str) -> str:
         raise WorkerMemoryUnavailable("unified cgroup-v2 membership is missing or ambiguous")
     value = entries[0]
     path = PurePosixPath(value)
-    if (
-        not path.is_absolute()
-        or str(path) != value
-        or any(part in {".", ".."} for part in path.parts)
-        or "//" in value
-    ):
+    if not path.is_absolute() or str(path) != value or any(part in {".", ".."} for part in path.parts) or "//" in value:
         raise WorkerMemoryUnavailable("process cgroup membership is malformed")
     return value
 
@@ -295,11 +269,7 @@ def _read_integer(path: Path, *, minimum: int) -> int:
         raw = path.read_text(encoding="ascii").strip()
     except (OSError, UnicodeError) as exc:
         raise WorkerMemoryUnavailable("required cgroup memory evidence is unavailable") from exc
-    return _parse_integer(
-        raw,
-        minimum=minimum,
-        message="cgroup memory evidence is not a finite integer",
-    )
+    return _parse_integer(raw, minimum=minimum, message="cgroup memory evidence is not a finite integer")
 
 
 def _read_event_counters(
