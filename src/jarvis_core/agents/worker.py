@@ -789,10 +789,8 @@ class AgentWorker:
                     },
                 )
                 return True
-            if is_agy and not antigravity.subscription_profile_ready(Path(env["HOME"])):
-                write_status(
-                    {"state": "failed", "stop_reason": "antigravity_profile_unverified", "finished_at": _now()}
-                )
+            if is_agy and (profile_error := antigravity.subscription_profile_error(Path(env["HOME"]))):
+                write_status({"state": "failed", "stop_reason": f"{profile_error}_before_spawn", "finished_at": _now()})
                 return True
             if exclusive and not antigravity_containment.exclusive_cgroup_empty():
                 self._write_status(directory, {"state": "failed", "stop_reason": "worker_containment_unverified"})
@@ -1128,16 +1126,14 @@ class AgentWorker:
 
     def _prepare_antigravity(self, spec: dict[str, Any], env: dict[str, str], workdir: Path) -> str | None:
         binary, home = self.config.antigravity_binary, self.config.antigravity_home
-        if (
-            not binary
-            or not Path(binary).is_absolute()
-            or spec["argv"][0] != binary
-            or home is None
-            or not home.is_absolute()
-            or home.resolve() == Path(self.config.home).resolve()
-            or not antigravity.subscription_profile_ready(home)
-        ):
-            return "antigravity_profile_unverified"
+        if not binary or not Path(binary).is_absolute():
+            return "antigravity_worker_binary_unconfigured"
+        if spec["argv"][0] != binary:
+            return "antigravity_worker_binary_mismatch"
+        if home is None or not home.is_absolute() or home.resolve() == Path(self.config.home).resolve():
+            return "antigravity_worker_home_unverified"
+        if profile_error := antigravity.subscription_profile_error(home):
+            return profile_error
         model = spec.get("model")
         if (
             not isinstance(model, str)

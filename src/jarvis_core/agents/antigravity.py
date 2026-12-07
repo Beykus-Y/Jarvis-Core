@@ -97,29 +97,40 @@ def _settings(home: Path) -> dict[str, Any] | None:
     )
 
 
-def subscription_profile_ready(home: Path) -> bool:
-    """Check only explicit CLI settings, never credential files or cached tokens."""
+def subscription_profile_error(home: Path) -> str | None:
+    """Return a fixed diagnostic without exposing profile data or paths."""
     profile = _settings(home)
-    if (
-        not isinstance(profile, dict)
-        or profile.get("useG1Credits") is not False
-        or not _personal_provider_config(profile)
-    ):
-        return False
+    if profile is None:
+        return "antigravity_profile_cli_settings_unreadable"
+    if profile.get("useG1Credits") is not False:
+        return "antigravity_profile_credits_not_disabled"
+    if not _personal_provider_config(profile):
+        return "antigravity_profile_cli_provider_unverified"
 
     # Google also documents ADC under the shared Antigravity app config.
     shared_path = home / ".gemini" / "config" / "config.json"
     try:
         shared_path.lstat()
     except FileNotFoundError:
-        return True
+        return None
     except OSError:
-        return False
-    shared = secure_read_json(home, shared_path, allowed_uids={getuid()}, max_bytes=64 * 1024)
-    if not isinstance(shared, dict):
-        return False
+        return "antigravity_profile_shared_settings_unreadable"
+    shared = secure_read_json(home, shared_path, allowed_uids={getuid()}, max_bytes=PROFILE_MAX_BYTES)
+    if shared is None:
+        return "antigravity_profile_shared_settings_unreadable"
     settings = shared.get("userSettings", {})
-    return isinstance(settings, dict) and _personal_provider_config(shared) and _personal_provider_config(settings)
+    if (
+        not isinstance(settings, dict)
+        or not _personal_provider_config(shared)
+        or not _personal_provider_config(settings)
+    ):
+        return "antigravity_profile_shared_provider_unverified"
+    return None
+
+
+def subscription_profile_ready(home: Path) -> bool:
+    """Check only explicit CLI settings, never credential files or cached tokens."""
+    return subscription_profile_error(home) is None
 
 
 def workspace_policy_error(home: Path, workdir: Path, *, require_trusted: bool) -> str | None:
