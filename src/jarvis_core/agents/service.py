@@ -379,7 +379,12 @@ class AgentControlService:
             {**process_view(None, None, 0), "reason": "active_task"}
             if has_active_tasks
             else process_view(
-                secure_read_json(root, root / SNAPSHOT, allowed_uids=self._artifact_uids, max_bytes=1024),
+                secure_read_json(
+                    root,
+                    root / SNAPSHOT,
+                    allowed_uids=self._artifact_uids,
+                    max_bytes=1024,
+                ),
                 identity,
                 self.settings.worker_heartbeat_stale_seconds,
             )
