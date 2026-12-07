@@ -303,7 +303,6 @@ def test_control_treats_missing_malformed_mismatched_and_future_snapshots_as_unk
     assert normalized["reason"] == "cgroup_unavailable"
 
 
-
 @pytest.mark.parametrize(
     ("usage", "field", "value"),
     [
