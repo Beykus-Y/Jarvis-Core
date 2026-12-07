@@ -17,6 +17,7 @@ QuotaUnknownReason = Literal[
     "output_limit_exceeded",
     "profile_unverified",
     "spawn_failed",
+    "slash_commands_disabled",
     "timeout",
     "unrecognized_output",
 ]

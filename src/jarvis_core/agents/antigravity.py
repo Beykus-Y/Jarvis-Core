@@ -29,6 +29,8 @@ from .util import ANSI, child_environment, secure_read_json
 EXECUTOR = "antigravity"
 CATALOG_FILENAME = "antigravity-catalog.json"
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
+QUOTA_TIMEOUT = 5.0
+PROFILE_MAX_BYTES = 64 * 1024
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
@@ -37,6 +39,7 @@ class AntigravityUsage(OpenCodeUsage):
     terminal_observed: bool = False
     actual_model: str | None = None
     actual_effort: str | None = None
+    diagnostic: str | None = None
 
 
 def argv_prefix(binary: str, model: str) -> list[str]:
@@ -57,7 +60,13 @@ def argv_prefix(binary: str, model: str) -> list[str]:
 
 def build_launch(binary: str, task: dict[str, Any], workdir: Path) -> LaunchSpec:
     return LaunchSpec(
-        argv=argv_prefix(binary, task["model"]) + ["Task specification:\n\n" + task["prompt"]],
+        argv=argv_prefix(binary, task["model"])
+        + [
+            "Task specification:\n\n"
+            "This is the assigned worktree. Prefer workspace file tools. Use only commands allowed by the "
+            "configured policy; a permission denial is a blocker, not a reason to run the command another way. "
+            "Distinguish changes made from proposed changes and report checks actually run.\n\n" + task["prompt"]
+        ],
         env={},
         cwd=str(workdir),
     )
@@ -74,14 +83,18 @@ def parse_models(output: str) -> list[str]:
     return sorted(models)
 
 
-def subscription_profile_ready(home: Path) -> bool:
-    """Check only explicit CLI settings, never credential files or cached tokens."""
-    profile = secure_read_json(
+def _settings(home: Path) -> dict[str, Any] | None:
+    return secure_read_json(
         home,
         home / ".gemini" / "antigravity-cli" / "settings.json",
         allowed_uids={getuid()},
-        max_bytes=64 * 1024,
+        max_bytes=PROFILE_MAX_BYTES,
     )
+
+
+def subscription_profile_ready(home: Path) -> bool:
+    """Check only explicit CLI settings, never credential files or cached tokens."""
+    profile = _settings(home)
     if (
         not isinstance(profile, dict)
         or profile.get("useG1Credits") is not False
@@ -102,6 +115,33 @@ def subscription_profile_ready(home: Path) -> bool:
         return False
     settings = shared.get("userSettings", {})
     return isinstance(settings, dict) and _personal_provider_config(shared) and _personal_provider_config(settings)
+
+
+def workspace_policy_error(home: Path, workdir: Path, *, require_trusted: bool) -> str | None:
+    """Read the operator's policy; never add trust or edit CLI settings."""
+    settings = _settings(home)
+    if settings is None:
+        return "antigravity_profile_unverified"
+    if (
+        settings.get("toolPermission", "request-review") not in ("request-review", "strict")
+        or settings.get("allowNonWorkspaceAccess", False) is not False
+    ):
+        return "antigravity_policy_unverified"
+    trusted = settings.get("trustedWorkspaces", [])
+    if not isinstance(trusted, list):
+        return "antigravity_policy_unverified"
+    for entry in trusted:
+        if not isinstance(entry, str) or not Path(entry).is_absolute() or any(ch in entry for ch in "*?[]"):
+            return "antigravity_policy_unverified"
+        try:
+            path = Path(entry).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return "antigravity_policy_unverified"
+        if path != workdir and workdir.is_relative_to(path):
+            return "antigravity_policy_unverified"
+    if require_trusted and str(workdir) not in trusted:
+        return "antigravity_workspace_untrusted"
+    return None
 
 
 def _personal_provider_config(settings: dict[str, Any]) -> bool:
@@ -137,7 +177,9 @@ def _probe(binary: str, home: Path, argument: str, timeout: int) -> str | None:
         return None
 
 
-def observe_quota(binary: str, home: Path, *, timeout: float = 3.0) -> AntigravityQuotaSnapshot:
+def observe_quota(
+    binary: str, home: Path, *, tmpdir: Path | None = None, timeout: float = QUOTA_TIMEOUT
+) -> AntigravityQuotaSnapshot:
     """Bound time and memory; report a fresh account-level result, never raw output."""
 
     def unavailable(reason: QuotaUnknownReason) -> AntigravityQuotaSnapshot:
@@ -145,13 +187,20 @@ def observe_quota(binary: str, home: Path, *, timeout: float = 3.0) -> Antigravi
 
     if not subscription_profile_ready(home):
         return unavailable("profile_unverified")
+    settings = _settings(home)
+    if settings is None or settings.get("disableSlashCommands", False) is not False:
+        # A disabled slash command is passed to the model as a normal prompt.
+        return unavailable("slash_commands_disabled")
     stdout = b""
     deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen(
             [binary, "-p", "/usage", "--output-format", "text", "--settings", '{"useG1Credits":false}'],
             cwd=home,
-            env={**child_environment(home=str(home)), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+            env={
+                **child_environment(home=str(home), tmpdir=str(tmpdir) if tmpdir is not None else None),
+                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            },
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -177,7 +226,7 @@ def observe_quota(binary: str, home: Path, *, timeout: float = 3.0) -> Antigravi
                         if not stdout.strip():
                             return unavailable("empty_output")
                         return parse_antigravity_quota(
-                            stdout.decode("ascii", errors="replace"),
+                            ANSI.sub("", stdout.decode("utf-8-sig", errors="replace")),
                             returncode=returncode,
                             measured_at=datetime.now(timezone.utc),
                         )
@@ -228,7 +277,20 @@ def classify_diagnostics(text: str) -> str | None:
         return "antigravity_authentication_required"
     if re.search(r"\b429\b", text) or "resource_exhausted" in text:
         return "antigravity_quota_or_rate_limit"
-    if "permission denied" in text or "requires approval" in text or "permission to execute" in text:
+    if ("workspace" in text or "worktree" in text) and (
+        "untrusted workspace" in text or "workspace is not trusted" in text or "trust this workspace" in text
+    ):
+        return "antigravity_workspace_untrusted"
+    if any(
+        phrase in text
+        for phrase in (
+            "permission denied",
+            "requires approval",
+            "permission to execute",
+            "user denied permission",
+            "permission check failed",
+        )
+    ):
         return "antigravity_permission_denied"
     return None
 
@@ -250,17 +312,31 @@ def parse_output(path: Path, *, summary_limit: int = 64 * 1024) -> AntigravityUs
                 usage.actual_model = f"{EXECUTOR}/{model}"
             if isinstance(effort, str) and effort in EFFORTS:
                 usage.actual_effort = effort
+        elif event_type == "step_update":
+            step = event.get("step_update")
+            if not isinstance(step, dict) or step.get("step_type") != "tool" or step.get("state") != "DONE":
+                continue
+            tool = step.get("tool_info")
+            if isinstance(tool, dict):
+                # Only classify structured tool diagnostics, never the agent's natural-language response.
+                for field in ("error", "output"):
+                    value = tool.get(field)
+                    if isinstance(value, str) and (diagnostic := classify_diagnostics(value[:8192])):
+                        usage.diagnostic = usage.diagnostic or diagnostic
         elif event_type == "result" and isinstance((result := event.get("result")), dict):
             end = result.get("status")
             usage.terminal_observed = isinstance(end, str) and bool(end)
             usage.provider_stop_reason = end if end in ("SUCCESS", "ERROR", "CANCELED", "CANCELLED") else None
-            if end != "SUCCESS":
-                # Provider stderr/result may contain auth details; never copy it to events.
-                usage.errors = ["antigravity_cli_result_failed"]
-                continue
             conversation = result.get("conversation_id")
             if isinstance(conversation, str) and SLUG_RE.fullmatch(conversation):
                 usage.session_id = conversation
+            if end != "SUCCESS":
+                # Provider stderr/result may contain auth details; never copy it to events.
+                error = result.get("error")
+                if isinstance(error, str):
+                    usage.diagnostic = classify_diagnostics(error[:8192]) or usage.diagnostic
+                usage.errors = ["antigravity_cli_result_failed"]
+                continue
             response = result.get("response")
             usage.summary = response[-summary_limit:] if isinstance(response, str) else None
             tokens = result.get("usage")

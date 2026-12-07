@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -174,8 +175,9 @@ if args == ["models"]:
     sys.exit(0)
 if args == ["-p", "/usage", "--output-format", "text", "--settings", '{"useG1Credits":false}']:
     assert os.environ["HOME"].endswith("agy-home")
+    assert os.environ["TMPDIR"].endswith("/tmp")
     assert "GEMINI_API_KEY" not in os.environ
-    print("Quota:")
+    print("\x1b[32mQuota:\x1b[0m")
     print("Gemini Models Weekly Limit Remaining 100% 2026-12-14 09:35 UTC")
     print("Gemini Models Five Hour Limit Remaining 100% 2026-12-07 14:35 UTC")
     print("Claude and GPT models Weekly Limit Remaining 50% 2026-12-09 10:04 UTC")
@@ -194,7 +196,14 @@ if prompt == "slow":
     time.sleep(5)
 if prompt == "denied":
     print("tool requires approval", file=sys.stderr)
-print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":3}}}), flush=True)
+if prompt == "tool-denied":
+    print(json.dumps({"event":"step_update","step_update":{"step_type":"tool","state":"DONE",
+          "tool_info":{"name":"run_command","output":"permission check failed: user denied permission -- DO NOT EXPOSE"}}}))
+if prompt == "worktree-edit":
+    with open("edited.txt", "w") as file:
+        file.write("verified")
+response = "" if prompt in {"empty-success", "worktree-edit"} else "done"
+print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":response,"usage":{"input_tokens":3}}}), flush=True)
 """,
         encoding="utf-8",
     )
@@ -537,12 +546,16 @@ def test_worker_concurrency_defaults_to_one(monkeypatch, tmp_path):
     [
         ("no-auth", "antigravity_authentication_required"),
         ("denied", "antigravity_permission_denied"),
+        ("tool-denied", "antigravity_permission_denied"),
+        ("trust-not-approved", "antigravity_workspace_untrusted"),
+        ("empty-success", "antigravity_no_delivery"),
+        ("worktree-edit", "exit_0"),
         ("slow", "timeout"),
         ("invalid-flag", "antigravity_invalid_invocation"),
         ("catalog-mismatch", "antigravity_model_unavailable"),
     ],
 )
-def test_antigravity_worker_failures_preserve_honest_outcome(tmp_path, prompt, expected):
+def test_antigravity_worker_preserves_honest_outcome(tmp_path, prompt, expected):
     worker_root = tmp_path / "worker"
     agy = _fake_antigravity(tmp_path / "agy")
     settings = tmp_path / "agy-home/.gemini/antigravity-cli/settings.json"
@@ -558,6 +571,9 @@ def test_antigravity_worker_failures_preserve_honest_outcome(tmp_path, prompt, e
     spec["argv"] = antigravity.build_launch(str(agy), task, Path(spec["cwd"])).argv
     if prompt == "invalid-flag":
         spec["argv"].insert(1, "--dangerously-skip-permissions")
+    if prompt in {"empty-success", "worktree-edit"}:
+        _init_git_worktree(Path(spec["cwd"]))
+        spec["timeout_seconds"] = 10
     worker = AgentWorker(
         WorkerConfig(
             worker_root=worker_root,
@@ -566,12 +582,40 @@ def test_antigravity_worker_failures_preserve_honest_outcome(tmp_path, prompt, e
             cancel_grace_seconds=1,
             antigravity_binary=str(agy),
             antigravity_home=settings.parents[2],
+            antigravity_require_trusted_worktree=prompt == "trust-not-approved",
         )
     )
     assert worker._execute(spec, artifact)
     result = json.loads((artifact / "status.json").read_text(encoding="utf-8"))
-    assert result["state"] == "failed"
+    assert result["state"] == ("completed" if prompt == "worktree-edit" else "failed")
     assert result["stop_reason"] == expected
     assert result["quota_after"]["status"] == "unknown"
-    if prompt in {"invalid-flag", "catalog-mismatch"}:
+    if prompt in {"invalid-flag", "catalog-mismatch", "trust-not-approved"}:
         assert not (artifact / "started.json").exists()
+    if prompt in {"empty-success", "tool-denied"}:
+        assert result["exit_code"] == 0
+        assert result["session_id"] == "agy-session"
+        assert "DO NOT EXPOSE" not in json.dumps(result)
+    if prompt in {"empty-success", "worktree-edit"}:
+        assert result["provider_outcome"]["response_present"] is False
+        assert result["provider_outcome"]["worktree"] == (
+            "changes_present" if prompt == "worktree-edit" else "no_changes"
+        )
+
+
+def _init_git_worktree(path: Path) -> None:
+    for args in (
+        ["init", "-q"],
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
