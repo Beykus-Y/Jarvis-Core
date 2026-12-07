@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from conftest import FakeOpenCode, agent_settings, make_git_project
 
+from jarvis_core.agents import service as service_module
 from jarvis_core.agents import worker as worker_module
 from jarvis_core.agents.worker import AgentWorker, WorkerConfig
 from jarvis_core.agents.worker_memory import WorkerSliceCpu, WorkerSliceMemory, WorkerSliceUsage
@@ -275,7 +276,7 @@ def test_control_marks_snapshot_stale_when_worker_is_not_running():
 
 
 @pytest.mark.asyncio
-async def test_limits_and_preflight_surface_fresh_worker_shared_usage(usage_agent_cfg, tmp_path):
+async def test_limits_and_preflight_surface_fresh_worker_shared_usage(usage_agent_cfg, tmp_path, monkeypatch):
     worker_root = tmp_path / "worker-usage"
     worker_root.mkdir()
     cfg = replace(
@@ -286,6 +287,15 @@ async def test_limits_and_preflight_surface_fresh_worker_shared_usage(usage_agen
     )
     runtime = JarvisRuntime(cfg)
     await runtime.start()
+    process_snapshot_reads: list[Path] = []
+    original_secure_read_json = service_module.secure_read_json
+
+    def count_process_snapshot_reads(root, path, **kwargs):
+        if Path(path).name == "worker-process-readiness.json":
+            process_snapshot_reads.append(Path(path))
+        return original_secure_read_json(root, path, **kwargs)
+
+    monkeypatch.setattr(service_module, "secure_read_json", count_process_snapshot_reads)
     try:
         identity = {
             "worker_epoch": EPOCH,
@@ -297,8 +307,22 @@ async def test_limits_and_preflight_surface_fresh_worker_shared_usage(usage_agen
         }
         atomic_write_json(worker_root / "worker-identity.json", identity, root=worker_root, mode=0o660)
         atomic_write_json(worker_root / WORKER_USAGE_FILENAME, _snapshot(), root=worker_root, mode=0o660)
+        atomic_write_json(
+            worker_root / "worker-process-readiness.json",
+            {
+                "worker_epoch": EPOCH,
+                "pid": os.getpid(),
+                "measured_at": isoformat(utcnow()),
+                "other_process_count": 0,
+                "reason": None,
+            },
+            root=worker_root,
+            mode=0o660,
+        )
 
+        process_snapshot_reads.clear()
         limits = runtime.agents.limits()
+        assert len(process_snapshot_reads) == 1
         usage = limits["resource_limits"]["worker_shared_usage"]
         assert usage["status"] == "observed"
         assert usage["evidence"] == "worker_cgroup_v2"
@@ -309,8 +333,12 @@ async def test_limits_and_preflight_surface_fresh_worker_shared_usage(usage_agen
         assert usage["memory"]["oom_events"] == 2
         assert usage["cpu"]["nr_throttled"] == 3
         assert limits["worker_runtime"]["worker_shared_usage"] == usage
+        assert limits["worker_runtime"]["idle_service_processes"]["status"] == "observed"
+        assert limits["worker_runtime"]["idle_service_processes"]["other_process_count"] == 0
 
+        process_snapshot_reads.clear()
         preflight = runtime.agents.preflight(project="demo", model="opencode/test-model")
+        assert len(process_snapshot_reads) == 1
         preflight_usage = preflight["resources"]["worker_shared_budget"]
         assert preflight_usage["status"] == usage["status"]
         assert preflight_usage["evidence"] == usage["evidence"]
@@ -318,6 +346,8 @@ async def test_limits_and_preflight_surface_fresh_worker_shared_usage(usage_agen
         assert preflight_usage["cpu"] == usage["cpu"]
         assert preflight_usage["memory"] == usage["memory"]
         assert preflight["resources"]["worker_shared_usage"] == preflight_usage
+        assert preflight["resources"]["idle_service_processes"]["status"] == "observed"
+        assert preflight["resources"]["idle_service_processes"]["other_process_count"] == 0
         assert preflight["resources"]["observed_control_process"]["cgroup_scope"] == "control_process_cgroup"
 
         old = _snapshot(utcnow() - timedelta(seconds=60))

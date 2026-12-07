@@ -23,6 +23,12 @@ from .quota import snapshot_from_limits
 from .resources import ProcessTracker, ResourceGovernor, sample_process_tree
 from .util import child_environment, disk_usage, read_tail, secure_read_text
 from .worker_memory import WorkerMemoryUnavailable, decide_additional_lanes, read_worker_slice_memory
+from .worker_process_readiness import SNAPSHOT, idle_process_evidence
+from .worker_usage import (
+    WORKER_USAGE_FILENAME,
+    capture_worker_usage_snapshot,
+    unknown_worker_usage_snapshot,
+)
 from .worker_protocol import (
     WorkerProtocolError,
     atomic_write_json,
@@ -39,11 +45,6 @@ from .worker_reservation import (
     reservation_required,
     verify_reservation,
     write_reservation_ack,
-)
-from .worker_usage import (
-    WORKER_USAGE_FILENAME,
-    capture_worker_usage_snapshot,
-    unknown_worker_usage_snapshot,
 )
 
 logger = logging.getLogger(__name__)
@@ -258,6 +259,15 @@ class AgentWorker:
 
     def _write_worker_identity(self) -> None:
         shared_usage = self._shared_usage_snapshot()
+        try:
+            atomic_write_json(
+                self.worker_root / WORKER_USAGE_FILENAME,
+                shared_usage,
+                root=self.worker_root,
+                mode=0o660,
+            )
+        except (OSError, WorkerProtocolError):
+            logger.warning("Could not publish shared worker usage snapshot")
         with reservation_guard(self.worker_root):
             atomic_write_json(
                 self.worker_root / "worker-identity.json",
@@ -272,15 +282,6 @@ class AgentWorker:
                 root=self.worker_root,
                 mode=0o660,
             )
-            try:
-                atomic_write_json(
-                    self.worker_root / WORKER_USAGE_FILENAME,
-                    shared_usage,
-                    root=self.worker_root,
-                    mode=0o660,
-                )
-            except OSError:
-                logger.warning("Could not publish shared worker usage snapshot")
         self._identity_updated = time.monotonic()
         self._identity_attempted = self._identity_updated
 
@@ -295,16 +296,44 @@ class AgentWorker:
             if not best_effort:
                 raise
             logger.warning("Could not publish optional single-slot worker identity; worker remains active")
+            return
+        self._publish_process_readiness()
+
+    def _publish_process_readiness(self) -> None:
+        # Called by the coordinator before it assigns new lanes; lane threads
+        # cannot introduce an in-flight task while this sampling runs.
+        with self._inflight_lock:
+            has_inflight = bool(self._inflight)
+        pid = os.getpid()
+        count, reason = idle_process_evidence(pid=pid, has_inflight=has_inflight)
+        try:
+            atomic_write_json(
+                self.worker_root / SNAPSHOT,
+                {
+                    "worker_epoch": self._worker_epoch,
+                    "pid": pid,
+                    "measured_at": _now(),
+                    "other_process_count": count,
+                    "reason": reason,
+                },
+                root=self.worker_root,
+                mode=0o660,
+            )
+        except (OSError, WorkerProtocolError):
+            logger.warning("Could not publish optional idle worker process evidence")
 
     def _remove_worker_identity(self) -> None:
         path = self.worker_root / "worker-identity.json"
+        remove_usage_snapshot = False
         with reservation_guard(self.worker_root):
             identity = read_json(path, root=self.worker_root, allowed_uids={os.getuid()}, max_bytes=1024)
             if identity is not None and identity.get("worker_epoch") == self._worker_epoch:
                 with suppress(OSError):
                     path.unlink()
-                with suppress(OSError):
-                    (self.worker_root / WORKER_USAGE_FILENAME).unlink()
+                remove_usage_snapshot = True
+        if remove_usage_snapshot:
+            with suppress(OSError):
+                (self.worker_root / WORKER_USAGE_FILENAME).unlink()
 
     def _service_reservations(self) -> None:
         if self._control_uid is None:

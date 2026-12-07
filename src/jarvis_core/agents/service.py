@@ -26,7 +26,7 @@ from .git_sync import project_sync_lock, validate_remote_branch
 from .git_sync_ipc import request_sync
 from .opencode import OpenCodeAdapter
 from .publisher import AgentEventPublisher
-from .quota import normalize_snapshot
+from .quota import normalize_snapshot, snapshot_from_limits
 from .readiness import freshness, resource_evidence
 from .repository import AgentRepository
 from .util import (
@@ -44,6 +44,7 @@ from .util import (
     validate_task_id,
     validate_variant,
 )
+from .worker_process_readiness import SNAPSHOT, process_view
 from .worker_usage import (
     WORKER_USAGE_FILENAME,
     WORKER_USAGE_MAX_BYTES,
@@ -209,6 +210,7 @@ class AgentControlService:
         for provider, entry in providers.items():
             latest = latest_limits.get(provider)
             entry["latest_observed"] = latest["limits"] if latest is not None else None
+            entry["latest_quota"] = latest["normalized"] if latest is not None else None
             entry["evidence"] = "observed" if latest is not None else "unknown"
             entry["measured_at"] = latest["measured_at"] if latest is not None else None
             entry["source"] = latest["source"] if latest is not None else None
@@ -221,7 +223,7 @@ class AgentControlService:
             entry["reset_at"] = None
         projects = self._project_names()
         active = len(self.repository.list_active())
-        worker_runtime = self._worker_runtime_limits()
+        worker_runtime = self._worker_runtime_limits(has_active_tasks=bool(active))
         worker_shared_usage = worker_runtime.get("worker_shared_usage") or unknown_worker_shared_usage()
         return {
             "resource_limits": {
@@ -266,7 +268,7 @@ class AgentControlService:
             "isolation": self._isolation(),
         }
 
-    def _worker_runtime_limits(self) -> dict[str, Any]:
+    def _worker_runtime_limits(self, *, has_active_tasks: bool = False) -> dict[str, Any]:
         root = self.settings.worker_root
         unknown_usage = unknown_worker_shared_usage()
         if root is None:
@@ -317,15 +319,6 @@ class AgentControlService:
                 "worker_shared_usage": unknown_usage,
             }
         try:
-            age = (utcnow() - parse_iso(identity["heartbeat_at"])).total_seconds()
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return {
-                "status": "unknown",
-                "evidence": "unknown",
-                "measured_at": None,
-                "worker_shared_usage": unknown_usage,
-            }
-        try:
             os.kill(identity["pid"], 0)
         except PermissionError:
             pass
@@ -335,6 +328,15 @@ class AgentControlService:
                 "evidence": "reported_worker_not_running",
                 "measured_at": identity["heartbeat_at"],
                 "worker_shared_usage": self._worker_shared_usage(root, identity, worker_running=False),
+            }
+        try:
+            age = (utcnow() - parse_iso(identity["heartbeat_at"])).total_seconds()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {
+                "status": "unknown",
+                "evidence": "unknown",
+                "measured_at": None,
+                "worker_shared_usage": unknown_usage,
             }
         if any(
             type(identity[field]) is not int or identity[field] < 1
@@ -367,6 +369,15 @@ class AgentControlService:
                 "max_concurrency": identity["max_concurrency"],
                 "worker_shared_usage": usage,
             }
+        idle_processes = (
+            {**process_view(None, None, 0), "reason": "active_task"}
+            if has_active_tasks
+            else process_view(
+                secure_read_json(root, root / SNAPSHOT, allowed_uids=self._artifact_uids, max_bytes=1024),
+                identity,
+                self.settings.worker_heartbeat_stale_seconds,
+            )
+        )
         return {
             "status": "ready",
             "evidence": "worker_reported_configuration",
@@ -375,6 +386,7 @@ class AgentControlService:
             "cpu_limit": identity["cpu_limit"],
             "memory_limit_mb": identity["memory_limit_mb"],
             "worker_shared_usage": usage,
+            "idle_service_processes": idle_processes,
         }
 
     def _worker_shared_usage(
@@ -403,6 +415,7 @@ class AgentControlService:
             worker_running=worker_running,
             force_stale=force_stale,
         )
+
 
     def preflight(self, *, project: str, model: str, executor: str = "opencode") -> dict[str, Any]:
         """Aggregate read-only readiness evidence for one project/model request."""
@@ -446,7 +459,7 @@ class AgentControlService:
             )
         )
         observed_resources = resource_evidence(project_path)
-        worker_runtime = self._worker_runtime_limits()
+        worker_runtime = self._worker_runtime_limits(has_active_tasks=bool(active))
         worker_shared_usage = worker_runtime.get("worker_shared_usage") or unknown_worker_shared_usage()
         return {
             "measured_at": now,
@@ -483,6 +496,7 @@ class AgentControlService:
                     "memory_limit_mb": self.settings.agent_memory_limit_mb,
                 },
                 "observed_control_process": observed_resources,
+                "idle_service_processes": worker_runtime.get("idle_service_processes", process_view(None, None, 0)),
                 "worker_shared_budget": worker_shared_usage,
                 "worker_shared_usage": worker_shared_usage,
             },
@@ -823,31 +837,35 @@ class AgentControlService:
                 continue
             if not isinstance(metrics, dict):
                 continue
-            # Keep the raw worker observation shape, but reuse the matching
-            # in-worker snapshot for its measurement timestamp and source.
-            if metrics.get("limits_after"):
-                limits = metrics["limits_after"]
-                snapshot = metrics.get("quota_after")
-            elif metrics.get("limits_before"):
-                limits = metrics["limits_before"]
-                snapshot = metrics.get("quota_before")
-            else:
-                continue
-            measured_at = None
-            source = None
-            if isinstance(snapshot, dict):
+            # Select matching raw and normalized records from the same phase.
+            # A worker can persist the before snapshot before raw metrics are available.
+            for phase in ("after", "before"):
+                limits = metrics.get(f"limits_{phase}")
+                snapshot = metrics.get(f"quota_{phase}")
                 normalized = normalize_snapshot(
                     snapshot,
                     provider=provider,
                     subscription=row["subscription"],
                 )
-                measured_at = normalized["measured_at"]
-                if measured_at is not None:
-                    source = normalized["source"]
+                if limits or normalized["status"] == "observed":
+                    break
+            else:
+                continue
+            measured_at = normalized["measured_at"]
+            if limits:
+                # The raw Go envelope lets old observations use the same proven
+                # semantics as new events without inventing timestamps.
+                normalized = snapshot_from_limits(
+                    limits,
+                    provider=provider,
+                    subscription=row["subscription"],
+                    measured_at=measured_at,
+                )
             result[provider] = {
                 "limits": limits,
+                "normalized": normalized,
                 "measured_at": measured_at,
-                "source": source,
+                "source": normalized["source"] if measured_at is not None else None,
             }
         return result
 

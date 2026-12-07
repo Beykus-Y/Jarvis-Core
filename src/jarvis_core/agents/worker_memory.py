@@ -108,6 +108,7 @@ def _read_slice_memory(root: Path) -> WorkerSliceMemory:
         maximum_bytes=maximum,
         oom_events=events.get("oom") if events is not None else None,
         oom_kill_events=events.get("oom_kill") if events is not None else None,
+        events=events,
     )
 
 
@@ -122,13 +123,11 @@ def _read_slice_cpu(root: Path) -> WorkerSliceCpu:
     quota_raw, period_raw = parts
     period = _parse_integer(period_raw, minimum=1, message="cgroup CPU period is invalid")
     quota = None if quota_raw == "max" else _parse_integer(quota_raw, minimum=1, message="cgroup CPU quota is invalid")
-
     stat = _read_event_counters(root / "cpu.stat", required={"usage_usec"})
-    usage = stat["usage_usec"]
     return WorkerSliceCpu(
         configured_quota_usec=quota,
         period_usec=period,
-        observed_usage_usec=usage,
+        observed_usage_usec=stat["usage_usec"],
         nr_periods=stat.get("nr_periods"),
         nr_throttled=stat.get("nr_throttled"),
         throttled_usec=stat.get("throttled_usec"),
@@ -172,13 +171,11 @@ def read_worker_slice_usage(
         worker_slice=worker_slice,
     )
     memory = _read_slice_memory(root)
-    events = _read_optional_events(root / "memory.events")
     return WorkerSliceUsage(
         measured_at=isoformat(now or utcnow()),
         cpu=_read_slice_cpu(root),
-        memory=replace(memory, events=events),
+        memory=memory,
     )
-
 
 def decide_additional_lanes(
     memory: WorkerSliceMemory | None,
@@ -306,7 +303,6 @@ def _read_event_counters(
 
 def _read_optional_events(path: Path) -> dict[str, int] | None:
     return _read_event_counters(path, missing_ok=True)
-
 
 def _valid_integer(value: object, *, minimum: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
