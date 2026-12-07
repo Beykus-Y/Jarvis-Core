@@ -167,13 +167,25 @@ class WorktreeManager:
                 text=True,
                 timeout=120,
                 check=False,
+                **({} if pool_path is None else {"umask": 0o007}),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise WorktreeError("worktree creation failed or timed out") from exc
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()[:500]
             raise WorktreeError(f"worktree creation failed: {detail}")
-        if self.settings.worker_isolated:
+        if pool_path is not None:
+            # Git gets a child-only umask. The setgid parent supplies group
+            # inheritance without trying to set a privileged bit at runtime.
+            info = worktree_path.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_gid != worktree_path.parent.stat().st_gid
+                or stat.S_IMODE(info.st_mode) != 0o2770
+            ):
+                raise WorktreeError("Antigravity slot checkout did not inherit the worktree group and mode 2770")
+        elif self.settings.worker_isolated:
             ensure_shared_dir(worktree_path, self.settings.executor_group)
             make_tree_group_writable(worktree_path, self.settings.executor_group)
         if run_id is not None:

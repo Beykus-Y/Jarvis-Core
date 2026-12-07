@@ -90,19 +90,35 @@ class AntigravityPool:
             raise WorktreeError("Antigravity pool worktree could not be archived safely")
 
     def _ensure_roots(self) -> None:
-        for directory in (self.slots_root, self.state_root):
-            directory.mkdir(mode=0o750 if directory == self.slots_root else 0o700, exist_ok=True)
-            info = directory.lstat()
-            if (
-                not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-                or directory.resolve() != directory
-            ):
-                raise WorktreeError("Antigravity pool directory is not controlled by the supervisor")
-        if self.slots_root.stat().st_gid != self.slots_root.parent.stat().st_gid:
-            raise WorktreeError("Antigravity slot parent does not inherit the configured worktree group")
-        self.slots_root.chmod(0o2750)
+        # RestrictSUIDSGID=yes prohibits setting this bit from the service.
+        # The operator prepares this exact parent; do not chmod it at runtime.
+        try:
+            slot_info = self.slots_root.lstat()
+        except FileNotFoundError as exc:
+            raise WorktreeError(
+                "Antigravity slot parent is missing; provision .antigravity-slots as mode 2750"
+            ) from exc
+        parent_info = self.slots_root.parent.stat()
+        if (
+            not stat.S_ISDIR(slot_info.st_mode)
+            or self.slots_root.resolve() != self.slots_root
+            or slot_info.st_uid != os.getuid()
+            or slot_info.st_gid != parent_info.st_gid
+            or stat.S_IMODE(slot_info.st_mode) != 0o2750
+        ):
+            raise WorktreeError(
+                "Antigravity slot parent needs supervisor ownership, the worktree group and exact mode 2750"
+            )
+
+        self.state_root.mkdir(mode=0o700, exist_ok=True)
+        info = self.state_root.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or self.state_root.resolve() != self.state_root
+        ):
+            raise WorktreeError("Antigravity pool state directory is not controlled by the supervisor")
 
     def _prepare(
         self,

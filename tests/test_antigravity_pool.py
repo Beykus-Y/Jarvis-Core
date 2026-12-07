@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -37,6 +38,9 @@ def pool_env(tmp_path):
     project, worker, data = (tmp_path / name for name in ("project", "worker", "data"))
     for directory in (project, worker, data, worker / "worktrees"):
         directory.mkdir()
+    slot_parent = worker / "worktrees" / ".antigravity-slots"
+    slot_parent.mkdir()
+    slot_parent.chmod(0o2750)
     git(project, "init", "-q")
     (project / "tracked").write_text("base only")
     git(project, "add", ".")
@@ -127,3 +131,37 @@ def test_refuses_non_dev_commit_without_creating_a_checkout(pool_env):
     with pytest.raises(WorktreeError, match="verified origin/DEV"):
         pilot.prepare(task("outside_dev", fork), project, retry_worktree=None)
     assert not (pilot.slots_root / "slot-1").exists()
+
+
+def test_pooled_checkout_requires_no_setgid_chmod(pool_env, monkeypatch):
+    project, _, sha, pool, _, _ = pool_env
+    original = os.chmod
+    rejected = []
+
+    def prohibit_setgid(path, mode, *args, **kwargs):
+        if mode & 0o2000:
+            rejected.append(path)
+            raise PermissionError("RestrictSUIDSGID fixture")
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", prohibit_setgid)
+    slot, _, _ = pool().prepare(task("restricted", sha), project, retry_worktree=None)
+    assert rejected == []
+    assert slot.stat().st_mode & 0o7777 == 0o2770
+    assert (slot / "tracked").stat().st_mode & 0o777 == 0o660
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_pool_parent_must_be_provisioned_without_repair(pool_env, configured):
+    project, _, sha, pool, _, _ = pool_env
+    parent = pool().slots_root
+    if configured:
+        parent.chmod(0o0750)
+    else:
+        parent.rmdir()
+    with pytest.raises(WorktreeError, match="mode 2750"):
+        pool().prepare(task("bad_parent", sha), project, retry_worktree=None)
+    assert parent.exists() is configured
+    if configured:
+        assert parent.stat().st_mode & 0o7777 == 0o0750
+        assert list(parent.iterdir()) == []
