@@ -171,7 +171,10 @@ class OwnedSubprocess:
 
     def stop(self, *, force: bool = False) -> None:
         if force and self._guard is not None:
-            state = self.state()
+            try:
+                state = self._wait_for_state("running", "child_exited", "owner_closed")
+            except RuntimeError:
+                state = self.state()
             if state is not None and isinstance(state.get("pid"), int):
                 with suppress(ProcessLookupError):
                     os.killpg(int(state["pid"]), signal.SIGKILL)
