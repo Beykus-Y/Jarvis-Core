@@ -224,7 +224,9 @@ class AgentControlService:
         projects = self._project_names()
         active = len(self.repository.list_active())
         worker_runtime = self._worker_runtime_limits(has_active_tasks=bool(active))
-        worker_shared_usage = worker_runtime.get("worker_shared_usage") or unknown_worker_shared_usage()
+        worker_shared_usage = (
+            worker_runtime.get("worker_shared_usage") or unknown_worker_shared_usage()
+        )
         return {
             "resource_limits": {
                 "cpu_limit": self.settings.agent_cpu_limit,
@@ -327,7 +329,11 @@ class AgentControlService:
                 "status": "stale",
                 "evidence": "reported_worker_not_running",
                 "measured_at": identity["heartbeat_at"],
-                "worker_shared_usage": self._worker_shared_usage(root, identity, worker_running=False),
+                "worker_shared_usage": self._worker_shared_usage(
+                    root,
+                    identity,
+                    worker_running=False,
+                ),
             }
         try:
             age = (utcnow() - parse_iso(identity["heartbeat_at"])).total_seconds()
@@ -496,7 +502,10 @@ class AgentControlService:
                     "memory_limit_mb": self.settings.agent_memory_limit_mb,
                 },
                 "observed_control_process": observed_resources,
-                "idle_service_processes": worker_runtime.get("idle_service_processes", process_view(None, None, 0)),
+                "idle_service_processes": worker_runtime.get(
+                    "idle_service_processes",
+                    process_view(None, None, 0),
+                ),
                 "worker_shared_budget": worker_shared_usage,
                 "worker_shared_usage": worker_shared_usage,
             },
