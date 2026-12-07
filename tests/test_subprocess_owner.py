@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from conftest import OwnedSubprocess
+
+
+def wait_for_state(path: Path, *states: str, timeout: float = 5.0) -> dict[str, object]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            time.sleep(0.01)
+            continue
+        if state.get("state") in states:
+            return state
+        time.sleep(0.01)
+    raise AssertionError(f"State {states!r} not observed in {path}: {path.read_text() if path.exists() else None}")
+
+
+def wait_for_guard_exit(pid: int, state_path: Path, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    guard_path = os.fsencode(str(Path(__file__).with_name("subprocess_owner_guard.py")))
+    state_argument = os.fsencode(str(state_path))
+    while time.monotonic() < deadline:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        process_state = stat.rsplit(")", 1)[1].strip().split()[0]
+        if process_state == "Z":
+            return
+        try:
+            arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except FileNotFoundError:
+            return
+        if guard_path not in arguments or state_argument not in arguments:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"Owned guard {pid} did not exit")
+
+
+def child_command(started: Path, stopped: Path) -> list[str]:
+    code = """
+import signal, sys, time
+from pathlib import Path
+def stop(*_):
+    Path(sys.argv[2]).write_text('stopped', encoding='utf-8')
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+Path(sys.argv[1]).write_text('started', encoding='utf-8')
+while True:
+    time.sleep(0.05)
+"""
+    return [sys.executable, "-c", code, str(started), str(stopped)]
+
+
+def wait_for_file(path: Path, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not path.exists():
+        time.sleep(0.01)
+    assert path.exists(), f"Timed out waiting for {path.name}"
+
+
+def test_owner_pipe_close_stops_child_and_preserves_normal_cleanup(tmp_path: Path) -> None:
+    started = tmp_path / "child-started"
+    stopped = tmp_path / "child-stopped"
+    state_path = tmp_path / "guard-state.json"
+    owner = OwnedSubprocess(
+        child_command(started, stopped),
+        state_path=state_path,
+        log_path=tmp_path / "child.log",
+    )
+    owner.start()
+    try:
+        running = wait_for_state(state_path, "running")
+        wait_for_file(started)
+        owner.stop()
+        state = wait_for_state(state_path, "owner_closed")
+        assert state["pid"] == running["pid"]
+        assert state["returncode"] == 0
+        assert stopped.exists()
+    finally:
+        owner.stop()
+
+
+def test_owner_closed_before_guard_starts_does_not_spawn_child(tmp_path: Path) -> None:
+    started = tmp_path / "child-started"
+    state_path = tmp_path / "guard-state.json"
+    read_fd, write_fd = os.pipe()
+    guard_path = Path(__file__).with_name("subprocess_owner_guard.py")
+    guard = subprocess.Popen(
+        [
+            sys.executable,
+            str(guard_path),
+            str(read_fd),
+            str(state_path),
+            "--",
+            *child_command(started, tmp_path / "stopped"),
+        ],
+        pass_fds=(read_fd,),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    os.close(read_fd)
+    os.close(write_fd)
+    try:
+        assert guard.wait(timeout=5) == 0
+        state = wait_for_state(state_path, "owner_closed_before_start")
+        assert state == {"state": "owner_closed_before_start"}
+        assert not started.exists()
+    finally:
+        if guard.poll() is None:
+            guard.kill()
+            guard.wait(timeout=5)
+
+
+def test_abrupt_test_owner_exit_during_setup_reaps_owned_child(tmp_path: Path) -> None:
+    state_path = tmp_path / "guard-state.json"
+    metadata_path = tmp_path / "owner.json"
+    started = tmp_path / "child-started"
+    stopped = tmp_path / "child-stopped"
+    test_directory = Path(__file__).parent
+    source_directory = test_directory.parent / "src"
+    owner_code = """
+import json, sys, time
+from pathlib import Path
+from conftest import OwnedSubprocess
+state_path, metadata_path, log_path, started, stopped = map(Path, sys.argv[1:6])
+child_code = "import signal,sys,time; from pathlib import Path; signal.signal(signal.SIGTERM, lambda *_: (Path(sys.argv[2]).write_text('stopped'), sys.exit(0))); Path(sys.argv[1]).write_text('started'); time.sleep(120)"
+owned = OwnedSubprocess([sys.executable, '-c', child_code, str(started), str(stopped)], state_path=state_path, log_path=log_path)
+owned.start()
+metadata_path.write_text(json.dumps({'guard_pid': owned.guard_pid}), encoding='utf-8')
+while True:
+    time.sleep(1)
+"""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PYTHONPATH": os.pathsep.join((str(test_directory), str(source_directory))),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    owner_process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            owner_code,
+            str(state_path),
+            str(metadata_path),
+            str(tmp_path / "owner.log"),
+            str(started),
+            str(stopped),
+        ],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not metadata_path.exists() and owner_process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert metadata_path.exists(), "test owner did not finish subprocess setup"
+        guard_pid = int(json.loads(metadata_path.read_text(encoding="utf-8"))["guard_pid"])
+        # This SIGKILL targets only the isolated owner process created above, simulating pytest dying before teardown.
+        owner_process.kill()
+        owner_process.wait(timeout=5)
+        state = wait_for_state(state_path, "owner_closed_before_start", "owner_closed")
+        if state["state"] == "owner_closed":
+            assert state["returncode"] is not None
+            if started.exists():
+                assert stopped.exists()
+        else:
+            assert not started.exists()
+        wait_for_guard_exit(guard_pid, state_path)
+    finally:
+        if owner_process.poll() is None:
+            owner_process.kill()
+            owner_process.wait(timeout=5)

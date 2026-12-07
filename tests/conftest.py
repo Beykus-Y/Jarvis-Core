@@ -83,6 +83,116 @@ class RunningServer:
         self._sock.close()
 
 
+class OwnedSubprocess:
+    """A test-owned command whose lifetime is bounded by this process's pipe."""
+
+    def __init__(
+        self,
+        argv: list[str],
+        *,
+        state_path: Path,
+        log_path: Path,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self.argv = argv
+        self.state_path = state_path
+        self.log_path = log_path
+        self.cwd = cwd
+        self.env = env
+        self._guard: subprocess.Popen[bytes] | None = None
+        self._owner_fd: int | None = None
+
+    def start(self) -> None:
+        if self._guard is not None:
+            raise RuntimeError("Owned subprocess already started")
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.unlink(missing_ok=True)
+        owner_read_fd, owner_write_fd = os.pipe()
+        guard_path = Path(__file__).with_name("subprocess_owner_guard.py")
+        try:
+            with self.log_path.open("ab") as output:
+                self._guard = subprocess.Popen(
+                    [sys.executable, str(guard_path), str(owner_read_fd), str(self.state_path), "--", *self.argv],
+                    cwd=self.cwd,
+                    env=self.env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    pass_fds=(owner_read_fd,),
+                    start_new_session=True,
+                )
+            self._owner_fd = owner_write_fd
+        except BaseException:
+            os.close(owner_write_fd)
+            raise
+        finally:
+            os.close(owner_read_fd)
+
+    def state(self) -> dict[str, object] | None:
+        try:
+            return json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
+
+    def _wait_for_state(self, *names: str, timeout: float = 10.0) -> dict[str, object]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.state()
+            if state is not None and state.get("state") in names:
+                return state
+            if self._guard is not None and self._guard.poll() is not None:
+                raise RuntimeError(f"Subprocess owner guard exited before reporting state: {state!r}")
+            time.sleep(0.01)
+        raise RuntimeError(f"Subprocess owner guard did not report {names!r}: {self.state()!r}")
+
+    @property
+    def pid(self) -> int:
+        state = self._wait_for_state("running", "child_exited", "owner_closed")
+        return int(state["pid"])
+
+    @property
+    def guard_pid(self) -> int:
+        if self._guard is None:
+            raise RuntimeError("Owned subprocess not started")
+        return self._guard.pid
+
+    def alive(self) -> bool:
+        state = self.state()
+        if state is not None and state.get("state") in {"child_exited", "owner_closed", "owner_closed_before_start"}:
+            return False
+        return self._guard is not None and self._guard.poll() is None
+
+    def crash_child_only(self) -> None:
+        pid = self.pid
+        os.kill(pid, signal.SIGKILL)
+        self._wait_for_state("child_exited", timeout=10)
+
+    def stop(self, *, force: bool = False) -> None:
+        if force and self._guard is not None:
+            state = self.state()
+            if state is not None and isinstance(state.get("pid"), int):
+                with suppress(ProcessLookupError):
+                    os.killpg(int(state["pid"]), signal.SIGKILL)
+        if self._owner_fd is not None:
+            os.close(self._owner_fd)
+            self._owner_fd = None
+        if self._guard is None:
+            return
+        try:
+            self._guard.wait(timeout=15)
+        except subprocess.TimeoutExpired as exc:
+            state = self.state()
+            if state is not None and isinstance(state.get("pid"), int):
+                with suppress(ProcessLookupError):
+                    os.killpg(int(state["pid"]), signal.SIGKILL)
+            self._guard.kill()
+            self._guard.wait(timeout=5)
+            raise RuntimeError("Subprocess owner guard failed to stop after owner pipe closed") from exc
+        self._guard = None
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(
@@ -449,53 +559,45 @@ class RunningSupervisor:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.log_path = settings.data_dir / "supervisor-test.log"
-        self._handle = None
+        self._owned: OwnedSubprocess | None = None
 
     def start(self) -> None:
-        self._handle = subprocess.Popen(
+        self._owned = OwnedSubprocess(
             [sys.executable, "-m", "jarvis_core.cli", "supervisor"],
+            state_path=self.settings.data_dir / "supervisor-owner.json",
+            log_path=self.log_path,
             env=supervisor_environment(self.settings),
-            stdout=self.log_path.open("ab"),
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
         )
+        self._owned.start()
 
     @property
     def pid(self) -> int:
-        if self._handle is None:
+        if self._owned is None:
             raise RuntimeError("supervisor not started")
-        return self._handle.pid
+        return self._owned.pid
 
     def alive(self) -> bool:
-        return self._handle is not None and self._handle.poll() is None
+        return self._owned is not None and self._owned.alive()
 
     def stop(self, *, force: bool = False) -> None:
-        if self._handle is None:
+        if self._owned is None:
             return
-        if self._handle.poll() is None:
-            os.killpg(self._handle.pid, signal.SIGKILL if force else signal.SIGTERM)
-            try:
-                self._handle.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(self._handle.pid, signal.SIGKILL)
-                self._handle.wait(timeout=5)
-        self._handle = None
+        self._owned.stop(force=force)
+        self._owned = None
 
     def crash_supervisor_only(self) -> None:
-        """Kill the supervisor process without killing its child process group."""
+        """Kill only the supervisor target; the lifetime guard stays open for recovery."""
 
-        if self._handle is None:
+        if self._owned is None:
             raise RuntimeError("supervisor not started")
-        os.kill(self._handle.pid, signal.SIGKILL)
-        self._handle.wait(timeout=10)
-        self._handle = None
+        self._owned.crash_child_only()
 
 
 class RunningWorker:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.log_path = settings.data_dir / "worker-test.log"
-        self._handle = None
+        self._owned: OwnedSubprocess | None = None
 
     def start(self) -> None:
         worker_root = str(self.settings.worker_root)
@@ -513,22 +615,16 @@ class RunningWorker:
             "JARVIS_WORKER_MEMORY_LIMIT_MB": "2048",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        self._handle = subprocess.Popen(
+        self._owned = OwnedSubprocess(
             [sys.executable, "-m", "jarvis_core.cli", "agent-worker", "--worker-root", worker_root],
+            state_path=self.settings.data_dir / "worker-owner.json",
+            log_path=self.log_path,
             env=env,
-            stdout=self.log_path.open("ab"),
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
         )
+        self._owned.start()
 
     def stop(self) -> None:
-        if self._handle is None:
+        if self._owned is None:
             return
-        if self._handle.poll() is None:
-            os.killpg(self._handle.pid, signal.SIGTERM)
-            try:
-                self._handle.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(self._handle.pid, signal.SIGKILL)
-                self._handle.wait(timeout=5)
-        self._handle = None
+        self._owned.stop()
+        self._owned = None
