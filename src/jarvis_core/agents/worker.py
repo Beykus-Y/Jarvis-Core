@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import antigravity, antigravity_evidence
+from . import antigravity, antigravity_containment, antigravity_evidence
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .quota import snapshot_from_limits
 from .resources import ProcessTracker, ResourceGovernor, sample_process_tree
@@ -73,6 +73,7 @@ class WorkerConfig:
     antigravity_binary: str | None = None
     antigravity_home: Path | None = None
     antigravity_require_trusted_worktree: bool = False
+    antigravity_pool_enabled: bool = False
     reservation_bytes: int = DEFAULT_RESERVATION_BYTES
     memory_safety_margin_bytes: int = DEFAULT_PRESSURE_MARGIN_BYTES
     # Internal fixture injection only. Production reads the fixed control
@@ -82,6 +83,8 @@ class WorkerConfig:
     def __post_init__(self) -> None:
         if not 1 <= self.max_concurrency <= 3:
             raise ValueError("agent_max_concurrency must be between 1 and 3")
+        if self.antigravity_pool_enabled and self.max_concurrency != 1:
+            raise ValueError("Antigravity pool requires exactly one local worker lane")
         if not 0 <= self.cancel_grace_seconds <= 20:
             raise ValueError("worker cancel grace must be between 0 and 20 seconds")
         if self.reservation_control_uid is not None and (
@@ -108,6 +111,7 @@ class WorkerConfig:
             antigravity_binary=os.environ.get("JARVIS_AGY_BIN") or None,
             antigravity_home=Path(os.environ["JARVIS_AGY_HOME"]) if os.environ.get("JARVIS_AGY_HOME") else None,
             antigravity_require_trusted_worktree=os.environ.get("JARVIS_AGY_REQUIRE_TRUSTED_WORKTREE") == "1",
+            antigravity_pool_enabled=os.environ.get("JARVIS_AGY_POOL_SIZE", "0") in ("2", "3"),
         )
 
 
@@ -649,6 +653,8 @@ class AgentWorker:
         active_started = time.monotonic()
         session_id: str | None = None
         is_agy = spec.get("executor") == antigravity.EXECUTOR
+        is_pooled = is_agy and antigravity.is_pool_path(workdir)
+        exclusive = self.config.antigravity_pool_enabled
         baseline = None
         evidence = None
         diagnostic = None
@@ -671,19 +677,30 @@ class AgentWorker:
         )
 
         def write_status(payload: dict[str, Any]) -> None:
-            if is_agy and antigravity.is_pool_path(workdir) and self._pool_process_gone(process, workdir):
-                payload["pool_release"] = {
-                    "task_id": spec["task_id"],
-                    "run_id": spec["run_id"],
-                    "workdir": str(workdir),
-                }
+            if is_pooled and exclusive:
+                if antigravity_containment.exclusive_cgroup_empty():
+                    payload["pool_release"] = {
+                        "proof": antigravity_containment.PROOF,
+                        "task_id": spec["task_id"],
+                        "run_id": spec["run_id"],
+                        "workdir": str(workdir),
+                    }
+                elif payload.get("state") == "completed":
+                    payload["state"] = "failed"
+                    payload["stop_reason"] = "antigravity_pool_cleanup_unverified"
             self._write_status(directory, payload)
 
         try:
+            if is_agy and is_pooled != exclusive:
+                self._write_status(directory, {"state": "failed", "stop_reason": "antigravity_pool_mode_mismatch"})
+                return True
+            if exclusive and not antigravity_containment.exclusive_cgroup_empty():
+                self._write_status(directory, {"state": "failed", "stop_reason": "worker_containment_unverified"})
+                return True
             cancel_reason = _read_cancel(self.worker_root, cancel_path)
             if self._stop.is_set() or cancel_reason:
                 stopped_reason = cancel_reason or "worker_shutdown"
-                if is_agy and antigravity.is_pool_path(workdir):
+                if is_pooled:
                     state = {"cancelled": "cancelled", "timeout": "failed", "memory_limit": "failed"}.get(
                         stopped_reason, "interrupted"
                     )
@@ -748,7 +765,7 @@ class AgentWorker:
             cancel_reason = _read_cancel(self.worker_root, cancel_path)
             if self._stop.is_set() or cancel_reason:
                 stopped_reason = cancel_reason or "worker_shutdown"
-                if is_agy and antigravity.is_pool_path(workdir):
+                if is_pooled:
                     state = {"cancelled": "cancelled", "timeout": "failed", "memory_limit": "failed"}.get(
                         stopped_reason, "interrupted"
                     )
@@ -772,6 +789,9 @@ class AgentWorker:
                 write_status(
                     {"state": "failed", "stop_reason": "antigravity_profile_unverified", "finished_at": _now()}
                 )
+                return True
+            if exclusive and not antigravity_containment.exclusive_cgroup_empty():
+                self._write_status(directory, {"state": "failed", "stop_reason": "worker_containment_unverified"})
                 return True
             spawn_kwargs = {
                 "args": spec["argv"],
@@ -944,7 +964,12 @@ class AgentWorker:
             export_info = None
             if export_ok:
                 export_info = OpenCodeAdapter.session_export_info(session_export_path)
-            if is_agy and not self._stop.is_set() and reason != "worker_shutdown":
+            if (
+                is_agy
+                and not self._stop.is_set()
+                and reason != "worker_shutdown"
+                and (not exclusive or antigravity_containment.exclusive_cgroup_empty())
+            ):
                 provider_quota["after"] = antigravity.observe_quota(
                     spec["argv"][0], Path(env["HOME"]), tmpdir=directory / "tmp"
                 )
@@ -1093,36 +1118,6 @@ class AgentWorker:
                 "child_pgid": None,
             },
         )
-
-    @staticmethod
-    def _pool_process_gone(process: subprocess.Popen[bytes] | None, workdir: Path) -> bool:
-        if process is not None:
-            if process.poll() is None:
-                return False
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                return False
-            else:
-                return False
-        # A detached same-UID process can also retain the workspace. This is
-        # only an extra refusal check, not a substitute for provider sandboxing.
-        try:
-            for proc in Path("/proc").iterdir():
-                if not proc.name.isdecimal():
-                    continue
-                try:
-                    if proc.stat().st_uid == os.getuid():
-                        cwd = Path(os.readlink(proc / "cwd").removesuffix(" (deleted)"))
-                        if cwd.is_relative_to(workdir):
-                            return False
-                except (FileNotFoundError, ProcessLookupError):
-                    continue
-        except OSError:
-            return False
-        return True
 
     def _prepare_antigravity(self, spec: dict[str, Any], env: dict[str, str], workdir: Path) -> str | None:
         binary, home = self.config.antigravity_binary, self.config.antigravity_home

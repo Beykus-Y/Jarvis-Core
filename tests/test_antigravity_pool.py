@@ -10,7 +10,7 @@ from jarvis_core.agents.antigravity import build_launch
 from jarvis_core.agents.antigravity_pool import AntigravityPool
 from jarvis_core.agents.worktrees import WorktreeManager
 from jarvis_core.config import Settings
-from jarvis_core.errors import WorktreeError
+from jarvis_core.errors import ConfigurationError, WorktreeError
 
 
 def git(path: Path, *args: str) -> str:
@@ -97,23 +97,24 @@ def test_recycles_exact_paths_after_restart_but_preserves_all_previous_work(pool
     assert "private-nonce" not in argv[-1]
 
 
-def test_two_slots_only_with_explicit_gate_and_never_adopts_unknown_directory(pool_env):
+def test_single_lane_enforced_and_unknown_checkout_preserved(pool_env):
     project, settings, sha, pool, ended, archives = pool_env
-    pilot = pool(replace(settings, antigravity_pool_parallel_verified=True))
+    with pytest.raises(ConfigurationError, match="exactly one"):
+        replace(settings, agent_max_concurrency=2)
     a, b, c = (task(name, sha) for name in ("first", "second", "third"))
-    slot_a, _, _ = pilot.prepare(a, project, retry_worktree=None)
-    slot_b, _, _ = pilot.prepare(b, project, retry_worktree=None)
-    assert slot_a != slot_b
-    with pytest.raises(WorktreeError, match="no safely reusable slot"):
-        pilot.prepare(c, project, retry_worktree=None)
-
+    slot_a, _, _ = pool().prepare(a, project, retry_worktree=None)
     ended.add(a["run_id"])
-    slot_a.rename(slot_a.parent / "moved-by-fixture")
-    slot_a.mkdir()
-    (slot_a / "unknown").write_text("leave intact")
+    slot_b, _, _ = pool().prepare(b, project, retry_worktree=None)
+    assert slot_a != slot_b
+    ended.add(b["run_id"])
+
+    for slot in (slot_a, slot_b):
+        slot.rename(slot.parent / f"moved-{slot.name}")
+        slot.mkdir()
+        (slot / "unknown").write_text("leave intact")
     with pytest.raises(WorktreeError, match="could not be archived"):
-        pilot.prepare(c, project, retry_worktree=None)
-    assert (slot_a / "unknown").is_file()
+        pool().prepare(c, project, retry_worktree=None)
+    assert (slot_a / "unknown").is_file() and (slot_b / "unknown").is_file()
     assert not archives
 
 

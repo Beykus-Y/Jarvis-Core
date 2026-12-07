@@ -66,7 +66,7 @@ class AntigravityPool:
                     candidates.append((slot, lease, state))
                 else:
                     in_use += 1
-            if (in_use and not self.settings.antigravity_pool_parallel_verified) or not candidates:
+            if in_use or not candidates:
                 raise WorktreeError("Antigravity pool has no safely reusable slot")
             # Leave completed evidence where it is until a path needs reuse.
             for slot, lease, previous in sorted(candidates, key=lambda row: row[2] is not None):

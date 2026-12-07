@@ -416,15 +416,17 @@ mount (например, `/opt/jarvis-tools/agy`), не копия и не из�
 
 #### Экспериментальный пул Antigravity
 
-По умолчанию выключен. Для пилота `JARVIS_AGY_POOL_SIZE=2` в control env
-создаёт зарезервированные пути `<worktrees-root>/.antigravity-slots/slot-1` и
+По умолчанию выключен. Для пилота `JARVIS_AGY_POOL_SIZE=2` в обоих env
+(control и worker) включает зарезервированные пути `<worktrees-root>/.antigravity-slots/slot-1` и
 `slot-2` (в дальнейшем до трёх). В профиль отдельного `jarvis-exec` оператор
 один раз добавляет **только точные пути слотов** в штатный `trustedWorkspaces`.
 Worker не меняет профиль; точное доверие обязательно для pooled CWD, а режим
 и правила команд остаются прежними. Требуется явный полный
 `expected_base_sha` из истории `refs/remotes/origin/DEV` разрешённого проекта:
 это допускает повтор сравнения на старом точном SHA, но не произвольный форк.
-Настройки ресурса пула не меняют cgroup, слоты OpenCode и платные квоты.
+Суммарные лимиты cgroup и правила платных квот не меняются. Текущий режим
+панели с несколькими lanes не совместим с этим пилотом; не переключайте
+установленную конфигурацию автоматически.
 
 Свежая задача получает новый Git worktree. Перед повторным использованием пути
 супервизор сверяет завершённый task/run, финальный отчёт worker и исходную
@@ -447,11 +449,18 @@ Worker не меняет профиль; точное доверие обяза�
   Если нужен живой resume, сначала проверьте его на исходной задаче в
   её точном восстановленном CWD без запуска другого пользователя и без
   переноса профиля. Автоматический MCP-resume пока не предоставляется.
-- Одновременно допускается только один pooled agy, пока владелец не
-  подтвердит изоляцию и отдельно не включит
-  `JARVIS_AGY_POOL_PARALLEL_VERIFIED=1`. Локальные тесты проверяют lease,
-  отсутствие старых файлов, неизменность base SHA и отсутствие resume flags.
-  Общий UID и доверие пути **не** дают изоляции процессов.
+- Два сохранённых пути **не означают** два параллельных запуска: pilot с
+  несколькими local lanes отвергается настройками и control, и worker;
+  mixed-бенчмарк OpenCode + agy в этом режиме невозможен. Перед любой задачей
+  (включая OpenCode) и при освобождении слота daemon должен быть единственным
+  PID точной системной worker cgroup без дочерних cgroup. Проверяются
+  read-only cgroup v2 и отсутствие видимых writable CGROUP mounts,
+  `NoNewPrivileges` и отсутствие capabilities. PGID и cwd не доказательства.
+  Неумение проверить гарантию или наличие оставшегося процесса оставляют
+  артефакты на месте и блокируют новые задачи в режиме pilot, без cleanup.
+  Общий UID и доверие пути **не** дают изоляции файлов. Для параллельности
+  требуется отдельная согласованная per-run изоляция. Локальные тесты
+  проверяют lease, отсутствие старых файлов, точный SHA и отсутствие resume flags.
 - До активации пилота в service-context agy 1.5.24 проверьте: штатная узкая
   разрешённая операция выполняется без подтверждения, явный deny остаётся,
   shell/file tools не читают harmless canary соседнего слота, повторный CWD
@@ -465,4 +474,6 @@ Worker не меняет профиль; точное доверие обяза�
 
 См. [headless и явный resume](https://antigravity.google/docs/cli/headless/),
 [привязка истории к workspace](https://antigravity.google/docs/cli/conversations/),
-[terminal sandbox](https://antigravity.google/docs/cli/sandbox/).
+[terminal sandbox](https://antigravity.google/docs/cli/sandbox/),
+[systemd ProtectControlGroups](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html),
+[Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html).

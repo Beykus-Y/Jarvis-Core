@@ -30,6 +30,7 @@ from ..secrets import SecretBox
 from ..timeutil import isoformat, parse_iso, utcnow
 from ..webhooks import WebhookPolicy, WebhookSender
 from . import antigravity
+from .antigravity_containment import PROOF as AGY_POOL_RELEASE_PROOF
 from .antigravity_pool import AntigravityPool
 from .git_sync import ProjectGitSync, project_sync_lock, validate_remote_branch
 from .git_sync_ipc import MAX_FRAME, same_user, socket_path
@@ -1192,7 +1193,8 @@ class AgentSupervisor:
         return (
             status is not None
             and status.get("state") in TERMINAL_STATUSES
-            and status.get("pool_release") == {"task_id": task_id, "run_id": run_id, "workdir": slot}
+            and status.get("pool_release")
+            == {"task_id": task_id, "run_id": run_id, "workdir": slot, "proof": AGY_POOL_RELEASE_PROOF}
         )
 
     def _record_pool_archive(self, lease: dict[str, Any], archive: str) -> None:

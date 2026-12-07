@@ -630,7 +630,9 @@ def _init_git_worktree(path: Path) -> None:
         subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
 
 
-def test_antigravity_pool_checks_exact_clean_checkout_and_release_identity(tmp_path):
+@pytest.mark.parametrize("residual", [False, True])
+def test_antigravity_pool_checks_exact_clean_checkout_and_release_identity(tmp_path, monkeypatch, residual):
+    monkeypatch.setattr(worker_module.antigravity_containment, "exclusive_cgroup_empty", lambda: True)
     worker_root = tmp_path / "worker"
     agy = _fake_antigravity(tmp_path / "agy")
     settings = tmp_path / "agy-home/.gemini/antigravity-cli/settings.json"
@@ -644,7 +646,7 @@ def test_antigravity_pool_checks_exact_clean_checkout_and_release_identity(tmp_p
     exact_sha = subprocess.run(
         ["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, check=True, text=True
     ).stdout.strip()
-    task = {"model": "antigravity/gemini-4-neon-medium", "prompt": "plain response"}
+    task = {"model": "antigravity/gemini-4-neon-medium", "prompt": "worktree-edit"}
     spec.update(task, cwd=str(worktree), executor="antigravity", provider="antigravity")
     spec["argv"] = antigravity.build_launch(str(agy), task, worktree).argv
     worker = AgentWorker(
@@ -653,6 +655,7 @@ def test_antigravity_pool_checks_exact_clean_checkout_and_release_identity(tmp_p
             home=str(tmp_path / "opencode-home"),
             antigravity_binary=str(agy),
             antigravity_home=settings.parents[2],
+            antigravity_pool_enabled=True,
         ),
     )
     settings.write_text('{"useG1Credits":false}')
@@ -668,12 +671,40 @@ def test_antigravity_pool_checks_exact_clean_checkout_and_release_identity(tmp_p
     assert json.loads(status.read_text())["stop_reason"] == "antigravity_pool_checkout_unverified"
     assert not (artifact / "started.json").exists()
 
+    if residual:
+        monkeypatch.setattr(
+            worker_module.antigravity_containment,
+            "exclusive_cgroup_empty",
+            lambda: not (worktree / "edited.txt").exists(),
+        )
     spec["base_sha"] = exact_sha
     assert worker._execute(spec, artifact)
     result = json.loads(status.read_text())
+    assert (worktree / "edited.txt").is_file()
+    if residual:
+        assert result["state"] == "failed"
+        assert result["stop_reason"] == "antigravity_pool_cleanup_unverified"
+        assert "pool_release" not in result
+        return
     assert result["state"] == "completed"
     assert result["pool_release"] == {
+        "proof": worker_module.antigravity_containment.PROOF,
         "task_id": spec["task_id"],
         "run_id": spec["run_id"],
         "workdir": str(worktree),
     }
+
+
+def test_pilot_fails_closed_for_opencode_while_worker_containment_is_unknown(tmp_path, monkeypatch):
+    cfg = {"worker_root": tmp_path, "home": str(tmp_path / "home"), "antigravity_pool_enabled": True}
+    with pytest.raises(ValueError, match="exactly one"):
+        WorkerConfig(**cfg, max_concurrency=2)
+    worker = AgentWorker(WorkerConfig(**cfg))
+    monkeypatch.setattr(worker_module.antigravity_containment, "exclusive_cgroup_empty", lambda: False)
+    artifact = _write_launch(tmp_path, "opencode_no_overlap", _fake_opencode(tmp_path / "opencode"))
+    spec = json.loads((artifact / "launch.json").read_text())
+    assert worker._execute(spec, artifact)
+    status = json.loads((artifact / "status.json").read_text())
+    assert status["stop_reason"] == "worker_containment_unverified"
+    assert not (artifact / "started.json").exists()
+    assert "pool_release" not in status
