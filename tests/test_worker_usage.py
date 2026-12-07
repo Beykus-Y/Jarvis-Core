@@ -119,14 +119,14 @@ HUGE_CGROUP_COUNTER = "9" * 400
 @pytest.mark.parametrize(
     ("filename", "contents"),
     [
-        ("cpu.max", "not-a-quota\\n"),
-        ("cpu.stat", "usage_usec nope\\n"),
-        ("cpu.stat", "usage_usec 1\\nnr_throttled nope\\n"),
-        ("memory.current", "NaN\\n"),
-        ("memory.max", "max\\n"),
-        ("cpu.max", f"{HUGE_CGROUP_COUNTER} 100000\\n"),
-        ("cpu.stat", f"usage_usec {HUGE_CGROUP_COUNTER}\\n"),
-        ("memory.events", f"oom {HUGE_CGROUP_COUNTER}\\n"),
+        ("cpu.max", "not-a-quota\n"),
+        ("cpu.stat", "usage_usec nope\n"),
+        ("cpu.stat", "usage_usec 1\nnr_throttled nope\n"),
+        ("memory.current", "NaN\n"),
+        ("memory.max", "max\n"),
+        ("cpu.max", f"{HUGE_CGROUP_COUNTER} 100000\n"),
+        ("cpu.stat", f"usage_usec {HUGE_CGROUP_COUNTER}\n"),
+        ("memory.events", f"oom {HUGE_CGROUP_COUNTER}\n"),
     ],
 )
 def test_worker_snapshot_marks_missing_or_malformed_cgroup_values_unknown(tmp_path, filename, contents):
