@@ -18,6 +18,8 @@ from typing import Any
 from ..timeutil import isoformat, parse_iso, utcnow
 from .worker_memory import (
     DEFAULT_WORKER_SLICE,
+    EXPECTED_WORKER_SLICE_MAX_BYTES,
+    MAX_CGROUP_UINT64,
     WorkerMemoryUnavailable,
     WorkerSliceUsage,
     read_worker_slice_usage,
@@ -33,9 +35,56 @@ _SNAPSHOT_REASONS = {"cgroup_unavailable", "capture_error"}
 
 
 def _configured_cpu_limit(quota_usec: int | None, period_usec: int) -> float | None:
-    if quota_usec is None or period_usec <= 0:
+    if quota_usec is None:
         return None
-    return round(quota_usec / period_usec, 3)
+    if (
+        type(quota_usec) is not int
+        or type(period_usec) is not int
+        or quota_usec < 1
+        or period_usec < 1
+        or quota_usec > MAX_CGROUP_UINT64
+        or period_usec > MAX_CGROUP_UINT64
+    ):
+        return None
+    try:
+        return round(quota_usec / period_usec, 3)
+    except (OverflowError, ZeroDivisionError):
+        return None
+
+
+def _bounded_cgroup_integer(value: Any, *, minimum: int) -> bool:
+    return type(value) is int and minimum <= value <= MAX_CGROUP_UINT64
+
+
+def _worker_usage_is_bounded(usage: WorkerSliceUsage) -> bool:
+    cpu = usage.cpu
+    memory = usage.memory
+    if (
+        (cpu.configured_quota_usec is not None and not _bounded_cgroup_integer(cpu.configured_quota_usec, minimum=1))
+        or not _bounded_cgroup_integer(cpu.period_usec, minimum=1)
+        or not _bounded_cgroup_integer(cpu.observed_usage_usec, minimum=0)
+        or any(
+            value is not None and not _bounded_cgroup_integer(value, minimum=0)
+            for value in (cpu.nr_periods, cpu.nr_throttled, cpu.throttled_usec)
+        )
+        or not _bounded_cgroup_integer(memory.current_bytes, minimum=0)
+        or not _bounded_cgroup_integer(memory.maximum_bytes, minimum=1)
+        or memory.maximum_bytes > EXPECTED_WORKER_SLICE_MAX_BYTES
+        or memory.current_bytes > memory.maximum_bytes
+        or any(
+            value is not None and not _bounded_cgroup_integer(value, minimum=0)
+            for value in (memory.oom_events, memory.oom_kill_events)
+        )
+        or (
+            memory.events is not None
+            and (
+                not isinstance(memory.events, dict)
+                or any(not _bounded_cgroup_integer(value, minimum=0) for value in memory.events.values())
+            )
+        )
+    ):
+        return False
+    return True
 
 
 def snapshot_from_worker_usage(
@@ -46,6 +95,12 @@ def snapshot_from_worker_usage(
 ) -> dict[str, Any]:
     """Convert a verified in-worker cgroup read into the published schema."""
 
+    if not _worker_usage_is_bounded(usage):
+        return unknown_worker_usage_snapshot(
+            worker_epoch=worker_epoch,
+            pid=pid,
+            measured_at=usage.measured_at,
+        )
     cpu = usage.cpu
     memory = usage.memory
     events = dict(memory.events) if memory.events is not None else None
@@ -153,7 +208,7 @@ def unknown_worker_shared_usage(
 def _optional_int(value: Any, *, minimum: int) -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+    if type(value) is not int or value < minimum or value > MAX_CGROUP_UINT64:
         raise ValueError("invalid integer")
     return value
 
@@ -189,10 +244,13 @@ def _normalize_cpu(value: Any) -> dict[str, Any] | None:
         nr_periods = _optional_int(value.get("nr_periods"), minimum=0)
         nr_throttled = _optional_int(value.get("nr_throttled"), minimum=0)
         throttled_usec = _optional_int(value.get("throttled_usec"), minimum=0)
-    except ValueError:
+    except (ValueError, OverflowError):
+        return None
+    configured_limit = _configured_cpu_limit(quota, period)
+    if quota is not None and configured_limit is None:
         return None
     return {
-        "configured_limit": _configured_cpu_limit(quota, period),
+        "configured_limit": configured_limit,
         "configured_quota_usec": quota,
         "period_usec": period,
         "observed_usage_usec": usage,
@@ -208,7 +266,7 @@ def _normalize_memory(value: Any) -> dict[str, Any] | None:
     try:
         maximum = _required_int(value.get("configured_limit_bytes"), minimum=1)
         current = _required_int(value.get("observed_bytes"), minimum=0)
-        if current > maximum:
+        if maximum > EXPECTED_WORKER_SLICE_MAX_BYTES or current > maximum:
             return None
         events_value = value.get("events")
         events: dict[str, int] | None = None
@@ -271,7 +329,8 @@ def normalize_worker_shared_usage(
     if not isinstance(value, dict):
         return unknown_worker_shared_usage(evidence="missing")
     if (
-        value.get("schema_version") != WORKER_USAGE_SCHEMA_VERSION
+        type(value.get("schema_version")) is not int
+        or value.get("schema_version") != WORKER_USAGE_SCHEMA_VERSION
         or value.get("source") != WORKER_USAGE_SOURCE
         or value.get("scope") != WORKER_USAGE_SCOPE
     ):

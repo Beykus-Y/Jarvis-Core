@@ -16,6 +16,7 @@ from ..timeutil import isoformat, utcnow
 DEFAULT_WORKER_SLICE = "/jarvisworkers.slice"
 EXPECTED_WORKER_SLICE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 MAX_WORKER_LANES = 3
+MAX_CGROUP_UINT64 = (1 << 64) - 1
 
 
 class WorkerMemoryUnavailable(RuntimeError):
@@ -258,10 +259,10 @@ def _unified_membership(contents: str) -> str:
 
 
 def _parse_integer(raw: str, *, minimum: int, message: str) -> int:
-    if not raw or not raw.isascii() or not raw.isdecimal():
+    if not raw or len(raw) > 20 or not raw.isascii() or not raw.isdecimal():
         raise WorkerMemoryUnavailable(message)
     value = int(raw)
-    if value < minimum:
+    if value < minimum or value > MAX_CGROUP_UINT64:
         raise WorkerMemoryUnavailable(message)
     return value
 
@@ -291,9 +292,13 @@ def _read_event_counters(
     result: dict[str, int] = {}
     for line in raw.splitlines():
         parts = line.split()
-        if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal() or parts[0] in result:
+        if len(parts) != 2 or parts[0] in result:
             raise WorkerMemoryUnavailable("cgroup event counters are malformed")
-        result[parts[0]] = int(parts[1])
+        result[parts[0]] = _parse_integer(
+            parts[1],
+            minimum=0,
+            message="cgroup event counters are malformed",
+        )
     if required is not None and not required.issubset(result):
         raise WorkerMemoryUnavailable("required cgroup counters are missing")
     return result
