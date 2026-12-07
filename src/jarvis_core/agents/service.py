@@ -416,7 +416,6 @@ class AgentControlService:
             force_stale=force_stale,
         )
 
-
     def preflight(self, *, project: str, model: str, executor: str = "opencode") -> dict[str, Any]:
         """Aggregate read-only readiness evidence for one project/model request."""
         now = utcnow().isoformat().replace("+00:00", "Z")
@@ -460,9 +459,7 @@ class AgentControlService:
         )
         observed_resources = resource_evidence(project_path)
         worker_runtime = self._worker_runtime_limits(has_active_tasks=bool(active))
-        worker_shared_usage = (
-            worker_runtime.get("worker_shared_usage") or unknown_worker_shared_usage()
-        )
+        worker_shared_usage = worker_runtime.get("worker_shared_usage") or unknown_worker_shared_usage()
         return {
             "measured_at": now,
             "request": {"project": project, "model": model, "executor": executor},
