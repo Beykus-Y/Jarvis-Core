@@ -1318,7 +1318,11 @@ class AgentSupervisor:
         session_id = started.get("session_id")
         quota_before = started.get("quota_before")
         if quota_before is not None:
-            self.repository.record_quota_before(task_id, quota_before)
+            self.repository.record_quota_before(
+                task_id,
+                quota_before,
+                started.get("provider_quota") if task["executor"] == antigravity.EXECUTOR else None,
+            )
         running = self.repository.mark_running(
             task_id,
             workdir=spec["cwd"],
@@ -1492,6 +1496,10 @@ class AgentSupervisor:
             "attempts": int(task.get("attempts", 1)),
             "unknown_metrics": sorted(set(unknown)),
         }
+        if task["executor"] == antigravity.EXECUTOR:
+            metrics["provider_quota"] = (
+                status.get("provider_quota") or stored_metrics.get("provider_quota") or {"before": None, "after": None}
+            )
         if status.get("provider_outcome"):
             metrics["provider_outcome"] = status["provider_outcome"]
         summary = status.get("summary") or status.get("error") or status.get("stop_reason") or state
@@ -1613,6 +1621,8 @@ class AgentSupervisor:
             "unknown_metrics": ["tokens", "limits", "actual_reasoning", "exit_code"],
             "error": error,
         }
+        if task["executor"] == antigravity.EXECUTOR:
+            metrics["provider_quota"] = stored_metrics.get("provider_quota") or {"before": None, "after": None}
         row = self.repository.finish(
             task["id"],
             status=status,

@@ -145,7 +145,42 @@ def test_antigravity_terminal_webhook_omits_response_and_error(settings, status)
         "stop_reason": status,
         "result_summary": "response-canary",
         "error": "diagnostic-canary",
+        "metrics_json": json.dumps(
+            {
+                "provider_quota": {
+                    "before": {"status": "observed", "scope": "account_model_group"},
+                    "after": {"status": "unknown", "scope": "account_model_group"},
+                }
+            }
+        ),
     }
     payload = publisher._terminal_payload(row)
     assert payload["result_available"] is True
     assert "canary" not in json.dumps(payload)
+    assert payload["provider_quota"] == json.loads(row["metrics_json"])["provider_quota"]
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ("import time; time.sleep(20)", "command_failed"),
+        ("print('unrecognized format')", "unrecognized_output"),
+        ("print('x' * 8192)", "command_failed"),
+        ("import sys; sys.stdout.buffer.write(b'\\xff')", "unrecognized_output"),
+    ],
+)
+def test_antigravity_usage_capture_fails_safely(tmp_path, code, reason):
+    import sys
+
+    from jarvis_core.agents.antigravity import observe_quota
+
+    profile = tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+    profile.parent.mkdir(parents=True)
+    profile.write_text('{"useG1Credits":false}')
+    cli = tmp_path / "fake-agy"
+    cli.write_text(f"#!{sys.executable}\n{code}\n")
+    cli.chmod(0o755)
+    sample = observe_quota(str(cli), tmp_path, timeout=0.5)
+    assert sample["status"] == "unknown"
+    assert sample["reason"] == reason
+    assert sample["groups"] == {}
