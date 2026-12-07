@@ -220,9 +220,9 @@ Terminal payloads include stable `task_id`, `run_id`, `executor`, `provider`,
     "subscription": "OpenCode Go",
     "scope": "workspace",
     "windows": {
-      "rolling_5h": {"status": "observed", "percent": 10, "percent_semantics": "unknown", "limited": false, "resets_at": "2026-12-04T15:36:54.000Z", "source_window": "rolling"},
-      "weekly": {"status": "unknown", "percent": null, "percent_semantics": "unknown", "limited": null, "resets_at": null, "source_window": "weekly"},
-      "monthly": {"status": "unknown", "percent": null, "percent_semantics": "unknown", "limited": null, "resets_at": null, "source_window": "monthly"}
+      "rolling_5h": {"status": "observed", "percent": 10, "percent_semantics": "used", "used_percent": 10, "remaining_percent": 90, "measured_at": "2026-12-04T12:00:00.000Z", "limited": false, "resets_at": "2026-12-04T15:36:54.000Z", "source_window": "rolling"},
+      "weekly": {"status": "unknown", "percent": null, "percent_semantics": "unknown", "used_percent": null, "remaining_percent": null, "measured_at": null, "limited": null, "resets_at": null, "source_window": "weekly"},
+      "monthly": {"status": "unknown", "percent": null, "percent_semantics": "unknown", "used_percent": null, "remaining_percent": null, "measured_at": null, "limited": null, "resets_at": null, "source_window": "monthly"}
     }
   },
   "after": null,
@@ -240,8 +240,13 @@ Terminal payloads include stable `task_id`, `run_id`, `executor`, `provider`,
   carries `before` and `after`, even when the after observation is unknown.
 - `measured_at` is UTC and is recorded when the worker receives each existing
   usage response. No additional provider calls are made for events.
-- `percent` is the raw value. Its meaning is not confirmed by the provider, so
-  `percent_semantics` is `unknown`; values are never converted to used/remaining.
+- `percent` сохраняет значение провайдера. [Контракт Go](https://opencode.ai/docs/console/go/#usage)
+  определяет его как использованный процент. [Код OpenCode v2.4.4](https://github.com/anomalyco/opencode/blob/5b84793faccfc258d866080ae3d9bdc3586c6ae9/packages/core/src/usage-limits.ts#L169-L187)
+  переносит это значение в CLI-снимок `go` без изменения. Для известных форматов
+  `used_percent` и `remaining_percent` дополняют сырое значение. Для старых
+  неподтверждённых форматов и некорректных значений оба поля равны `null`.
+- `providers[].latest_quota` в `get_agent_limits` использует тот же нормализованный
+  формат, что и события. Прежнее `latest_observed` сохраняет совместимость.
 - Missing windows, failed/timeout observations and interrupted runs use `null`
   plus an explicit status, never `0`.
 - The three windows are `rolling_5h`, `weekly`, and `monthly`. `resets_at` is a

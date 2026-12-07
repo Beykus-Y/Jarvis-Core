@@ -489,9 +489,11 @@ async def test_never_started_worker_failure_does_not_emit_started(agent_cfg, tmp
 
 
 @pytest.mark.asyncio
-async def test_fast_worker_status_emits_started_with_persisted_before_quota(agent_cfg, tmp_path: Path):
+@pytest.mark.parametrize("model", ["opencode/test-model", "opencode-go/test-model"])
+async def test_fast_worker_status_emits_started_with_persisted_before_quota(agent_cfg, tmp_path: Path, model: str):
     from jarvis_core.agents.quota import snapshot_from_limits
 
+    agent_cfg = replace(agent_cfg, opencode_allowed_models=(model,))
     runtime = JarvisRuntime(agent_cfg)
     await runtime.start()
     supervisor = AgentSupervisor(agent_cfg)
@@ -499,7 +501,7 @@ async def test_fast_worker_status_emits_started_with_persisted_before_quota(agen
     try:
         runtime.agents.start(
             project="demo",
-            model="opencode/test-model",
+            model=model,
             prompt="Finish before the supervisor observes started.json.",
             timeout_seconds=5,
         )
@@ -547,10 +549,24 @@ async def test_fast_worker_status_emits_started_with_persisted_before_quota(agen
         payload = json.loads(started["data_json"])
         validate_event("task.started", payload)
         assert payload["started_at"] == status["started_at"]
-        assert payload["quota"]["before"]["status"] == "not_applicable"
-        assert payload["quota"]["before"]["windows"]["rolling_5h"]["percent"] is None
+        go = model.startswith("opencode-go/")
+        assert payload["quota"]["before"]["status"] == ("observed" if go else "not_applicable")
+        before_rolling = payload["quota"]["before"]["windows"]["rolling_5h"]
+        assert before_rolling["percent"] == (10 if go else None)
+        assert before_rolling["used_percent"] == (10 if go else None)
+        assert before_rolling["remaining_percent"] == (90 if go else None)
+        assert before_rolling["measured_at"] == (status["started_at"] if go else None)
         assert payload["quota"]["after"] is None
         assert runtime.db.scalar("SELECT COUNT(*) FROM event_occurrences WHERE name='task.started'") == 1
+        completed = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.completed' AND data_json LIKE ?",
+            (f"%{task['id']}%",),
+        )
+        assert completed is not None
+        terminal = json.loads(completed["data_json"])
+        validate_event("task.completed", terminal)
+        assert terminal["quota"]["after"]["windows"]["weekly"]["remaining_percent"] == (80 if go else None)
+        assert terminal["quota"]["attribution"]["personal"] is False
     finally:
         supervisor.db.close()
         await runtime.stop()
@@ -841,6 +857,11 @@ async def test_agent_limits_reuses_worker_quota_timestamp_and_source(agent_cfg):
         limits = runtime.agents.limits()
         provider = next(entry for entry in limits["providers"] if entry["provider"] == "opencode-go")
         assert provider["latest_observed"] == raw_after
+        normalized = provider["latest_quota"]
+        assert normalized["windows"]["rolling_5h"]["used_percent"] == 15
+        assert normalized["windows"]["rolling_5h"]["remaining_percent"] == 85
+        assert normalized["windows"]["rolling_5h"]["measured_at"] == after_at
+        assert normalized["attribution"]["personal"] is False
         assert provider["measured_at"] == after_at
         assert provider["source"] == "opencode_usage_limits"
         assert provider["freshness"] == "fresh"
@@ -918,6 +939,8 @@ async def test_agent_limits_marks_historical_quota_stale_or_unknown(agent_cfg):
 
         provider = next(entry for entry in runtime.agents.limits()["providers"] if entry["provider"] == "opencode-go")
         assert provider["latest_observed"] == raw_latest
+        assert provider["latest_quota"]["windows"]["rolling_5h"]["remaining_percent"] == 75
+        assert provider["latest_quota"]["windows"]["rolling_5h"]["measured_at"] is None
         assert provider["measured_at"] is None
         assert provider["source"] is None
         assert provider["freshness"] == "unknown"
