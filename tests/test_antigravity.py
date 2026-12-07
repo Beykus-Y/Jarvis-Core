@@ -5,7 +5,13 @@ from dataclasses import replace
 
 import pytest
 
-from jarvis_core.agents.antigravity import build_launch, parse_models, parse_output, subscription_profile_ready
+from jarvis_core.agents.antigravity import (
+    build_launch,
+    parse_models,
+    parse_output,
+    subscription_profile_ready,
+    workspace_policy_error,
+)
 from jarvis_core.agents.quota import normalize_snapshot
 from jarvis_core.errors import AgentValidationError, ConfigurationError, ExecutorUnavailable
 from jarvis_core.runtime import JarvisRuntime
@@ -58,7 +64,9 @@ def test_launch_keeps_fixed_options_and_prompt_as_one_argument(tmp_path):
         },
         tmp_path,
     )
-    assert launch.argv[-2:] == ["-p", "Task specification:\n\n--dangerously-skip-permissions"]
+    assert launch.argv[-2] == "-p"
+    assert launch.argv[-1].startswith("Task specification:\n\n")
+    assert launch.argv[-1].endswith("\n\n--dangerously-skip-permissions")
     assert "--dangerously-skip-permissions" not in launch.argv
     assert "--sandbox" in launch.argv
     assert json.loads(launch.argv[launch.argv.index("--settings") + 1]) == {"useG1Credits": False}
@@ -200,3 +208,70 @@ def test_antigravity_usage_capture_never_launches_unverified_profile(tmp_path, c
     sample = observe_quota(str(tmp_path / "nonexistent-agy"), tmp_path)
     assert sample["status"] == "unknown"
     assert sample["reason"] == reason
+
+
+def test_workspace_policy_accepts_only_existing_exact_owner_trust(tmp_path):
+    home = tmp_path / "home"
+    settings = home / ".gemini" / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    workdir = tmp_path / "worktrees" / "task"
+    workdir.mkdir(parents=True)
+    for config, reason in [
+        ({}, "antigravity_workspace_untrusted"),
+        ({"trustedWorkspaces": [str(workdir)]}, None),
+        ({"trustedWorkspaces": [str(workdir.parent)]}, "antigravity_policy_unverified"),
+        ({"trustedWorkspaces": [str(workdir.parent / "*")]}, "antigravity_policy_unverified"),
+        ({"toolPermission": "always-proceed", "trustedWorkspaces": [str(workdir)]}, "antigravity_policy_unverified"),
+        ({"allowNonWorkspaceAccess": True, "trustedWorkspaces": [str(workdir)]}, "antigravity_policy_unverified"),
+    ]:
+        settings.write_text(json.dumps(config), encoding="utf-8")
+        before = settings.read_bytes()
+        assert workspace_policy_error(home, workdir, require_trusted=True) == reason
+        assert settings.read_bytes() == before
+
+
+def test_usage_uses_only_model_free_subcommand_with_disabled_slash_prompts(tmp_path):
+    import sys
+
+    from jarvis_core.agents.antigravity import observe_quota
+
+    settings = tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"useG1Credits":false,"disableSlashCommands":true}', encoding="utf-8")
+    fake = tmp_path / "fake-agy"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert sys.argv[1:] == ['usage', '--output-format', 'text']\n"
+        "print('arbitrary format must remain unknown')\n"
+    )
+    fake.chmod(0o755)
+    assert observe_quota(str(fake), tmp_path)["reason"] == "unrecognized_output"
+
+
+def test_model_response_must_not_be_reclassified_as_permission_error(tmp_path):
+    output = tmp_path / "output.jsonl"
+    output.write_text(
+        json.dumps(
+            {"event": "result", "result": {"status": "SUCCESS", "response": "Please explain 'permission denied'."}}
+        )
+    )
+    assert parse_output(output).diagnostic is None
+
+
+def test_tool_diagnostics_require_an_error_field_or_narrow_runtime_envelope(tmp_path):
+    output = tmp_path / "output.jsonl"
+    for tool, expected in (
+        ({"name": "read_file", "output": "customer 429 permission denied"}, None),
+        ({"name": "read_file", "output": "permission check failed: user denied permission"}, None),
+        ({"name": "run_command", "output": "example: permission check failed: user denied permission"}, None),
+        ({"name": "run_command", "output": "429\npermission denied"}, None),
+        (
+            {"name": "run_command", "output": "permission check failed: user denied permission"},
+            "antigravity_permission_denied",
+        ),
+        ({"name": "run_command", "error": "HTTP status 429"}, "antigravity_quota_or_rate_limit"),
+    ):
+        step = {"step_type": "tool", "state": "DONE", "tool_info": tool}
+        output.write_text(json.dumps({"event": "step_update", "step_update": step}))
+        assert parse_output(output).diagnostic == expected

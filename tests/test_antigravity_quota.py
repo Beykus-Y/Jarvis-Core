@@ -84,3 +84,8 @@ def test_rejects_naive_measurement_time_without_inventing_utc():
     assert result["measured_at"] is None
     assert result["groups"] == {}
     assert result["reason"] == "invalid_observation_time"
+
+
+def test_standalone_usage_known_rows_do_not_need_the_slash_command_heading():
+    result = parse_antigravity_quota("\n".join(ROWS), returncode=0, measured_at=MEASURED_AT)
+    assert result == parse_antigravity_quota(STDOUT, returncode=0, measured_at=MEASURED_AT)

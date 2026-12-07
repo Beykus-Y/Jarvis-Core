@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import antigravity
+from . import antigravity, antigravity_containment, antigravity_evidence
 from .opencode import OpenCodeAdapter, parse_jsonl_stdout, read_session_id
 from .quota import snapshot_from_limits
 from .resources import ProcessTracker, ResourceGovernor, sample_process_tree
@@ -72,6 +72,8 @@ class WorkerConfig:
     max_concurrency: int = 1
     antigravity_binary: str | None = None
     antigravity_home: Path | None = None
+    antigravity_require_trusted_worktree: bool = False
+    antigravity_pool_enabled: bool = False
     reservation_bytes: int = DEFAULT_RESERVATION_BYTES
     memory_safety_margin_bytes: int = DEFAULT_PRESSURE_MARGIN_BYTES
     # Internal fixture injection only. Production reads the fixed control
@@ -81,6 +83,8 @@ class WorkerConfig:
     def __post_init__(self) -> None:
         if not 1 <= self.max_concurrency <= 3:
             raise ValueError("agent_max_concurrency must be between 1 and 3")
+        if self.antigravity_pool_enabled and self.max_concurrency != 1:
+            raise ValueError("Antigravity pool requires exactly one local worker lane")
         if not 0 <= self.cancel_grace_seconds <= 20:
             raise ValueError("worker cancel grace must be between 0 and 20 seconds")
         if self.reservation_control_uid is not None and (
@@ -106,6 +110,8 @@ class WorkerConfig:
             max_concurrency=int(os.environ.get("JARVIS_AGENT_MAX_CONCURRENCY", 1)),
             antigravity_binary=os.environ.get("JARVIS_AGY_BIN") or None,
             antigravity_home=Path(os.environ["JARVIS_AGY_HOME"]) if os.environ.get("JARVIS_AGY_HOME") else None,
+            antigravity_require_trusted_worktree=os.environ.get("JARVIS_AGY_REQUIRE_TRUSTED_WORKTREE") == "1",
+            antigravity_pool_enabled=os.environ.get("JARVIS_AGY_POOL_SIZE", "0") in ("2", "3"),
         )
 
 
@@ -647,6 +653,12 @@ class AgentWorker:
         active_started = time.monotonic()
         session_id: str | None = None
         is_agy = spec.get("executor") == antigravity.EXECUTOR
+        is_pooled = is_agy and antigravity.is_pool_path(workdir)
+        expected_result = spec.get("expected_result", "auto")
+        exclusive = self.config.antigravity_pool_enabled
+        baseline = None
+        evidence = None
+        diagnostic = None
         provider_quota: dict[str, Any] = {"before": None, "after": None} if is_agy else {}
         provider = spec.get("provider")
         subscription = spec.get("subscription")
@@ -664,10 +676,41 @@ class AgentWorker:
             measured_at=None,
             status="not_measured",
         )
+
+        def write_status(payload: dict[str, Any]) -> None:
+            if is_pooled and exclusive:
+                if antigravity_containment.exclusive_cgroup_empty():
+                    payload["pool_release"] = {
+                        "proof": antigravity_containment.PROOF,
+                        "task_id": spec["task_id"],
+                        "run_id": spec["run_id"],
+                        "workdir": str(workdir),
+                    }
+                elif payload.get("state") == "completed":
+                    payload["state"] = "failed"
+                    payload["stop_reason"] = "antigravity_pool_cleanup_unverified"
+            self._write_status(directory, payload)
+
         try:
+            if expected_result not in antigravity.EXPECTED_RESULTS or (not is_agy and expected_result != "auto"):
+                self._write_status(directory, {"state": "failed", "stop_reason": "invalid_expected_result"})
+                return True
+            if is_agy and is_pooled != exclusive:
+                self._write_status(directory, {"state": "failed", "stop_reason": "antigravity_pool_mode_mismatch"})
+                return True
+            if exclusive and not antigravity_containment.exclusive_cgroup_empty():
+                self._write_status(directory, {"state": "failed", "stop_reason": "worker_containment_unverified"})
+                return True
             cancel_reason = _read_cancel(self.worker_root, cancel_path)
             if self._stop.is_set() or cancel_reason:
-                self._write_stopped_before_start(directory, cancel_reason or "worker_shutdown")
+                stopped_reason = cancel_reason or "worker_shutdown"
+                if is_pooled:
+                    state = {"cancelled": "cancelled", "timeout": "failed", "memory_limit": "failed"}.get(
+                        stopped_reason, "interrupted"
+                    )
+                    write_status({"state": state, "stop_reason": stopped_reason, "finished_at": _now()})
+                else:
+                    self._write_stopped_before_start(directory, stopped_reason)
                 return True
             for path in (stdout_path, stderr_path):
                 path.touch(mode=0o660, exist_ok=True)
@@ -679,10 +722,9 @@ class AgentWorker:
             if not is_agy and self.config.antigravity_binary == spec["argv"][0]:
                 raise WorkerProtocolError("Antigravity invocation requires its dedicated executor")
             if is_agy:
-                stop_reason = self._prepare_antigravity(spec, env)
+                stop_reason = self._prepare_antigravity(spec, env, workdir)
                 if stop_reason:
-                    self._write_status(
-                        directory,
+                    write_status(
                         {
                             "state": "failed",
                             "stop_reason": stop_reason,
@@ -693,12 +735,26 @@ class AgentWorker:
                         },
                     )
                     return True
+                baseline = antigravity_evidence.snapshot(workdir, env)
+                if antigravity.is_pool_path(workdir) and (
+                    baseline is None or baseline.dirty or baseline.commit.decode("ascii") != spec.get("base_sha")
+                ):
+                    write_status(
+                        {
+                            "state": "failed",
+                            "stop_reason": "antigravity_pool_checkout_unverified",
+                            "finished_at": _now(),
+                        }
+                    )
+                    return True
                 if (
                     not self._stop.is_set()
                     and not _read_cancel(self.worker_root, cancel_path)
-                    and timeout_seconds - (time.monotonic() - active_started) > 4
+                    and timeout_seconds - (time.monotonic() - active_started) > antigravity.QUOTA_TIMEOUT + 1
                 ):
-                    provider_quota["before"] = antigravity.observe_quota(spec["argv"][0], Path(env["HOME"]))
+                    provider_quota["before"] = antigravity.observe_quota(
+                        spec["argv"][0], Path(env["HOME"]), tmpdir=directory / "tmp"
+                    )
                 limits_before_observation = UsageLimitsObservation(_now(), "unknown", None)
             else:
                 limits_before_observation = self._usage_limits(spec["argv"][0], workdir, directory)
@@ -712,11 +768,17 @@ class AgentWorker:
             )
             cancel_reason = _read_cancel(self.worker_root, cancel_path)
             if self._stop.is_set() or cancel_reason:
-                self._write_stopped_before_start(directory, cancel_reason or "worker_shutdown")
+                stopped_reason = cancel_reason or "worker_shutdown"
+                if is_pooled:
+                    state = {"cancelled": "cancelled", "timeout": "failed", "memory_limit": "failed"}.get(
+                        stopped_reason, "interrupted"
+                    )
+                    write_status({"state": state, "stop_reason": stopped_reason, "finished_at": _now()})
+                else:
+                    self._write_stopped_before_start(directory, stopped_reason)
                 return True
             if is_agy and time.monotonic() - active_started >= timeout_seconds:
-                self._write_status(
-                    directory,
+                write_status(
                     {
                         "state": "failed",
                         "stop_reason": "timeout",
@@ -726,6 +788,14 @@ class AgentWorker:
                         **({"provider_quota": provider_quota} if is_agy else {}),
                     },
                 )
+                return True
+            if is_agy and not antigravity.subscription_profile_ready(Path(env["HOME"])):
+                write_status(
+                    {"state": "failed", "stop_reason": "antigravity_profile_unverified", "finished_at": _now()}
+                )
+                return True
+            if exclusive and not antigravity_containment.exclusive_cgroup_empty():
+                self._write_status(directory, {"state": "failed", "stop_reason": "worker_containment_unverified"})
                 return True
             spawn_kwargs = {
                 "args": spec["argv"],
@@ -846,6 +916,19 @@ class AgentWorker:
             parsed = agy_result if agy_result is not None else parse_jsonl_stdout(stdout_path)
             session_id = parsed.session_id or session_id
             summary = parsed.summary or ("" if is_agy else read_tail(stdout_path, self.config.log_tail_bytes))
+            if agy_result is not None:
+                diagnostic = agy_result.diagnostic or antigravity.classify_stderr(
+                    read_tail(stderr_path, self.config.log_tail_bytes)
+                )
+                after = (
+                    antigravity_evidence.snapshot(workdir, env, expected=baseline)
+                    if baseline is not None and not self._stop.is_set()
+                    else None
+                )
+                evidence = antigravity_evidence.delivery_evidence(
+                    baseline, after, response_present=bool(summary.strip())
+                )
+            expectation_failure = antigravity.expected_result_failure(expected_result, evidence)
             if reason in {"cancelled", "worker_shutdown", "timeout", "memory_limit"}:
                 status = {
                     "cancelled": "cancelled",
@@ -854,10 +937,11 @@ class AgentWorker:
                     "memory_limit": "failed",
                 }[reason]
                 stop_reason = reason
-            elif is_agy and (
-                diagnostic := antigravity.classify_diagnostics(read_tail(stderr_path, self.config.log_tail_bytes))
-            ):
-                status, stop_reason = "failed", diagnostic
+            elif diagnostic:
+                status = "failed"
+                stop_reason = (
+                    f"{diagnostic}_partial" if evidence and evidence["worktree"] == "changes_present" else diagnostic
+                )
                 summary = ""
             elif agy_result is not None and (
                 exit_code != 0
@@ -867,6 +951,15 @@ class AgentWorker:
             ):
                 status, stop_reason = "failed", "antigravity_result_unverified"
                 summary = ""
+            elif expectation_failure:
+                status, stop_reason = "failed", expectation_failure
+            elif evidence and not evidence["response_present"] and evidence["worktree"] != "changes_present":
+                status = "failed"
+                stop_reason = (
+                    "antigravity_no_delivery"
+                    if evidence["worktree"] == "no_changes"
+                    else "antigravity_delivery_unverified"
+                )
             elif exit_code == 0:
                 status, stop_reason = "completed", "exit_0"
             else:
@@ -878,8 +971,15 @@ class AgentWorker:
             export_info = None
             if export_ok:
                 export_info = OpenCodeAdapter.session_export_info(session_export_path)
-            if is_agy and not self._stop.is_set() and reason != "worker_shutdown":
-                provider_quota["after"] = antigravity.observe_quota(spec["argv"][0], Path(env["HOME"]))
+            if (
+                is_agy
+                and not self._stop.is_set()
+                and reason != "worker_shutdown"
+                and (not exclusive or antigravity_containment.exclusive_cgroup_empty())
+            ):
+                provider_quota["after"] = antigravity.observe_quota(
+                    spec["argv"][0], Path(env["HOME"]), tmpdir=directory / "tmp"
+                )
             limits_after_observation = (
                 UsageLimitsObservation(_now(), "worker_shutdown", None)
                 if self._stop.is_set() or reason == "worker_shutdown"
@@ -947,18 +1047,18 @@ class AgentWorker:
                 "quota_before": quota_before,
                 "quota_after": quota_after,
                 **({"provider_quota": provider_quota} if is_agy else {}),
+                **({"provider_outcome": {**evidence, "diagnostic": diagnostic}} if evidence is not None else {}),
                 "session_export_path": str(session_export_path) if export_ok else None,
                 "error": parsed.errors[0] if parsed.errors else None,
                 "worker_pid": os.getpid(),
                 "child_pid": process.pid,
                 "child_pgid": pgid,
             }
-            self._write_status(directory, status_payload)
+            write_status(status_payload)
         except Exception as exc:  # noqa: BLE001 - worker must persist a final status
             if process is not None and process.poll() is None:
                 self._terminate(process, process.pid)
-            self._write_status(
-                directory,
+            write_status(
                 {
                     "state": "failed",
                     "stop_reason": "worker_error",
@@ -1026,7 +1126,7 @@ class AgentWorker:
             },
         )
 
-    def _prepare_antigravity(self, spec: dict[str, Any], env: dict[str, str]) -> str | None:
+    def _prepare_antigravity(self, spec: dict[str, Any], env: dict[str, str], workdir: Path) -> str | None:
         binary, home = self.config.antigravity_binary, self.config.antigravity_home
         if (
             not binary
@@ -1047,6 +1147,13 @@ class AgentWorker:
             or not spec["argv"][-1].startswith("Task specification:\n\n")
         ):
             return "antigravity_invalid_invocation"
+        policy_error = antigravity.workspace_policy_error(
+            home,
+            workdir,
+            require_trusted=(self.config.antigravity_require_trusted_worktree or antigravity.is_pool_path(workdir)),
+        )
+        if policy_error:
+            return policy_error
         models, version = antigravity.catalog(binary, home)
         atomic_write_json(
             self.worker_root / antigravity.CATALOG_FILENAME,

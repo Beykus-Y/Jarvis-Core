@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -163,7 +164,7 @@ def test_worker_runs_at_most_configured_lanes_and_keeps_cancel_scoped_to_task(tm
 def _fake_antigravity(path: Path) -> Path:
     path.write_text(
         f"#!{sys.executable}\n"
-        """import json, os, sys, time
+        """import json, os, subprocess, sys, time
 args = sys.argv[1:]
 assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
 if args == ["--version"]:
@@ -172,10 +173,11 @@ if args == ["--version"]:
 if args == ["models"]:
     print("gemini-4-neon-medium   Gemini Neon (Medium)")
     sys.exit(0)
-if args == ["-p", "/usage", "--output-format", "text", "--settings", '{"useG1Credits":false}']:
+if args == ["usage", "--output-format", "text"]:
     assert os.environ["HOME"].endswith("agy-home")
+    assert os.environ["TMPDIR"].endswith("/tmp")
     assert "GEMINI_API_KEY" not in os.environ
-    print("Quota:")
+    print("\x1b[32mQuota:\x1b[0m")
     print("Gemini Models Weekly Limit Remaining 100% 2026-12-14 09:35 UTC")
     print("Gemini Models Five Hour Limit Remaining 100% 2026-12-07 14:35 UTC")
     print("Claude and GPT models Weekly Limit Remaining 50% 2026-12-09 10:04 UTC")
@@ -194,7 +196,16 @@ if prompt == "slow":
     time.sleep(5)
 if prompt == "denied":
     print("tool requires approval", file=sys.stderr)
-print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":3}}}), flush=True)
+if prompt in {"tool-denied", "tool-denied-partial"}:
+    print(json.dumps({"event":"step_update","step_update":{"step_type":"tool","state":"DONE",
+          "tool_info":{"name":"run_command","output":"permission check failed: user denied permission -- DO NOT EXPOSE"}}}))
+if prompt in {"worktree-edit", "tool-denied-partial", "stage-patch"}:
+    with open("edited.txt", "w") as file:
+        file.write("verified")
+if prompt == "stage-patch":
+    subprocess.run(["git", "add", "edited.txt"], check=True)
+response = "" if prompt in {"empty-success", "worktree-edit", "unverified-success"} else "done"
+print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":response,"usage":{"input_tokens":3}}}), flush=True)
 """,
         encoding="utf-8",
     )
@@ -537,12 +548,18 @@ def test_worker_concurrency_defaults_to_one(monkeypatch, tmp_path):
     [
         ("no-auth", "antigravity_authentication_required"),
         ("denied", "antigravity_permission_denied"),
+        ("tool-denied", "antigravity_permission_denied"),
+        ("tool-denied-partial", "antigravity_permission_denied_partial"),
+        ("unverified-success", "antigravity_delivery_unverified"),
+        ("trust-not-approved", "antigravity_workspace_untrusted"),
+        ("empty-success", "antigravity_no_delivery"),
+        ("worktree-edit", "exit_0"),
         ("slow", "timeout"),
         ("invalid-flag", "antigravity_invalid_invocation"),
         ("catalog-mismatch", "antigravity_model_unavailable"),
     ],
 )
-def test_antigravity_worker_failures_preserve_honest_outcome(tmp_path, prompt, expected):
+def test_antigravity_worker_preserves_honest_outcome(tmp_path, prompt, expected):
     worker_root = tmp_path / "worker"
     agy = _fake_antigravity(tmp_path / "agy")
     settings = tmp_path / "agy-home/.gemini/antigravity-cli/settings.json"
@@ -558,6 +575,9 @@ def test_antigravity_worker_failures_preserve_honest_outcome(tmp_path, prompt, e
     spec["argv"] = antigravity.build_launch(str(agy), task, Path(spec["cwd"])).argv
     if prompt == "invalid-flag":
         spec["argv"].insert(1, "--dangerously-skip-permissions")
+    if prompt in {"empty-success", "worktree-edit", "tool-denied-partial"}:
+        _init_git_worktree(Path(spec["cwd"]))
+        spec["timeout_seconds"] = 10
     worker = AgentWorker(
         WorkerConfig(
             worker_root=worker_root,
@@ -566,12 +586,169 @@ def test_antigravity_worker_failures_preserve_honest_outcome(tmp_path, prompt, e
             cancel_grace_seconds=1,
             antigravity_binary=str(agy),
             antigravity_home=settings.parents[2],
+            antigravity_require_trusted_worktree=prompt == "trust-not-approved",
         )
     )
     assert worker._execute(spec, artifact)
     result = json.loads((artifact / "status.json").read_text(encoding="utf-8"))
-    assert result["state"] == "failed"
+    assert result["state"] == ("completed" if prompt == "worktree-edit" else "failed")
     assert result["stop_reason"] == expected
     assert result["quota_after"]["status"] == "unknown"
-    if prompt in {"invalid-flag", "catalog-mismatch"}:
+    if prompt in {"invalid-flag", "catalog-mismatch", "trust-not-approved"}:
         assert not (artifact / "started.json").exists()
+    if prompt in {"empty-success", "tool-denied", "tool-denied-partial", "unverified-success"}:
+        assert result["exit_code"] == 0
+        assert result["session_id"] == "agy-session"
+        assert "DO NOT EXPOSE" not in json.dumps(result)
+    if prompt == "tool-denied-partial":
+        assert result["provider_outcome"]["worktree"] == "changes_present"
+        assert result["provider_outcome"]["diagnostic"] == "antigravity_permission_denied"
+        assert (Path(spec["cwd"]) / "edited.txt").is_file()
+    if prompt == "unverified-success":
+        assert result["provider_outcome"]["worktree"] == "unknown"
+        assert result["provider_outcome"]["response_present"] is False
+    if prompt in {"empty-success", "worktree-edit"}:
+        assert result["provider_outcome"]["response_present"] is False
+        assert result["provider_outcome"]["worktree"] == (
+            "changes_present" if prompt == "worktree-edit" else "no_changes"
+        )
+
+
+def _init_git_worktree(path: Path) -> None:
+    for args in (
+        ["init", "-q"],
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_antigravity_pool_checks_exact_clean_checkout_and_release_identity(tmp_path, monkeypatch, residual):
+    monkeypatch.setattr(worker_module.antigravity_containment, "exclusive_cgroup_empty", lambda: True)
+    worker_root = tmp_path / "worker"
+    agy = _fake_antigravity(tmp_path / "agy")
+    settings = tmp_path / "agy-home/.gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    artifact = _write_launch(worker_root, "pooled", _fake_opencode(tmp_path / "opencode"))
+    spec = json.loads((artifact / "launch.json").read_text())
+    worktree = worker_root / "worktrees" / ".antigravity-slots" / "slot-1"
+    worktree.parent.mkdir()
+    Path(spec["cwd"]).rename(worktree)
+    _init_git_worktree(worktree)
+    exact_sha = subprocess.run(
+        ["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, check=True, text=True
+    ).stdout.strip()
+    task = {"model": "antigravity/gemini-4-neon-medium", "prompt": "worktree-edit"}
+    spec.update(task, cwd=str(worktree), executor="antigravity", provider="antigravity")
+    spec["argv"] = antigravity.build_launch(str(agy), task, worktree).argv
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(tmp_path / "opencode-home"),
+            antigravity_binary=str(agy),
+            antigravity_home=settings.parents[2],
+            antigravity_pool_enabled=True,
+        ),
+    )
+    settings.write_text('{"useG1Credits":false}')
+    spec["base_sha"] = exact_sha
+    assert worker._execute(spec, artifact)
+    status = artifact / "status.json"
+    assert json.loads(status.read_text())["stop_reason"] == "antigravity_workspace_untrusted"
+    assert not (artifact / "started.json").exists()
+    settings.write_text(json.dumps({"useG1Credits": False, "trustedWorkspaces": [str(worktree)]}))
+
+    spec["base_sha"] = "0" * 40
+    assert worker._execute(spec, artifact)
+    assert json.loads(status.read_text())["stop_reason"] == "antigravity_pool_checkout_unverified"
+    assert not (artifact / "started.json").exists()
+
+    if residual:
+        monkeypatch.setattr(
+            worker_module.antigravity_containment,
+            "exclusive_cgroup_empty",
+            lambda: not (worktree / "edited.txt").exists(),
+        )
+    spec["base_sha"] = exact_sha
+    assert worker._execute(spec, artifact)
+    result = json.loads(status.read_text())
+    assert (worktree / "edited.txt").is_file()
+    if residual:
+        assert result["state"] == "failed"
+        assert result["stop_reason"] == "antigravity_pool_cleanup_unverified"
+        assert "pool_release" not in result
+        return
+    assert result["state"] == "completed"
+    assert result["pool_release"] == {
+        "proof": worker_module.antigravity_containment.PROOF,
+        "task_id": spec["task_id"],
+        "run_id": spec["run_id"],
+        "workdir": str(worktree),
+    }
+
+
+def test_pilot_fails_closed_for_opencode_while_worker_containment_is_unknown(tmp_path, monkeypatch):
+    cfg = {"worker_root": tmp_path, "home": str(tmp_path / "home"), "antigravity_pool_enabled": True}
+    with pytest.raises(ValueError, match="exactly one"):
+        WorkerConfig(**cfg, max_concurrency=2)
+    worker = AgentWorker(WorkerConfig(**cfg))
+    monkeypatch.setattr(worker_module.antigravity_containment, "exclusive_cgroup_empty", lambda: False)
+    artifact = _write_launch(tmp_path, "opencode_no_overlap", _fake_opencode(tmp_path / "opencode"))
+    spec = json.loads((artifact / "launch.json").read_text())
+    assert worker._execute(spec, artifact)
+    status = json.loads((artifact / "status.json").read_text())
+    assert status["stop_reason"] == "worker_containment_unverified"
+    assert not (artifact / "started.json").exists()
+    assert "pool_release" not in status
+
+
+@pytest.mark.parametrize(
+    ("prompt", "checkout", "expects", "reason"),
+    [
+        ("ok", True, "auto", "exit_0"),
+        ("ok", True, "response", "exit_0"),
+        ("ok", True, "worktree_changes", "antigravity_expected_patch_missing"),
+        ("ok", False, "worktree_changes", "antigravity_expected_patch_unverified"),
+        ("worktree-edit", True, "worktree_changes", "antigravity_expected_patch_missing"),
+        ("stage-patch", True, "worktree_changes", "exit_0"),
+        ("worktree-edit", True, "response", "antigravity_expected_response_missing"),
+    ],
+)
+def test_antigravity_stop_reason_respects_caller_expectation(tmp_path, prompt, checkout, expects, reason):
+    worker_root = tmp_path / "worker"
+    agy = _fake_antigravity(tmp_path / "agy")
+    settings = tmp_path / "agy-home/.gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"useG1Credits":false}', encoding="utf-8")
+    artifact = _write_launch(worker_root, "expected_result", _fake_opencode(tmp_path / "unused"))
+    spec = json.loads((artifact / "launch.json").read_text())
+    cwd = Path(spec["cwd"])
+    if checkout:
+        _init_git_worktree(cwd)
+    task = {"model": "antigravity/gemini-4-neon-medium", "prompt": prompt}
+    spec.update(task, executor="antigravity", provider="antigravity", expected_result=expects)
+    spec["argv"] = antigravity.build_launch(str(agy), task, cwd).argv
+    worker = AgentWorker(
+        WorkerConfig(
+            worker_root=worker_root,
+            home=str(tmp_path / "opencode-home"),
+            antigravity_binary=str(agy),
+            antigravity_home=settings.parents[2],
+        ),
+    )
+    assert worker._execute(spec, artifact)
+    outcome = json.loads((artifact / "status.json").read_text())
+    assert outcome["exit_code"] == 0
+    assert outcome["state"] == ("completed" if reason == "exit_0" else "failed")
+    assert outcome["stop_reason"] == reason
+    assert outcome["provider_quota"]["after"]["status"] == "observed"

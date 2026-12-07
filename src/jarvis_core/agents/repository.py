@@ -48,6 +48,7 @@ class AgentRepository:
         worktree: str | None,
         base_ref: str | None = None,
         base_sha: str | None = None,
+        expected_result: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a queued task. Return ``(row, created)``; an identical retry is idempotent."""
 
@@ -63,9 +64,9 @@ class AgentRepository:
                 INSERT INTO agent_tasks(
                     id, run_id, request_hash, project, project_path, executor, provider,
                     model, reasoning, subscription, prompt, timeout_seconds, branch, worktree,
-                    base_ref, base_sha,
+                    base_ref, base_sha, metrics_json,
                     status, created_at, queued_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
                 """,
                 (
                     task_id,
@@ -84,6 +85,7 @@ class AgentRepository:
                     worktree,
                     base_ref,
                     base_sha,
+                    json.dumps({"expected_result": expected_result}) if expected_result is not None else None,
                     now,
                     now,
                 ),
@@ -196,6 +198,17 @@ class AgentRepository:
             (branch, base_sha, base_ref, workdir, task_id),
         )
 
+    def archive_worktree(self, task_id: str, run_id: str, old: str, new: str) -> None:
+        """Keep terminal worktree lineage pointing at the preserved checkout."""
+        with self.db.transaction() as conn:
+            updated = conn.execute(
+                "UPDATE agent_tasks SET workdir=? WHERE id=? AND run_id=? AND workdir=? "
+                "AND executor='antigravity' AND status IN ('completed','failed','cancelled','interrupted')",
+                (new, task_id, run_id, old),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("Antigravity worktree archive no longer matches the terminal task")
+
     def heartbeat(self, task_id: str, *, at: str | None = None) -> None:
         self.db.execute(
             "UPDATE agent_tasks SET heartbeat_at=? WHERE id=? AND status IN ('starting','running')",
@@ -280,6 +293,13 @@ class AgentRepository:
             if existing["status"] in TERMINAL_STATUSES:
                 # Terminal state is immutable; a late cleanup must not overwrite it.
                 return dict(existing)
+            # Keep the caller's acceptance contract across terminalization.
+            try:
+                metadata = json.loads(existing["metrics_json"] or "{}")
+            except (TypeError, ValueError):
+                metadata = {}
+            if isinstance(metadata, dict) and "expected_result" in metadata:
+                metrics = {**metrics, "expected_result": metadata["expected_result"]}
             conn.execute(
                 """
                 UPDATE agent_tasks SET

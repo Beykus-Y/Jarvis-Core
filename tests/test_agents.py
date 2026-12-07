@@ -1936,3 +1936,129 @@ async def test_git_sync_shutdown_does_not_unlink_replaced_socket(agent_cfg, tmp_
     finally:
         replacement.close()
         path.unlink()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_worker_outcome_round_trips_to_mcp_and_terminal_event(agent_cfg, tmp_path):
+    supervisor = AgentSupervisor(agent_cfg)
+    runtime = JarvisRuntime(agent_cfg)
+    supervisor.db.open()
+    runtime.db.open()
+    try:
+        task, _ = supervisor.repository.create(
+            task_id="agy_outcome_test",
+            run_id="run_outcome_test",
+            request_hash="test",
+            project="demo",
+            project_path=str(tmp_path),
+            executor="antigravity",
+            provider="antigravity",
+            model="antigravity/gemini-4-neon-medium",
+            reasoning="medium",
+            subscription=None,
+            prompt="A synthetic supervisor boundary test.",
+            timeout_seconds=30,
+            branch=None,
+            worktree=None,
+        )
+        expected = {
+            "worktree": "changes_present",
+            "response_present": False,
+            "diagnostic": "antigravity_permission_denied",
+        }
+        stop_reason = "antigravity_permission_denied_partial"
+        await supervisor._finalize_worker(
+            task,
+            {
+                "task_dir": str(tmp_path),
+                "stdout_path": str(tmp_path / "stdout"),
+                "stderr_path": str(tmp_path / "stderr"),
+            },
+            {
+                "state": "failed",
+                "exit_code": 0,
+                "stop_reason": stop_reason,
+                "provider_outcome": {**expected, "untrusted_raw_data": "sensitive-canary"},
+            },
+        )
+        task_id = task["id"]
+        assert runtime.agents.status(task_id)["metrics"]["provider_outcome"] == expected
+        assert runtime.agents.result(task_id)["metrics"]["provider_outcome"] == expected
+        row = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.failed' AND data_json LIKE ?", (f"%{task_id}%",)
+        )
+        assert row is not None
+        payload = json.loads(row["data_json"])
+        validate_event("task.failed", payload)
+        assert payload["stop_reason"] == stop_reason
+        assert payload["provider_outcome"] == expected
+        assert "sensitive-canary" not in row["data_json"]
+    finally:
+        runtime.db.close()
+        supervisor.db.close()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_expected_patch_survives_queue_and_old_worker_terminal(agent_cfg, tmp_path):
+    cfg = replace(
+        agent_cfg,
+        worker_root=tmp_path / "worker",
+        executor_user="jarvis-test",
+        antigravity_binary="/opt/test/agy",
+        antigravity_allowed_models=("antigravity/gemini-4-neon-medium",),
+    )
+    runtime = JarvisRuntime(cfg)
+    runtime.maintenance.initialize()
+    runtime.db.open()
+    supervisor = AgentSupervisor(cfg)
+    supervisor.db.open()
+    try:
+        request = {
+            "project": "demo",
+            "executor": "antigravity",
+            "model": "antigravity/gemini-4-neon-medium",
+            "task_id": "expected_patch",
+            "prompt": "Make the tested change.",
+            "expected_result": "worktree_changes",
+        }
+        queued = runtime.agents.start(**request)
+        assert queued["expected_result"] == "worktree_changes"
+        assert runtime.agents.start(**request)["idempotent"] is True
+        from jarvis_core.errors import AgentTaskConflict
+
+        with pytest.raises(AgentTaskConflict):
+            runtime.agents.start(**{**request, "expected_result": "auto"})
+        task = supervisor.repository.claim_next()
+        assert task is not None
+        supervisor.repository.record_quota_before(task["id"], {"status": "unknown"})
+
+        await supervisor._finalize_worker(
+            task,
+            {
+                "task_dir": str(tmp_path),
+                "stdout_path": str(tmp_path / "stdout"),
+                "stderr_path": str(tmp_path / "stderr"),
+            },
+            {
+                "state": "completed",
+                "exit_code": 0,
+                "stop_reason": "exit_0",
+                "summary": "Merely a response.",
+                "provider_outcome": {"worktree": "no_changes", "response_present": True, "diagnostic": None},
+            },
+        )
+        result = runtime.agents.result(task["id"])
+        assert result["expected_result"] == "worktree_changes"
+        assert result["status"] == "failed"
+        assert result["stop_reason"] == "antigravity_expected_patch_unverified"
+        row = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.failed' AND data_json LIKE ?",
+            (f"%{task['id']}%",),
+        )
+        assert row is not None
+        payload = json.loads(row["data_json"])
+        validate_event("task.failed", payload)
+        assert payload["stop_reason"] == result["stop_reason"]
+    finally:
+        supervisor.db.close()
+        runtime.db.close()

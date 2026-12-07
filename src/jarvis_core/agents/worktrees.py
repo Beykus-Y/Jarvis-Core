@@ -36,10 +36,13 @@ class WorktreeManager:
         base_sha: str | None,
         retry_worktree: str | None = None,
         run_id: str | None = None,
+        pool_path: Path | None = None,
     ) -> tuple[Path, str, str]:
         project_path = project_path.resolve()
         env = child_environment()
         env["GIT_TERMINAL_PROMPT"] = "0"
+        if pool_path is not None:
+            env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         # Trust only the configured repository root and this task's worktree.
         env["GIT_CONFIG_COUNT"] = "1"
         env["GIT_CONFIG_KEY_0"] = "safe.directory"
@@ -67,15 +70,21 @@ class WorktreeManager:
         task_id = validate_task_id(task_id)
         if task_id in {".", ".."}:
             raise WorktreeError("task ID cannot name a parent or current directory")
-        worktree_path = self.settings.resolved_worktrees_root.resolve() / task_id
+        root = self.settings.resolved_worktrees_root.resolve()
+        worktree_path = pool_path or root / task_id
+        if pool_path is not None and (
+            pool_path.parent != root / ".antigravity-slots" or pool_path.name not in {"slot-1", "slot-2", "slot-3"}
+        ):
+            raise WorktreeError("invalid Antigravity pool path")
         if os.path.lexists(worktree_path):
             if run_id is None or retry_worktree != str(worktree_path) or base_sha is None:
                 raise WorktreeError(f"worktree path already exists for task {task_id}")
-            self._verify_retry(project_path, worktree_path, branch_name, base_sha.lower(), run_id, env)
+            self._verify_retry(project_path, worktree_path, branch_name, base_sha.lower(), run_id, env, task_id=task_id)
             return worktree_path, branch_name, base_sha.lower()
         if retry_worktree is not None:
             raise WorktreeError("prepared worktree is missing; refusing to recreate it on retry")
-        ensure_shared_dir(worktree_path.parent, self.settings.executor_group)
+        if pool_path is None:
+            ensure_shared_dir(worktree_path.parent, self.settings.executor_group)
         branch_check = subprocess.run(
             [
                 "git",
@@ -139,6 +148,7 @@ class WorktreeManager:
             "git",
             "-c",
             f"safe.directory={project_path}",
+            *([] if pool_path is None else ["-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"]),
             "-C",
             str(project_path),
             "worktree",
@@ -167,8 +177,72 @@ class WorktreeManager:
             ensure_shared_dir(worktree_path, self.settings.executor_group)
             make_tree_group_writable(worktree_path, self.settings.executor_group)
         if run_id is not None:
-            self._remember(project_path, worktree_path, branch_name, base_sha, run_id)
+            self._remember(project_path, worktree_path, branch_name, base_sha, run_id, task_id=task_id)
         return worktree_path, branch_name, base_sha
+
+    @staticmethod
+    def verify_pool_base(project: Path, base_sha: str | None) -> None:
+        if not base_sha or len(base_sha) not in {40, 64} or any(ch not in "0123456789abcdef" for ch in base_sha):
+            raise WorktreeError("Antigravity pool requires a full verified SHA")
+        env = child_environment()
+        env.update(
+            GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"
+        )
+        try:
+            ancestry = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"safe.directory={project}",
+                    "-C",
+                    str(project),
+                    "merge-base",
+                    "--is-ancestor",
+                    base_sha,
+                    "refs/remotes/origin/DEV",
+                ],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorktreeError("could not verify Antigravity task base against origin/DEV") from exc
+        if ancestry.returncode != 0:
+            raise WorktreeError("Antigravity pool requires a verified origin/DEV commit")
+
+    @staticmethod
+    def archive_pool_worktree(project: Path, slot: Path, destination: Path) -> None:
+        env = child_environment()
+        env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"safe.directory={project}",
+                    "-c",
+                    f"core.hooksPath={os.devnull}",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-C",
+                    str(project),
+                    "worktree",
+                    "move",
+                    str(slot),
+                    str(destination),
+                ],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorktreeError("Antigravity worktree archive interrupted") from exc
+        if result.returncode != 0:
+            raise WorktreeError("Antigravity worktree archive failed")
 
     def _record_root(self) -> Path:
         # Only the control services can access data_dir; the shared worker
@@ -195,17 +269,27 @@ class WorktreeManager:
             **self._identity(path),
         }
 
-    def _remember(self, project_path: Path, path: Path, branch: str, base_sha: str, run_id: str) -> None:
+    def _remember(
+        self, project_path: Path, path: Path, branch: str, base_sha: str, run_id: str, *, task_id: str
+    ) -> None:
         root = self._record_root()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         record = self._record(project_path, path, branch, base_sha, run_id)
-        secure_atomic_write(root, root / f"{path.name}.json", json.dumps(record).encode(), mode=0o600)
+        secure_atomic_write(root, root / f"{task_id}.json", json.dumps(record).encode(), mode=0o600)
 
     def _verify_retry(
-        self, project_path: Path, path: Path, branch: str, base_sha: str, run_id: str, env: dict[str, str]
+        self,
+        project_path: Path,
+        path: Path,
+        branch: str,
+        base_sha: str,
+        run_id: str,
+        env: dict[str, str],
+        *,
+        task_id: str,
     ) -> None:
         root = self._record_root()
-        record = secure_read_json(root, root / f"{path.name}.json", allowed_uids={os.getuid()}, max_bytes=8192)
+        record = secure_read_json(root, root / f"{task_id}.json", allowed_uids={os.getuid()}, max_bytes=8192)
         if record is None or record != self._record(project_path, path, branch, base_sha, run_id):
             raise WorktreeError("existing worktree is not owned by this run")
         try:
