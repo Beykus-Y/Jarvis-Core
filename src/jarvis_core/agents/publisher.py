@@ -9,6 +9,7 @@ from typing import Any
 from ..db import Database
 from ..events import EventService
 from ..timeutil import isoformat, parse_iso, utcnow
+from .antigravity import normalize_outcome
 from .quota import (
     QUOTA_SCHEMA_VERSION,
     QUOTA_SCOPE,
@@ -141,6 +142,9 @@ class AgentEventPublisher:
         }
         if row["executor"] == "antigravity":
             data["provider_quota"] = metrics.get("provider_quota", {"before": None, "after": None})
+            outcome = normalize_outcome(metrics.get("provider_outcome"))
+            if outcome is not None:
+                data["provider_outcome"] = outcome
         if row["status"] == "completed":
             data["label"] = None
             data["completed_at"] = finished_at

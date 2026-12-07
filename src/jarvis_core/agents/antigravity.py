@@ -295,6 +295,58 @@ def classify_diagnostics(text: str) -> str | None:
     return None
 
 
+DIAGNOSTICS = (
+    "antigravity_authentication_required",
+    "antigravity_quota_or_rate_limit",
+    "antigravity_workspace_untrusted",
+    "antigravity_permission_denied",
+)
+
+
+def normalize_outcome(value: object) -> dict[str, str | bool | None] | None:
+    """Expose only fixed status enums and booleans from the isolated worker."""
+    if not isinstance(value, dict):
+        return None
+    worktree, response, diagnostic = (value.get(name) for name in ("worktree", "response_present", "diagnostic"))
+    return {
+        "worktree": worktree if worktree in ("changes_present", "no_changes", "unknown") else "unknown",
+        "response_present": response if type(response) is bool else False,
+        "diagnostic": diagnostic if diagnostic in DIAGNOSTICS else None,
+    }
+
+
+# Seen in v1.5.24 task history; output has no reliable generic exit status.
+# Allow only the anchored provider envelope for run_command when no error field exists.
+_PERMISSION_ENVELOPE = re.compile(
+    r"\Apermission check failed[\s:]+(?:[^\r\n]{0,800}?\b)?user denied permission(?:\b|\Z)", re.I
+)
+
+
+def _tool_diagnostic(tool: dict) -> str | None:
+    error = tool.get("error")
+    if isinstance(error, str) and error:
+        return classify_diagnostics(error[:8192])
+    output = tool.get("output")
+    if tool.get("name") == "run_command" and isinstance(output, str) and _PERMISSION_ENVELOPE.match(output[:1024]):
+        return "antigravity_permission_denied"
+    return None
+
+
+def classify_stderr(text: str) -> str | None:
+    for line in text.splitlines():
+        # Restrict free-form stderr similarly: a bare code or arbitrary command
+        # output is not positive evidence of an infrastructure denial.
+        if _PERMISSION_ENVELOPE.match(line) or re.match(
+            r"^(?:error: )?(?:authentication required|not authenticated|untrusted workspace|"
+            r"workspace is not trusted|trust this workspace|tool requires approval|"
+            r"(?:http(?: error)?|status(?: code)?)[ :]+429|resource_exhausted)(?:\b|$)",
+            line.strip(),
+            re.I,
+        ):
+            return classify_diagnostics(line[:8192])
+    return None
+
+
 def parse_output(path: Path, *, summary_limit: int = 64 * 1024) -> AntigravityUsage:
     usage = AntigravityUsage(errors=[])
     for event in _events(path):
@@ -318,11 +370,9 @@ def parse_output(path: Path, *, summary_limit: int = 64 * 1024) -> AntigravityUs
                 continue
             tool = step.get("tool_info")
             if isinstance(tool, dict):
-                # Only classify structured tool diagnostics, never the agent's natural-language response.
-                for field in ("error", "output"):
-                    value = tool.get(field)
-                    if isinstance(value, str) and (diagnostic := classify_diagnostics(value[:8192])):
-                        usage.diagnostic = usage.diagnostic or diagnostic
+                diagnostic = _tool_diagnostic(tool)
+                if diagnostic:
+                    usage.diagnostic = usage.diagnostic or diagnostic
         elif event_type == "result" and isinstance((result := event.get("result")), dict):
             end = result.get("status")
             usage.terminal_observed = isinstance(end, str) and bool(end)

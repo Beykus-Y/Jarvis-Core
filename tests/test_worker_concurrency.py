@@ -196,13 +196,13 @@ if prompt == "slow":
     time.sleep(5)
 if prompt == "denied":
     print("tool requires approval", file=sys.stderr)
-if prompt == "tool-denied":
+if prompt in {"tool-denied", "tool-denied-partial"}:
     print(json.dumps({"event":"step_update","step_update":{"step_type":"tool","state":"DONE",
           "tool_info":{"name":"run_command","output":"permission check failed: user denied permission -- DO NOT EXPOSE"}}}))
-if prompt == "worktree-edit":
+if prompt in {"worktree-edit", "tool-denied-partial"}:
     with open("edited.txt", "w") as file:
         file.write("verified")
-response = "" if prompt in {"empty-success", "worktree-edit"} else "done"
+response = "" if prompt in {"empty-success", "worktree-edit", "unverified-success"} else "done"
 print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":response,"usage":{"input_tokens":3}}}), flush=True)
 """,
         encoding="utf-8",
@@ -547,6 +547,8 @@ def test_worker_concurrency_defaults_to_one(monkeypatch, tmp_path):
         ("no-auth", "antigravity_authentication_required"),
         ("denied", "antigravity_permission_denied"),
         ("tool-denied", "antigravity_permission_denied"),
+        ("tool-denied-partial", "antigravity_permission_denied_partial"),
+        ("unverified-success", "antigravity_delivery_unverified"),
         ("trust-not-approved", "antigravity_workspace_untrusted"),
         ("empty-success", "antigravity_no_delivery"),
         ("worktree-edit", "exit_0"),
@@ -571,7 +573,7 @@ def test_antigravity_worker_preserves_honest_outcome(tmp_path, prompt, expected)
     spec["argv"] = antigravity.build_launch(str(agy), task, Path(spec["cwd"])).argv
     if prompt == "invalid-flag":
         spec["argv"].insert(1, "--dangerously-skip-permissions")
-    if prompt in {"empty-success", "worktree-edit"}:
+    if prompt in {"empty-success", "worktree-edit", "tool-denied-partial"}:
         _init_git_worktree(Path(spec["cwd"]))
         spec["timeout_seconds"] = 10
     worker = AgentWorker(
@@ -592,10 +594,17 @@ def test_antigravity_worker_preserves_honest_outcome(tmp_path, prompt, expected)
     assert result["quota_after"]["status"] == "unknown"
     if prompt in {"invalid-flag", "catalog-mismatch", "trust-not-approved"}:
         assert not (artifact / "started.json").exists()
-    if prompt in {"empty-success", "tool-denied"}:
+    if prompt in {"empty-success", "tool-denied", "tool-denied-partial", "unverified-success"}:
         assert result["exit_code"] == 0
         assert result["session_id"] == "agy-session"
         assert "DO NOT EXPOSE" not in json.dumps(result)
+    if prompt == "tool-denied-partial":
+        assert result["provider_outcome"]["worktree"] == "changes_present"
+        assert result["provider_outcome"]["diagnostic"] == "antigravity_permission_denied"
+        assert (Path(spec["cwd"]) / "edited.txt").is_file()
+    if prompt == "unverified-success":
+        assert result["provider_outcome"]["worktree"] == "unknown"
+        assert result["provider_outcome"]["response_present"] is False
     if prompt in {"empty-success", "worktree-edit"}:
         assert result["provider_outcome"]["response_present"] is False
         assert result["provider_outcome"]["worktree"] == (

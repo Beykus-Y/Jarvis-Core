@@ -1500,8 +1500,9 @@ class AgentSupervisor:
             metrics["provider_quota"] = (
                 status.get("provider_quota") or stored_metrics.get("provider_quota") or {"before": None, "after": None}
             )
-        if status.get("provider_outcome"):
-            metrics["provider_outcome"] = status["provider_outcome"]
+            outcome = antigravity.normalize_outcome(status.get("provider_outcome"))
+            if outcome is not None:
+                metrics["provider_outcome"] = outcome
         summary = status.get("summary") or status.get("error") or status.get("stop_reason") or state
         session_export = status.get("session_export_path")
         session_export_path = None

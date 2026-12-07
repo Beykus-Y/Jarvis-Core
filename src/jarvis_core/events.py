@@ -212,6 +212,25 @@ _AGENT_PROPERTIES = {
     "quota": _AGENT_QUOTA_SCHEMA,
     "quota_before": _QUOTA_SNAPSHOT_SCHEMA,
     "quota_after": {"anyOf": [_QUOTA_SNAPSHOT_SCHEMA, {"type": "null"}]},
+    "provider_outcome": {
+        "type": "object",
+        "description": "Bounded worker delivery evidence, not a task-quality verdict.",
+        "properties": {
+            "worktree": {"enum": ["changes_present", "no_changes", "unknown"]},
+            "response_present": {"type": "boolean"},
+            "diagnostic": {
+                "enum": [
+                    None,
+                    "antigravity_authentication_required",
+                    "antigravity_quota_or_rate_limit",
+                    "antigravity_workspace_untrusted",
+                    "antigravity_permission_denied",
+                ],
+            },
+        },
+        "required": ["worktree", "response_present", "diagnostic"],
+        "additionalProperties": False,
+    },
     "provider_quota": {
         "type": "object",
         "description": "Independent account model-group quota observations; not per-task consumption.",

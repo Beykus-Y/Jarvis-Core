@@ -855,8 +855,9 @@ class AgentWorker:
             session_id = parsed.session_id or session_id
             summary = parsed.summary or ("" if is_agy else read_tail(stdout_path, self.config.log_tail_bytes))
             if agy_result is not None:
-                diagnostic = antigravity.classify_diagnostics(read_tail(stderr_path, self.config.log_tail_bytes))
-                diagnostic = diagnostic or agy_result.diagnostic
+                diagnostic = agy_result.diagnostic or antigravity.classify_stderr(
+                    read_tail(stderr_path, self.config.log_tail_bytes)
+                )
                 after = (
                     antigravity_evidence.snapshot(workdir, env, expected=baseline)
                     if baseline is not None and not self._stop.is_set()
@@ -873,8 +874,11 @@ class AgentWorker:
                     "memory_limit": "failed",
                 }[reason]
                 stop_reason = reason
-            elif diagnostic and (not evidence or evidence["worktree"] != "changes_present" or exit_code != 0):
-                status, stop_reason = "failed", diagnostic
+            elif diagnostic:
+                status = "failed"
+                stop_reason = (
+                    f"{diagnostic}_partial" if evidence and evidence["worktree"] == "changes_present" else diagnostic
+                )
                 summary = ""
             elif agy_result is not None and (
                 exit_code != 0
@@ -884,8 +888,13 @@ class AgentWorker:
             ):
                 status, stop_reason = "failed", "antigravity_result_unverified"
                 summary = ""
-            elif evidence and not evidence["response_present"] and evidence["worktree"] == "no_changes":
-                status, stop_reason = "failed", "antigravity_no_delivery"
+            elif evidence and not evidence["response_present"] and evidence["worktree"] != "changes_present":
+                status = "failed"
+                stop_reason = (
+                    "antigravity_no_delivery"
+                    if evidence["worktree"] == "no_changes"
+                    else "antigravity_delivery_unverified"
+                )
             elif exit_code == 0:
                 status, stop_reason = "completed", "exit_0"
             else:

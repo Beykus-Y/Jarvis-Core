@@ -1936,3 +1936,63 @@ async def test_git_sync_shutdown_does_not_unlink_replaced_socket(agent_cfg, tmp_
     finally:
         replacement.close()
         path.unlink()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_worker_outcome_round_trips_to_mcp_and_terminal_event(agent_cfg, tmp_path):
+    supervisor = AgentSupervisor(agent_cfg)
+    runtime = JarvisRuntime(agent_cfg)
+    supervisor.db.open()
+    runtime.db.open()
+    try:
+        task, _ = supervisor.repository.create(
+            task_id="agy_outcome_test",
+            run_id="run_outcome_test",
+            request_hash="test",
+            project="demo",
+            project_path=str(tmp_path),
+            executor="antigravity",
+            provider="antigravity",
+            model="antigravity/gemini-4-neon-medium",
+            reasoning="medium",
+            subscription=None,
+            prompt="A synthetic supervisor boundary test.",
+            timeout_seconds=30,
+            branch=None,
+            worktree=None,
+        )
+        expected = {
+            "worktree": "changes_present",
+            "response_present": False,
+            "diagnostic": "antigravity_permission_denied",
+        }
+        stop_reason = "antigravity_permission_denied_partial"
+        await supervisor._finalize_worker(
+            task,
+            {
+                "task_dir": str(tmp_path),
+                "stdout_path": str(tmp_path / "stdout"),
+                "stderr_path": str(tmp_path / "stderr"),
+            },
+            {
+                "state": "failed",
+                "exit_code": 0,
+                "stop_reason": stop_reason,
+                "provider_outcome": {**expected, "untrusted_raw_data": "sensitive-canary"},
+            },
+        )
+        task_id = task["id"]
+        assert runtime.agents.status(task_id)["metrics"]["provider_outcome"] == expected
+        assert runtime.agents.result(task_id)["metrics"]["provider_outcome"] == expected
+        row = runtime.db.fetchone(
+            "SELECT data_json FROM event_occurrences WHERE name='task.failed' AND data_json LIKE ?", (f"%{task_id}%",)
+        )
+        assert row is not None
+        payload = json.loads(row["data_json"])
+        validate_event("task.failed", payload)
+        assert payload["stop_reason"] == stop_reason
+        assert payload["provider_outcome"] == expected
+        assert "sensitive-canary" not in row["data_json"]
+    finally:
+        runtime.db.close()
+        supervisor.db.close()

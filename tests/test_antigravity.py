@@ -247,3 +247,21 @@ def test_model_response_must_not_be_reclassified_as_permission_error(tmp_path):
         )
     )
     assert parse_output(output).diagnostic is None
+
+
+def test_tool_diagnostics_require_an_error_field_or_narrow_runtime_envelope(tmp_path):
+    output = tmp_path / "output.jsonl"
+    for tool, expected in (
+        ({"name": "read_file", "output": "customer 429 permission denied"}, None),
+        ({"name": "read_file", "output": "permission check failed: user denied permission"}, None),
+        ({"name": "run_command", "output": "example: permission check failed: user denied permission"}, None),
+        ({"name": "run_command", "output": "429\npermission denied"}, None),
+        (
+            {"name": "run_command", "output": "permission check failed: user denied permission"},
+            "antigravity_permission_denied",
+        ),
+        ({"name": "run_command", "error": "HTTP status 429"}, "antigravity_quota_or_rate_limit"),
+    ):
+        step = {"step_type": "tool", "state": "DONE", "tool_info": tool}
+        output.write_text(json.dumps({"event": "step_update", "step_update": step}))
+        assert parse_output(output).diagnostic == expected
