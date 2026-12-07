@@ -45,9 +45,12 @@ Jarvis Core — локальный процесс, который публику
 | --- | --- |
 | `jarvis.read` | discovery, ping, server info, task status/result, events/list |
 | `jarvis.write` | register_test_task, events/subscribe, events/unsubscribe |
+| `jarvis.maintenance` | operator-only drain and resume; omitted from OAuth defaults |
 
 `jarvis.read` требуется глобально для `/mcp`. Write-проверки выполняются в
-каждом обработчике. Read-only токен не может создать задачу или подписку.
+каждом обработчике. `jarvis.write` не даёт права на drain/resume; для этого
+нужно явно выданное `jarvis.maintenance`. При `auth_mode=none` эти MCP tools
+не регистрируются.
 
 ### Owner login
 
@@ -56,6 +59,10 @@ Jarvis Core — локальный процесс, который публику
 - Сравнение — constant-time.
 - Login page:
   - `Cache-Control: no-store`;
+  - `form-action` разрешает только `self` и точный ChatGPT callback
+    `https://chatgpt.com/connector_platform_oauth_redirect`; wildcard запрещён;
+  - успешный POST отвечает `303 See Other`, чтобы Edge корректно выполнил
+    redirect после пароля;
   - CSP `default-src 'none'; form-action 'self'; frame-ancestors 'none'`;
   - `X-Frame-Options: DENY`;
   - `Referrer-Policy: no-referrer`;
@@ -84,6 +91,37 @@ Jarvis Core — локальный процесс, который публику
   Для публичного production стоит добавить allowlist при появлении реальных
   клиентов.
 
+## 2.1 Agent execution isolation
+
+- Control (MCP + supervisor) and executor worker are separate systemd units,
+  processes, and UIDs. The public MCP request never owns the agent process.
+- Control runs as `jarvis-core`; worker runs as dedicated `jarvis-exec`.
+  Neither runs as `jarvis`. `ProtectHome=true` prevents access to
+  `/home/jarvis`, GitHub credentials, SSH keys, and user OpenCode auth.
+- `/var/lib/jarvis-core` is 0700 `jarvis-core`; the worker cannot read SQLite,
+  `secrets.key`, control env, OAuth control data, or control HOME.
+- The worker env file is separate from the control env. It contains no
+  `JARVIS_DATA_DIR`, DB path, OAuth password hash, or webhook secrets.
+- OpenCode runs under `jarvis-exec` with its own HOME and minimal sanitized
+  environment; control secrets are not forwarded.
+- The public MCP accepts only a project name under `JARVIS_PROJECTS_ROOT`, an
+  exact allowlisted `provider/model`, and bounded prompt/timeout fields. It does
+  not accept paths, shell, SSH, or CLI flags.
+- Every real task uses an isolated git worktree under `JARVIS_WORKTREES_ROOT`.
+- The worker owns the OpenCode process group and kills it on timeout/cancel/
+  shutdown. The control supervisor handles only specs/heartbeats/cancel files.
+- The worker is a system unit and joins the system-level
+  `jarvisworkers.slice`, which owns the one shared `MemoryMax=2G`,
+  `CPUQuota=200%` budget. A same-named user-manager slice is a different cgroup
+  hierarchy; the old user executor must be stopped before cutover. There is no
+  per-agent or per-worker second 2 CPU/2 GiB limit. Initial concurrency is 1.
+- Large stdout/stderr/session artifacts stay under the task artifact root and are
+  served only through bounded offset/limit log tools.
+- A crashed/unknown process outcome becomes `interrupted`; it is never retried
+  automatically when duplicate side effects are possible.
+- Google Sheets/Google API access is absent by design; the orchestrator owns the
+  global journal.
+
 ## 3. MCP surface
 
 Разрешены только:
@@ -96,18 +134,44 @@ Jarvis Core — локальный процесс, который публику
 - `events/list`
 - `events/subscribe`
 - `events/unsubscribe`
+- `list_agent_executors`
+- `list_agent_models`
+- `start_agent_task`
+- `get_agent_task_status`
+- `get_agent_task_result`
+- `get_agent_task_log`
+- `cancel_agent_task`
+- `list_active_agent_tasks`
+- `get_agent_limits`
 
-Запрещено добавлять:
+Публичный MCP не предоставляет shell. Реальный OpenCode worker может использовать
+собственные инструменты внутри изолированного worktree в рамках разрешённого
+проекта; это поведение самого агента, а не MCP-инструмент и не произвольный
+shell от публичного клиента.
+
+Запрещено добавлять в MCP:
 
 - Bash/shell;
 - произвольное чтение/запись файлов;
 - запуск кода;
 - управление системой;
 - доступ к чужим репозиториям/конфигурациям;
-- реальные ИИ-модели на этапе 0.1.
+- реальные модели вне точного allowlist и без разрешения владельца.
 
 `register_test_task` не принимает команд, путей или URL. Это только запись в
 SQLite с задержкой и генерацией события.
+
+`start_agent_task` не принимает произвольный путь/команду: только allowlisted
+project name и точный provider/model. Реальное исполнение происходит в
+отдельном worker-процессе под UID `jarvis-exec`, а не в MCP/supervisor.
+
+`sync_project` и `start_agent_task(remote_branch=...)` (либо с каноническим
+`base_ref=refs/remotes/origin/<branch>`) обращаются только к
+настроенному `origin` allowlist-проекта и одному проверенному имени branch.
+Fetch выполняется без интерактивного prompt, тегов и submodule; ref обновляется
+только после проверки fast-forward. Оба пути проходят maintenance admission и
+общий межпроцессный lock проекта. Они не переключают `HEAD` и не изменяют
+активное дерево; task получает сохранённый commit SHA и создаёт worktree из него.
 
 ## 4. Webhook SSRF
 
@@ -228,7 +292,8 @@ Unit не устанавливается автоматически. См. `depl
 
 ## 11. Остаточные риски
 
-- Один owner и один процесс.
+- Один owner; MCP и supervisor — два процесса на одну SQLite-базу, без
+  multi-replica деплоя.
 - SQLite не заменяет внешний аудит-лог.
 - DCR без allowlist redirect-хостов.
 - In-memory login throttle.

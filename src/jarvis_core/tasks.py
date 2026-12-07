@@ -20,6 +20,7 @@ from .executors import (
     ExecutorAdapter,
     SimulatedTestExecutor,
 )
+from .maintenance import MaintenanceGate
 from .timeutil import isoformat, parse_iso, utcnow
 
 logger = logging.getLogger(__name__)
@@ -32,11 +33,13 @@ class TaskService:
         events: EventService,
         settings: Settings,
         *,
+        maintenance: MaintenanceGate | None = None,
         executor: ExecutorAdapter | None = None,
     ) -> None:
         self.db = db
         self.events = events
         self.settings = settings
+        self.maintenance = maintenance or MaintenanceGate(settings.data_dir / "maintenance.sqlite3")
         self.executor = executor or SimulatedTestExecutor()
         capabilities = self.executor.capabilities
         if (
@@ -45,7 +48,7 @@ class TaskService:
             or capabilities.arbitrary_file_access
             or capabilities.outbound_network
         ):
-            raise ValueError("Stage 0.1 permits only bounded simulation executors")
+            raise ValueError("Simulation mode permits only bounded simulation executors")
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stopping = False
 
@@ -62,11 +65,12 @@ class TaskService:
         now = utcnow()
         complete_at = now + timedelta(seconds=delay)
         task_id = "task_" + uuid.uuid4().hex[:20]
-        self.db.execute(
-            "INSERT INTO tasks(id, kind, label, status, created_at, complete_at) VALUES(?,?,?,?,?,?)",
-            (task_id, self.executor.name, label, "scheduled", isoformat(now), isoformat(complete_at)),
-        )
-        self.db.record_metric("tasks.created", at=isoformat(now))
+        async with self.maintenance.async_admission():
+            self.db.execute(
+                "INSERT INTO tasks(id, kind, label, status, created_at, complete_at) VALUES(?,?,?,?,?,?)",
+                (task_id, self.executor.name, label, "scheduled", isoformat(now), isoformat(complete_at)),
+            )
+            self.db.record_metric("tasks.created", at=isoformat(now))
         self._schedule(task_id, isoformat(complete_at))
         return self.get_task(task_id)
 

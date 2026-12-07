@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jarvis-core"
-version = "0.1.0"
+version = "0.2.14"
 description = "Local MCP server for orchestrating AI agents with MCP Events"
 readme = "README.md"
 requires-python = ">=3.10"

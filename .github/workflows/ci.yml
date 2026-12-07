@@ -1,0 +1,510 @@
+name: CI
+
+on:
+  push:
+    branches: [main, DEV]
+  pull_request:
+    branches: [main, DEV]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+      - name: Lint
+        run: ruff check src tests
+      - name: Format
+        run: ruff format --check src tests
+      - name: Tests
+        run: pytest -q
+  project-git-sync-systemd-acceptance:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install installed-runtime dependencies
+        run: python -m pip install .
+      - name: Exercise MCP and supervisor under separate systemd Git fences
+        run: python .github/scripts/accept_project_git_sync_systemd.py
+  package-candidate:
+    needs: test
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+      - name: Verify exact candidate source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          ruff check src tests
+          ruff format --check src tests
+          pytest -q
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install hash-pinned bundle builder tools
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          -r .github/offline-bundle-build-py310.txt
+
+      - name: Build immutable wheel
+        run: |
+          mkdir -p dist/wheel
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")" \
+            python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist/wheel .
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Create external canonical manifest
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          wheels = list(Path("dist/wheel").glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"expected one wheel, found {len(wheels)}")
+          wheel = wheels[0]
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          manifest = {
+              "schema_version": 1,
+              "repository": "Beykus-Y/Jarvis-Core",
+              "commit": os.environ["SOURCE_SHA"],
+              "artifact": {"id": wheel.name, "sha256": digest},
+              "attestations": {
+                  "ci": {"run_id": int(os.environ["GITHUB_RUN_ID"]), "conclusion": "unknown"},
+                  "schema_migration": {"from": 4, "to": 5, "fixture_result": "passed"},
+                  "backup_rollback_plan": "documented",
+              },
+          }
+          payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          Path("dist/release-manifest.json").write_bytes(payload)
+          PY
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build deterministic offline bundle and install from its wheelhouse
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          test "$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = 3.10
+          RUNTIME_PYTHON="/usr/bin/python3.10"
+          test -x "$RUNTIME_PYTHON"
+          "$RUNTIME_PYTHON" -c 'import platform,sys; assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 10) and platform.machine() == "x86_64"'
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")"
+          BUNDLE_ROOT=dist/offline/release
+          WHEELHOUSE="$BUNDLE_ROOT/wheelhouse"
+          VENV="$BUNDLE_ROOT/.venv"
+          mkdir -p "$WHEELHOUSE" "$BUNDLE_ROOT/src"
+          cp deploy/updater/runtime-requirements-py310-linux-x86_64.txt "$WHEELHOUSE/runtime-requirements.txt"
+          python - <<'PY'
+          import re
+          import tomli
+          from pathlib import Path
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+
+          lock = Path("deploy/updater/runtime-requirements-py310-linux-x86_64.txt").read_text(encoding="utf-8")
+          pins = {}
+          for line in lock.splitlines():
+              match = re.match(r"^([A-Za-z0-9_.-]+)==([^\\ ]+)", line)
+              if match:
+                  pins[re.sub(r"[-_.]+", "-", match.group(1).lower())] = Version(match.group(2))
+          requirements = tomli.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+          for raw in requirements:
+              requirement = Requirement(raw)
+              version = pins.get(re.sub(r"[-_.]+", "-", requirement.name.lower()))
+              if version is None or version not in requirement.specifier:
+                  raise SystemExit(f"runtime lock does not satisfy pyproject dependency: {raw}")
+          PY
+          python -m pip download --only-binary=:all: --require-hashes --no-deps \
+            --dest "$WHEELHOUSE" -r "$WHEELHOUSE/runtime-requirements.txt"
+          APP_WHEEL="$(find dist/wheel -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$APP_WHEEL"
+          cp "$APP_WHEEL" "$WHEELHOUSE/"
+          APP_VERSION="$(python -c 'import tomli; print(tomli.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          export APP_VERSION
+          APP_SHA256="$(sha256sum "$WHEELHOUSE/$(basename "$APP_WHEEL")" | cut -d' ' -f1)"
+          printf 'jarvis-core==%s --hash=sha256:%s\n' "$APP_VERSION" "$APP_SHA256" \
+            > "$WHEELHOUSE/app-wheel-requirements.txt"
+          "$RUNTIME_PYTHON" -m venv --copies "$VENV"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip install --no-index --no-compile \
+            --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$WHEELHOUSE/runtime-requirements.txt"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip install --no-index --no-compile \
+            --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$WHEELHOUSE/app-wheel-requirements.txt"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip check
+          python .github/scripts/write_installed_identity.py "$VENV" "$SOURCE_SHA"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
+          import platform
+          import sys
+          import cryptography
+          import mcp
+          import jarvis_core
+          from pathlib import Path
+
+          assert sys.prefix != sys.base_prefix
+          assert sys.version_info[:2] == (3, 10)
+          assert platform.machine() == "x86_64"
+          assert Path(jarvis_core.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          PY
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/jarvis-core" --help >/dev/null
+          cp -a src/jarvis_core "$BUNDLE_ROOT/src/"
+          find "$BUNDLE_ROOT/src" -type d -name __pycache__ -prune -exec rm -rf {} +
+          printf 'home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.10\n' > "$VENV/pyvenv.cfg"
+          "$RUNTIME_PYTHON" - "$VENV/bin/jarvis-core" <<'PY'
+          from pathlib import Path
+
+          import shutil
+          import sys
+
+          launcher = Path(sys.argv[1])
+          binary_dir = launcher.parent
+          python_wrapper = '''#!/bin/sh
+          set -eu
+          release_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+          python_bin=$(command -v python3.10) || { echo "CPython 3.10 is required" >&2; exit 127; }
+          export PYTHONPATH="$release_root/.venv/lib/python3.10/site-packages:$release_root/src"
+          export PYTHONNOUSERSITE=1
+          exec "$python_bin" -S "$@"
+          '''
+          cli_wrapper = '''#!/bin/sh
+          set -eu
+          bin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          exec "$bin_dir/python" -c 'import sys; from jarvis_core.cli import main; sys.exit(main())' "$@"
+          '''
+          launcher.write_text(cli_wrapper, encoding="utf-8")
+          launcher.chmod(0o755)
+          python = binary_dir / "python"
+          python.write_text(python_wrapper, encoding="utf-8")
+          python.chmod(0o755)
+          lib64 = binary_dir.parent / "lib64"
+          if lib64.is_symlink():
+              if lib64.readlink() != Path("lib"):
+                  raise SystemExit("venv contains an unexpected lib64 link")
+              lib64.unlink()
+          for entry in binary_dir.iterdir():
+              if entry.name not in {"python", "jarvis-core"}:
+                  if entry.is_dir() and not entry.is_symlink():
+                      shutil.rmtree(entry)
+                  else:
+                      entry.unlink()
+          base = binary_dir.parent / "lib" / "python3.10" / "site-packages"
+          for pattern in ("pip", "pip-*.dist-info", "setuptools", "setuptools-*.dist-info", "_distutils_hack"):
+              for entry in base.glob(pattern):
+                  if entry.is_dir() and not entry.is_symlink():
+                      shutil.rmtree(entry)
+                  else:
+                      entry.unlink()
+          PY
+          PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
+            'import jarvis_core; from pathlib import Path; assert Path(jarvis_core.__file__).resolve().is_relative_to(Path("dist/offline/release/.venv/lib/python3.10/site-packages").resolve())'
+          PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
+            'import os; from jarvis_core.installed_identity import get_installed_identity; identity=get_installed_identity()["core"]; assert identity["version"] == os.environ["APP_VERSION"] and identity["commit"] == os.environ["SOURCE_SHA"]'
+          PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/jarvis-core" --help >/dev/null
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
+          import json
+          import platform
+          import sys
+          import sysconfig
+          from pathlib import Path
+
+          target = {
+              "os": "Ubuntu 22.04",
+              "architecture": "x86_64",
+              "implementation": "CPython",
+              "python": "3.10",
+              "abi": "cp310",
+              "soabi": sysconfig.get_config_var("SOABI"),
+              "system_python": "python3.10",
+          }
+          if target["soabi"] != "cpython-310-x86_64-linux-gnu" or platform.machine() != "x86_64":
+              raise SystemExit("runtime interpreter does not match the documented fixture target")
+          Path("dist/offline/release/runtime-target.json").write_text(
+              json.dumps(target, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+          )
+          PY
+          python .github/scripts/build_offline_bundle.py "$BUNDLE_ROOT" \
+            "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst" \
+            --epoch "$SOURCE_DATE_EPOCH" --check-reproducible
+          python - "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst" <<'PY'
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          import zstandard
+
+          bundle = Path(sys.argv[1])
+          required = {
+              "release/.venv/bin/python",
+              "release/.venv/bin/jarvis-core",
+              "release/src/jarvis_core/__init__.py",
+              "release/runtime-target.json",
+              "release/.venv/share/jarvis-core/installed-identity.json",
+              "release/wheelhouse/runtime-requirements.txt",
+              "release/wheelhouse/app-wheel-requirements.txt",
+          }
+          observed: set[str] = set()
+          wheel_count = 0
+          total = 0
+          with bundle.open("rb") as compressed:
+              with zstandard.ZstdDecompressor().stream_reader(compressed) as stream:
+                  with tarfile.open(fileobj=stream, mode="r|") as archive:
+                      for member in archive:
+                          if not (member.isdir() or member.isfile()):
+                              raise SystemExit("offline bundle has a link or special tar member")
+                          observed.add(member.name)
+                          if member.isfile():
+                              total += member.size
+                              if total > 4 * 1024**3:
+                                  raise SystemExit("offline bundle exceeds the unpacked size limit")
+                              if member.name.startswith("release/wheelhouse/") and member.name.endswith(".whl"):
+                                  wheel_count += 1
+                  while stream.read(1024 * 1024):
+                      pass
+          if not required.issubset(observed) or wheel_count < 2:
+              raise SystemExit("offline bundle is missing its app/runtime wheelhouse layout")
+          PY
+          python - "$SOURCE_SHA" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          source_sha = sys.argv[1]
+          artifact = Path(f"dist/offline/jarvis-core-offline-{source_sha}.tar.zst")
+          target = json.loads(Path("dist/offline/release/runtime-target.json").read_text(encoding="utf-8"))
+          evidence = {
+              "schema_version": 1,
+              "kind": "unsigned-offline-bundle-candidate",
+              "repository": "Beykus-Y/Jarvis-Core",
+              "commit": source_sha,
+              "workflow_run": {
+                  "id": int(os.environ["GITHUB_RUN_ID"]),
+                  "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                  "conclusion": "unknown",
+              },
+              "artifact": {"id": artifact.name, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()},
+              "application_wheel_sha256": hashlib.sha256(
+                  next(Path("dist/wheel").glob("*.whl")).read_bytes()
+              ).hexdigest(),
+              "target": target,
+              "runtime_lock_sha256": hashlib.sha256(
+                  Path("deploy/updater/runtime-requirements-py310-linux-x86_64.txt").read_bytes()
+              ).hexdigest(),
+              "build_tools_lock_sha256": hashlib.sha256(
+                  Path(".github/offline-bundle-build-py310.txt").read_bytes()
+              ).hexdigest(),
+              "offline_install": "passed",
+          }
+          Path("dist/offline/candidate-evidence.json").write_bytes(
+              json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          )
+          PY
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Smoke test the built wheel with external manifest
+        run: |
+          APP_VERSION="$(python -c 'import tomli; print(tomli.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          export APP_VERSION
+          WHEEL="$(find dist/wheel -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$WHEEL"
+          SMOKE="$RUNNER_TEMP/jarvis-wheel-smoke"
+          python -m venv "$SMOKE"
+          "$SMOKE/bin/python" -m pip install "$WHEEL"
+          mkdir -p "$SMOKE/share/jarvis-core"
+          cp dist/release-manifest.json "$SMOKE/share/jarvis-core/release-manifest.json"
+          cp dist/offline/release/.venv/share/jarvis-core/installed-identity.json "$SMOKE/share/jarvis-core/installed-identity.json"
+          cd "$RUNNER_TEMP"
+          "$SMOKE/bin/python" - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          import jarvis_core
+          from jarvis_core.update_plan import prepare_update
+          from jarvis_core.installed_identity import get_installed_identity
+
+          assert Path(jarvis_core.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          manifest_path = Path(sys.prefix) / "share/jarvis-core/release-manifest.json"
+          assert manifest_path.is_file()
+          plan = prepare_update(os.environ["SOURCE_SHA"])
+          assert plan["manifest"]["state"] == "present_validated"
+          assert plan["declared"]["artifact_sha256"]
+          assert plan["verified"]["ci"] == "not_independently_verified"
+          assert plan["ready_to_apply"] is False
+          assert plan["apply"]["implemented"] is False
+          assert get_installed_identity()["core"]["version"] == os.environ["APP_VERSION"]
+          assert get_installed_identity()["core"]["commit"] == os.environ["SOURCE_SHA"]
+          PY
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Build independently installable updater runtime
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")"
+          mkdir -p dist/updater
+          python .github/scripts/build_updater_runtime.py \
+            --release-root dist/offline/release \
+            --source-root . \
+            --commit "$SOURCE_SHA" \
+            --epoch "$SOURCE_DATE_EPOCH" \
+            --output "dist/updater/jarvis-core-updater-runtime-${SOURCE_SHA}.tar.zst" \
+            --candidate-bundle "dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --evidence dist/updater/updater-evidence.json
+          python - "dist/updater/updater-evidence.json" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert evidence["commit"] == os.environ["SOURCE_SHA"]
+          assert evidence["workflow_run"] == {
+              "id": int(os.environ["GITHUB_RUN_ID"]),
+              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "conclusion": "unknown",
+          }
+          assert evidence["candidate_bundle"]["id"] == f"jarvis-core-offline-{os.environ['SOURCE_SHA']}.tar.zst"
+          assert len(evidence["candidate_bundle"]["sha256"]) == 64
+          PY
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Upload independent updater runtime candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-core-updater-runtime-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/updater/jarvis-core-updater-runtime-*.tar.zst
+            dist/updater/updater-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload manual-install bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-core-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/wheel/*.whl
+            dist/release-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload offline bundle candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-core-offline-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            dist/offline/*.tar.zst
+            dist/offline/candidate-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+  installed-runtime-systemd-acceptance:
+    needs: [package-candidate, bundle-install-acceptance]
+    if: needs.package-candidate.result == 'success' && needs.bundle-install-acceptance.result == 'success'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install only acceptance verifier dependency
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install "cryptography==44.0.3"
+      - name: Download the exact app bundle from this workflow run
+        uses: actions/download-artifact@v4
+        with:
+          name: jarvis-core-offline-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/jarvis-offline-candidate
+      - name: Download the exact independent updater runtime from this workflow run
+        uses: actions/download-artifact@v4
+        with:
+          name: jarvis-core-updater-runtime-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/jarvis-updater-runtime
+      - name: Install both immutable catalogs, launch installed units, and force rollback
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_WORKSPACE,RUNNER_TEMP \
+            .venv/bin/python .github/scripts/accept_installed_release_systemd.py \
+            --app-artifact-dir "$RUNNER_TEMP/jarvis-offline-candidate" \
+            --updater-artifact-dir "$RUNNER_TEMP/jarvis-updater-runtime" \
+            --commit "$SOURCE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT"
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  bundle-install-acceptance:
+    needs: package-candidate
+    if: needs.package-candidate.result == 'success'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install verifier test dependency
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install 'cryptography==44.0.3'
+      - name: Download the exact offline candidate from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: jarvis-core-offline-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/jarvis-offline-candidate
+      - name: Verify signature fixture, install actual bundle, and run installed CLI
+        run: >-
+          .venv/bin/python .github/scripts/accept_offline_bundle.py
+          --artifact-dir "$RUNNER_TEMP/jarvis-offline-candidate"
+          --commit "$SOURCE_SHA"
+          --run-id "$GITHUB_RUN_ID"
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

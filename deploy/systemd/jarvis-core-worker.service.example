@@ -1,0 +1,70 @@
+# Example isolated executor worker unit. NOT installed by the project.
+# Target: /etc/systemd/system/jarvis-core-worker.service
+#
+# Runs as a dedicated unprivileged user, outside the control UID. It has no
+# access to /var/lib/jarvis-core (SQLite/OAuth secrets/webhook keys).
+#
+# This is a SYSTEM unit and joins the system-level jarvisworkers.slice. A
+# user-manager slice with the same name (systemctl --user) is a different cgroup
+# hierarchy and does not share the budget. Stop the old user-manager executor
+# before starting this unit; see deploy/UPGRADE-0.2.md. The system slice, not
+# this unit, owns the shared 2 CPU / 2 GiB budget.
+
+[Unit]
+Description=Jarvis Core isolated OpenCode executor worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jarvis-exec
+Group=jarvis-worker
+WorkingDirectory=/opt/jarvis-core-current
+EnvironmentFile=/etc/jarvis-worker/worker.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/var/lib/jarvis-worker/home
+ExecStart=/opt/jarvis-core-current/.venv/bin/jarvis-core agent-worker --worker-root /var/lib/jarvis-worker
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+KillMode=control-group
+Slice=jarvisworkers.slice
+
+# Deliberately no MemoryMax/CPUQuota here: jarvisworkers.slice owns the shared
+# budget. Do not add per-agent or per-service copies of the 2 CPU / 2 GiB limit.
+TasksMax=256
+LimitNOFILE=8192
+LimitCORE=0
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0007
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+StateDirectory=jarvis-worker
+StateDirectoryMode=2770
+ReadWritePaths=/var/lib/jarvis-worker
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

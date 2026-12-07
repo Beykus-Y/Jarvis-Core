@@ -1,0 +1,71 @@
+# Example systemd unit for the independent Jarvis Core agent supervisor.
+# NOT installed by the project. Install manually after review.
+#
+# It runs separately from jarvis-core.service so an MCP restart cannot kill
+# running agents. This unit only owns the control plane (SQLite, events,
+# worktree/spec preparation). Isolated OpenCode execution runs in
+# jarvis-core-worker.service as jarvis-exec. The shared 2 CPU / 2 GiB budget
+# lives in the system-level jarvisworkers.slice, not here and not per task.
+# A same-named user-manager slice is unrelated.
+#
+# Target: /etc/systemd/system/jarvis-core-supervisor.service
+
+[Unit]
+Description=Jarvis Core agent supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jarvis-core
+Group=jarvis-core
+SupplementaryGroups=jarvis-worker
+WorkingDirectory=/opt/jarvis-core-current
+EnvironmentFile=/etc/jarvis-core/jarvis.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/var/lib/jarvis-core/home
+ExecStart=/opt/jarvis-core-current/.venv/bin/jarvis-core supervisor --data-dir /var/lib/jarvis-core
+Restart=always
+RestartSec=5
+TimeoutStopSec=40
+KillSignal=SIGTERM
+KillMode=control-group
+
+# Control-plane budget only. Agent execution budget is in jarvisworkers.slice.
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=256
+LimitNOFILE=8192
+LimitCORE=0
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0007
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+StateDirectory=jarvis-core
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/jarvis-core /var/lib/jarvis-worker
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

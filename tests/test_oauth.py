@@ -10,7 +10,7 @@ import httpx2
 import pytest
 from conftest import TEST_SECRET, modern_params, read_json, rpc
 
-from jarvis_core.auth import hash_password
+from jarvis_core.auth import DEFAULT_SCOPES, MAINTENANCE_SCOPE, hash_password
 
 OWNER_PASSWORD = "correct horse battery staple"
 REDIRECT_URI = "http://127.0.0.1:49152/callback"
@@ -37,20 +37,19 @@ async def register_client(
     http: httpx2.AsyncClient,
     base_url: str,
     *,
-    scope: str = "jarvis.read jarvis.write",
+    scope: str | None = "jarvis.read jarvis.write",
     redirect_uri: str = REDIRECT_URI,
 ) -> dict:
-    response = await http.post(
-        base_url + "/register",
-        json={
-            "client_name": "pytest oauth client",
-            "redirect_uris": [redirect_uri],
-            "token_endpoint_auth_method": "none",
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "scope": scope,
-        },
-    )
+    payload = {
+        "client_name": "pytest oauth client",
+        "redirect_uris": [redirect_uri],
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+    }
+    if scope is not None:
+        payload["scope"] = scope
+    response = await http.post(base_url + "/register", json=payload)
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -96,6 +95,9 @@ async def login(
     assert page.status_code == 200, page.text
     assert "Authorize Jarvis Core" in page.text
     assert "Owner password" in page.text
+    csp = page.headers["content-security-policy"]
+    assert "form-action 'self' https://chatgpt.com/connector_platform_oauth_redirect" in csp
+    assert "form-action *" not in csp
     request_id = parse_qs(urlsplit(login_url).query)["request_id"][0]
     response = await http.post(
         base_url + "/oauth/login",
@@ -121,7 +123,7 @@ async def authorization_code(
         resource=base_url + "/mcp",
     )
     response = await login(http, base_url, login_url)
-    assert response.status_code == 302, response.text
+    assert response.status_code == 303, response.text
     query = parse_qs(urlsplit(response.headers["location"]).query)
     assert query["state"] == ["state-value"]
     assert query["iss"] == [base_url + "/"]
@@ -159,7 +161,7 @@ async def test_oauth_discovery_and_authentication_challenge(oauth_settings, serv
             metadata = resource_metadata.json()
             assert metadata["resource"] == server.url
             assert [str(item).rstrip("/") for item in metadata["authorization_servers"]] == [server.base_url]
-            assert set(metadata["scopes_supported"]) == {"jarvis.read", "jarvis.write"}
+            assert set(metadata["scopes_supported"]) == {"jarvis.read", "jarvis.write", "jarvis.maintenance"}
 
         as_metadata = await http.get(server.base_url + "/.well-known/oauth-authorization-server")
         assert as_metadata.status_code == 200
@@ -170,8 +172,13 @@ async def test_oauth_discovery_and_authentication_challenge(oauth_settings, serv
         assert auth_server["registration_endpoint"] == server.base_url + "/register"
         assert "S256" in auth_server["code_challenge_methods_supported"]
         assert "jarvis.write" in auth_server["scopes_supported"]
+        assert MAINTENANCE_SCOPE in auth_server["scopes_supported"]
+        assert MAINTENANCE_SCOPE not in DEFAULT_SCOPES
         assert "none" in auth_server["token_endpoint_auth_methods_supported"]
         assert auth_server["authorization_response_iss_parameter_supported"] is True
+
+        default_client = await register_client(http, server.base_url, scope=None)
+        assert MAINTENANCE_SCOPE not in (default_client.get("scope") or "").split()
 
         unauthorized = await rpc(http, server.url, "server/discover", modern_params())
         assert unauthorized.status_code == 401
@@ -181,7 +188,7 @@ async def test_oauth_discovery_and_authentication_challenge(oauth_settings, serv
 
 
 @pytest.mark.asyncio
-async def test_full_oauth_flow_scopes_refresh_and_revocation(oauth_settings, server_factory):
+async def test_full_oauth_flow_scopes_refresh_and_revocation(oauth_settings, server_factory, callback_receiver):
     server = server_factory(oauth_settings, public_url_from_bind=True)
     async with httpx2.AsyncClient() as http:
         client = await register_client(http, server.base_url)
@@ -190,6 +197,7 @@ async def test_full_oauth_flow_scopes_refresh_and_revocation(oauth_settings, ser
         assert tokens["token_type"] == "Bearer"
         assert tokens["refresh_token"]
         assert set(tokens["scope"].split()) == {"jarvis.read", "jarvis.write"}
+        assert MAINTENANCE_SCOPE not in tokens["scope"].split()
 
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
         listed = await rpc(
@@ -208,6 +216,48 @@ async def test_full_oauth_flow_scopes_refresh_and_revocation(oauth_settings, ser
             "jarvis.read",
             "jarvis.write",
         ]
+        assert tools_by_name["begin_maintenance"]["_meta"]["securitySchemes"][0]["scopes"] == [
+            "jarvis.read",
+            MAINTENANCE_SCOPE,
+        ]
+
+        terminal_subscription = await rpc(
+            http,
+            server.url,
+            "events/subscribe",
+            modern_params(
+                {
+                    "name": "update.terminal",
+                    "arguments": {},
+                    "delivery": {
+                        "mode": "webhook",
+                        "url": callback_receiver.url,
+                        "secret": TEST_SECRET,
+                    },
+                }
+            ),
+            extra_headers=headers,
+        )
+        assert terminal_subscription.status_code == 200, terminal_subscription.text
+
+        ordinary_info = await rpc(
+            http,
+            server.url,
+            "tools/call",
+            modern_params({"name": "get_server_info", "arguments": {}}),
+            extra_headers={**headers, "Mcp-Name": "get_server_info"},
+        )
+        advertised = read_json(ordinary_info)["result"]["structuredContent"]["capabilities"]["tools"]
+        assert "begin_maintenance" not in advertised
+        blocked_drain = await rpc(
+            http,
+            server.url,
+            "tools/call",
+            modern_params({"name": "begin_maintenance", "arguments": {"timeout_seconds": 0}}),
+            extra_headers={**headers, "Mcp-Name": "begin_maintenance"},
+        )
+        assert read_json(blocked_drain)["result"]["isError"] is True
+        assert "jarvis.maintenance" in read_json(blocked_drain)["result"]["content"][0]["text"]
 
         called = await rpc(
             http,
@@ -358,6 +408,39 @@ async def test_read_only_scope_blocks_writes_and_event_subscriptions(oauth_setti
 
 
 @pytest.mark.asyncio
+async def test_explicit_maintenance_scope_is_required_to_drain_and_resume(oauth_settings, server_factory):
+    server = server_factory(oauth_settings, public_url_from_bind=True)
+    async with httpx2.AsyncClient() as http:
+        client = await register_client(http, server.base_url, scope=f"jarvis.read {MAINTENANCE_SCOPE}")
+        code, verifier, _challenge = await authorization_code(
+            http, server.base_url, client["client_id"], scope=f"jarvis.read {MAINTENANCE_SCOPE}"
+        )
+        tokens = await exchange_code(http, server.base_url, client["client_id"], code, verifier)
+        assert set(tokens["scope"].split()) == {"jarvis.read", MAINTENANCE_SCOPE}
+        headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+        drained = await rpc(
+            http,
+            server.url,
+            "tools/call",
+            modern_params({"name": "begin_maintenance", "arguments": {"timeout_seconds": 2}}),
+            extra_headers={**headers, "Mcp-Name": "begin_maintenance"},
+        )
+        drain_result = read_json(drained)["result"]["structuredContent"]
+        assert drain_result["mode"] == "health_only"
+        assert drain_result["active"] == 0
+
+        resumed = await rpc(
+            http,
+            server.url,
+            "tools/call",
+            modern_params({"name": "resume_maintenance", "arguments": {"generation": drain_result["generation"]}}),
+            extra_headers={**headers, "Mcp-Name": "resume_maintenance"},
+        )
+        assert read_json(resumed)["result"]["structuredContent"]["mode"] == "normal"
+
+
+@pytest.mark.asyncio
 async def test_confidential_client_secret_is_encrypted_and_usable(oauth_settings, server_factory):
     server = server_factory(oauth_settings, public_url_from_bind=True)
     async with httpx2.AsyncClient() as http:
@@ -404,6 +487,31 @@ async def test_confidential_client_secret_is_encrypted_and_usable(oauth_settings
         )
         assert token_response.status_code == 200, token_response.text
         assert token_response.json()["scope"] == "jarvis.read"
+
+
+@pytest.mark.asyncio
+async def test_oauth_login_csp_and_303_redirect(oauth_settings, server_factory):
+    server = server_factory(oauth_settings, public_url_from_bind=True)
+    async with httpx2.AsyncClient() as http:
+        client = await register_client(http, server.base_url, scope="jarvis.read")
+        _verifier, challenge = pkce_pair()
+        login_url = await start_authorize(
+            http,
+            server.base_url,
+            client["client_id"],
+            scope="jarvis.read",
+            challenge=challenge,
+            resource=server.url,
+        )
+        page = await http.get(login_url)
+        csp = page.headers["content-security-policy"]
+        assert "form-action 'self' https://chatgpt.com/connector_platform_oauth_redirect" in csp
+        assert "https://chatgpt.com/connector_platform_oauth_redirect" in csp
+        assert "https://evil.example" not in csp
+        assert "form-action *" not in csp
+        response = await login(http, server.base_url, login_url)
+        assert response.status_code == 303
+        assert "code=" in response.headers["location"]
 
 
 @pytest.mark.asyncio
@@ -475,11 +583,20 @@ def test_public_url_requires_oauth(settings):
         replace(settings, public_base_url="https://jarvis.beykus.fun", auth_mode="none")
     with pytest.raises(Exception, match="HTTPS"):
         replace(settings, public_base_url="http://jarvis.beykus.fun", auth_mode="none")
+    with pytest.raises(Exception, match="UID isolation"):
+        replace(
+            settings,
+            public_base_url="https://jarvis.beykus.fun",
+            auth_mode="oauth",
+            oauth_password_hash=hash_password(OWNER_PASSWORD),
+        )
     production = replace(
         settings,
         public_base_url="https://jarvis.beykus.fun",
         auth_mode="oauth",
         oauth_password_hash=hash_password(OWNER_PASSWORD),
+        worker_root=settings.data_dir / "worker",
+        executor_user="jarvis-exec",
     )
     assert production.public_mcp_url == "https://jarvis.beykus.fun/mcp"
     assert production.public_origin == "https://jarvis.beykus.fun"
@@ -488,7 +605,12 @@ def test_public_url_requires_oauth(settings):
 
 @pytest.mark.asyncio
 async def test_production_host_header_and_public_metadata(oauth_settings, server_factory):
-    production = replace(oauth_settings, public_base_url="https://jarvis.beykus.fun")
+    production = replace(
+        oauth_settings,
+        public_base_url="https://jarvis.beykus.fun",
+        worker_root=oauth_settings.data_dir / "worker",
+        executor_user="jarvis-exec",
+    )
     server = server_factory(production)
     public_host_headers = {"Host": "jarvis.beykus.fun"}
     async with httpx2.AsyncClient() as http:

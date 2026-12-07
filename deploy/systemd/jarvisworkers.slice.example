@@ -1,0 +1,25 @@
+# Example shared slice for Jarvis executor workers in the SYSTEM manager.
+# Target: /etc/systemd/system/jarvisworkers.slice (NOT ~/.config/systemd/user).
+#
+# A system service cannot join a slice owned by a user systemd manager. If a
+# slice with the same name exists under `systemctl --user` for the `jarvis`
+# user, it is a different cgroup hierarchy and does not share this budget.
+# Migration order:
+#   1. stop/disable the old user-manager executor (and its user slice);
+#   2. create this system-level slice;
+#   3. start jarvis-core-worker in the system manager.
+# Never run the old user executor and the new system worker at the same time
+# and assume they share 2 CPU / 2 GiB: they do not.
+#
+# Do not put a second MemoryMax=2G/CPUQuota=200% on each worker service; this
+# slice is the single total budget for every system-level executor unit.
+# If /etc/systemd/system/jarvisworkers.slice already exists, merge these limits
+# into the existing file instead of replacing it.
+
+[Unit]
+Description=Jarvis executor workers resource slice (system manager)
+
+[Slice]
+MemoryMax=2G
+CPUQuota=200%
+TasksMax=512

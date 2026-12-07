@@ -1,0 +1,4 @@
+# Runtime dependency constraints mirrored from [project].dependencies.
+# The generated lock freezes the Ubuntu 22.04 / CPython 3.10 x86_64 resolution and artifact hashes.
+mcp==2.3.0
+cryptography>=43,<47

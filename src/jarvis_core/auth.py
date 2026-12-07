@@ -45,7 +45,9 @@ logger = logging.getLogger(__name__)
 
 READ_SCOPE = "jarvis.read"
 WRITE_SCOPE = "jarvis.write"
-ALLOWED_SCOPES = (READ_SCOPE, WRITE_SCOPE)
+MAINTENANCE_SCOPE = "jarvis.maintenance"
+ALLOWED_SCOPES = (READ_SCOPE, WRITE_SCOPE, MAINTENANCE_SCOPE)
+DEFAULT_SCOPES = (READ_SCOPE, WRITE_SCOPE)
 SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -261,7 +263,7 @@ class SQLiteOAuthProvider:
         elif client.scope:
             scopes = list(dict.fromkeys(client.scope.split()))
         else:
-            scopes = list(ALLOWED_SCOPES)
+            scopes = list(DEFAULT_SCOPES)
         if READ_SCOPE not in scopes:
             scopes.insert(0, READ_SCOPE)
         if not set(scopes).issubset(ALLOWED_SCOPES):
@@ -323,6 +325,8 @@ class SQLiteOAuthProvider:
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
         now = utcnow()
+        token_error: TokenError | None = None
+        tokens: OAuthToken | None = None
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM oauth_authorization_codes WHERE code_hash=?",
@@ -334,19 +338,24 @@ class SQLiteOAuthProvider:
                 or parse_iso(row["expires_at"]) <= now
                 or row["client_id"] != client.client_id
             ):
-                raise TokenError("invalid_grant", "Authorization code is invalid or already used")
-            conn.execute(
-                "UPDATE oauth_authorization_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL",
-                (isoformat(now), _sha256(authorization_code.code)),
-            )
-            return self._issue_tokens(
-                conn,
-                client_id=client.client_id,
-                scopes=json.loads(row["scopes_json"]),
-                resource=row["resource"] or self.resource,
-                subject=row["subject"],
-                now=now,
-            )
+                token_error = TokenError("invalid_grant", "Authorization code is invalid or already used")
+            else:
+                conn.execute(
+                    "UPDATE oauth_authorization_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL",
+                    (isoformat(now), _sha256(authorization_code.code)),
+                )
+                tokens = self._issue_tokens(
+                    conn,
+                    client_id=client.client_id,
+                    scopes=json.loads(row["scopes_json"]),
+                    resource=row["resource"] or self.resource,
+                    subject=row["subject"],
+                    now=now,
+                )
+        if token_error is not None:
+            raise token_error
+        assert tokens is not None
+        return tokens
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         row = self.db.fetchone("SELECT * FROM oauth_refresh_tokens WHERE token_hash=?", (_sha256(refresh_token),))
@@ -372,25 +381,32 @@ class SQLiteOAuthProvider:
         if not set(scopes).issubset(set(refresh_token.scopes)):
             raise TokenError("invalid_scope", "Requested scope was not granted to this refresh token")
         now = utcnow()
+        token_error: TokenError | None = None
+        tokens: OAuthToken | None = None
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM oauth_refresh_tokens WHERE token_hash=?",
                 (_sha256(refresh_token.token),),
             ).fetchone()
             if row is None or row["revoked_at"] is not None or float(row["expires_at"]) <= time.time():
-                raise TokenError("invalid_grant", "Refresh token is invalid or already used")
-            conn.execute(
-                "UPDATE oauth_refresh_tokens SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
-                (isoformat(now), _sha256(refresh_token.token)),
-            )
-            return self._issue_tokens(
-                conn,
-                client_id=client.client_id,
-                scopes=scopes,
-                resource=row["resource"] or self.resource,
-                subject=row["subject"],
-                now=now,
-            )
+                token_error = TokenError("invalid_grant", "Refresh token is invalid or already used")
+            else:
+                conn.execute(
+                    "UPDATE oauth_refresh_tokens SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
+                    (isoformat(now), _sha256(refresh_token.token)),
+                )
+                tokens = self._issue_tokens(
+                    conn,
+                    client_id=client.client_id,
+                    scopes=scopes,
+                    resource=row["resource"] or self.resource,
+                    subject=row["subject"],
+                    now=now,
+                )
+        if token_error is not None:
+            raise token_error
+        assert tokens is not None
+        return tokens
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         row = self.db.fetchone("SELECT * FROM oauth_access_tokens WHERE token_hash=?", (_sha256(token),))
@@ -525,7 +541,8 @@ class SQLiteOAuthProvider:
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": (
-                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "form-action 'self' https://chatgpt.com/connector_platform_oauth_redirect; "
                 "frame-ancestors 'none'; base-uri 'none'"
             ),
         }
@@ -660,7 +677,10 @@ against a local scrypt hash and is never logged.</p>
             state=pending.state,
             iss=self.issuer,
         )
-        return RedirectResponse(target, status_code=302, headers=self._response_headers())
+        # 303 makes the browser follow the redirect with GET after the password POST.
+        # Edge requires this for the ChatGPT connector callback. The CSP
+        # form-action allow-list stays scoped to the exact ChatGPT callback.
+        return RedirectResponse(target, status_code=303, headers=self._response_headers())
 
     def _client_ip(self, request: Request) -> str:
         if self.settings.trust_proxy_headers:
@@ -684,7 +704,7 @@ def build_auth_settings(settings: Settings) -> AuthSettings:
         client_registration_options=ClientRegistrationOptions(
             enabled=True,
             valid_scopes=list(ALLOWED_SCOPES),
-            default_scopes=list(ALLOWED_SCOPES),
+            default_scopes=list(DEFAULT_SCOPES),
         ),
         revocation_options=RevocationOptions(enabled=True),
         required_scopes=[READ_SCOPE],

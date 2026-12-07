@@ -1,0 +1,73 @@
+name: Updater disposable systemd fixture
+
+on:
+  pull_request:
+    branches: [DEV]
+    paths:
+      - "deploy/updater/**"
+      - ".github/workflows/updater-systemd-fixture.yml"
+      - "tests/disposable_direct_apply_acceptance.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: updater-systemd-fixture-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  systemd-fixture:
+    # GitHub-hosted standard runners are fresh VMs; ubuntu-24.04 is not the
+    # shared-container ubuntu-slim runner. The script fails closed otherwise.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout fixture source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install verifier dependency
+        run: python -m pip install "cryptography>=43,<47"
+
+      - name: Smoke-test fixture import from checkout root
+        working-directory: ${{ github.workspace }}
+        run: |
+          env -u PYTHONPATH "$(command -v python)" -c \
+            'from deploy.updater.systemd_fixture import _require_checkout_working_directory; print(_require_checkout_working_directory())'
+
+      - name: Verify direct-apply bootstrap preflight without a GitHub token
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_WORKSPACE,RUNNER_TEMP \
+            "$(command -v python)" - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd() / "tests"))
+          import disposable_direct_apply_acceptance as acceptance
+          sample = acceptance.consumer.ValidatedInputs(
+              "a" * 40, 1, 1, {}, Path("/tmp/unused-bundle"), "b" * 64, {}
+          )
+          acceptance._preflight_disposable(sample)
+          print("direct-apply bootstrap preflight passed; no token, apply, or writes used")
+          PY
+
+      - name: Run disposable systemd cutover fixture
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$GITHUB_ACTIONS" = "true"
+          test -d /run/systemd/system
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_WORKSPACE \
+            "$(command -v python)" -m deploy.updater.systemd_fixture | tee "$RUNNER_TEMP/systemd-fixture-result.json"
+          cat "$RUNNER_TEMP/systemd-fixture-result.json" >> "$GITHUB_STEP_SUMMARY"

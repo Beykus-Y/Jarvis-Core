@@ -1,10 +1,13 @@
 # Jarvis Core
 
-Локальный MCP-сервер для оркестрации ИИ-агентов через ChatGPT Dots.
-Текущая версия — **этап 0.1 + production-auth**: безопасная имитация задач,
-MCP Events, OAuth 2.1, публичный HTTPS endpoint за reverse proxy и готовые
-конфигурации для ручного развёртывания. Реальные ИИ-модели и произвольное
-исполнение команд по-прежнему отсутствуют.
+Исполнительный слой Jarvis Core для запуска разрешённых локальных агентов по
+запросу внешнего оркестратора Джарвис (ChatGPT Dots). Решения о выборе модели,
+распределении задач, повторных попытках и качестве принимает оркестратор; Jarvis
+Core отвечает за изоляцию, запуск процессов, ресурсы, результаты, метрики и
+нативные MCP Events. Текущая версия — **0.2**: OpenCode CLI, независимый
+control supervisor + отдельный executor worker под `jarvis-exec`, OAuth 2.1,
+публичный HTTPS endpoint за reverse proxy и готовые конфигурации для ручного
+развёртывания.
 
 ## Что уже работает
 
@@ -17,20 +20,44 @@ MCP Events, OAuth 2.1, публичный HTTPS endpoint за reverse proxy и �
 | `register_test_task` | Безопасная задача-имитация с задержкой 0.1–60 с | `jarvis.write` |
 | `get_task_status` | Состояние задачи и факт отправки события | `jarvis.read` |
 | `get_task_result` | Результат завершённой задачи | `jarvis.read` |
+| `get_task_event_delivery` | Терминальное событие и доставки собственных подписок | `jarvis.read` |
+| `list_agent_executors` | Доступные исполнители и версия CLI | `jarvis.read` |
+| `list_agent_models` | Разрешённые provider/model | `jarvis.read` |
+| `sync_project` | Bounded fast-forward `origin` fetch для allowlist проекта | `jarvis.write` |
+| `start_agent_task` | Асинхронный запуск реального агента | `jarvis.write` |
+| `get_agent_task_status` | Статус, heartbeat, стабильные ID | `jarvis.read` |
+| `get_agent_task_result` | Результат и метрики | `jarvis.read` |
+| `get_agent_task_log` | Ограниченный фрагмент stdout/stderr | `jarvis.read` |
+| `cancel_agent_task` | Отмена дерева процессов | `jarvis.write` |
+| `list_active_agent_tasks` | Очередь и активные задачи | `jarvis.read` |
+| `get_agent_limits` | Ресурсы, concurrency, лимиты провайдеров | `jarvis.read` |
 
 MCP Events:
 
-- `events/list` — каталог событий (сейчас `task.completed`);
+- `events/list` — каталог `task.completed`, `task.started`, `task.failed`,
+  `task.cancelled`, `task.interrupted`;
 - `events/subscribe` — постоянная подписка с TTL и проверкой callback URL;
 - `events/unsubscribe` — идемпотентная отписка;
 - подписанные webhook-доставки по Standard Webhooks;
 - серверная фильтрация по аргументам подписки;
+- read-only диагностика терминального события и доставок собственных подписок;
 - защита от SSRF, повторной постановки события и потери при перезапуске;
 - SQLite-хранилище задач, подписок, событий, доставок, OAuth-клиентов,
   токенов и метрик;
 - восстановление незавершённых задач, outbox-событий и доставок после рестарта;
-- явный `ExecutorAdapter` + `ExecutorRegistry` (пока только безопасная
-  симуляция; реальные провайдеры — следующий этап).
+- `ExecutorAdapter`/`ExecutorRegistry` для безопасной симуляции и отдельный
+  `OpenCodeAdapter` с несколькими разрешёнными provider/model;
+- независимый control supervisor: MCP только ставит задачу в SQLite, а
+  исполнитель работает отдельным процессом под UID `jarvis-exec`;
+- агент не имеет доступа к SQLite, `secrets.key`, control env и OAuth-данным
+  control-слоя; worker получает только task spec/worktree/свои credentials;
+- изолированные git worktree, heartbeat, timeout, отмена дерева процессов,
+  сохранение stdout/stderr и восстановление после падения control supervisor;
+- общий бюджет **system** `jarvisworkers.slice`: 2 CPU / 2 GiB для всех
+  system-исполнителей, без отдельного лимита на агента; user-слайс с тем же
+  именем — другая cgroup и не разделяет бюджет;
+- структурированные технические метрики запуска через MCP (токены, стоимость,
+  CPU/RAM peak, диск, exit code, stop reason, стабильные task/run/session ID).
 
 Протокол и авторизация:
 
@@ -98,6 +125,10 @@ SQLite и ключ шифрования webhook-секретов создают�
 Публичный домен: `https://jarvis.beykus.fun`.
 Публичный MCP endpoint: `https://jarvis.beykus.fun/mcp`.
 Локальный bind: `127.0.0.1:8765`; TLS и публикация — только через Nginx.
+MCP-сервис и control supervisor работают под `jarvis-core`; OpenCode
+исполняется отдельным worker-сервисом под `jarvis-exec`, который не имеет
+доступа к `/var/lib/jarvis-core`, `secrets.key` и control env. OpenCode
+устанавливается и авторизуется только под `jarvis-exec` в его HOME.
 
 Production-конфигурация:
 
@@ -108,8 +139,18 @@ export JARVIS_AUTH_MODE=oauth
 export JARVIS_OAUTH_SUBJECT=owner
 export JARVIS_TRUST_PROXY_HEADERS=1
 export JARVIS_OAUTH_PASSWORD_HASH='scrypt$...'
+export JARVIS_PROJECTS_ROOT=/var/lib/jarvis-core/projects
+export JARVIS_OPENCODE_BIN=/opt/opencode/bin/opencode
+export JARVIS_OPENCODE_ALLOWED_MODELS=opencode/deepseek-v4.1-flash-free
+export JARVIS_AGENT_MAX_CONCURRENCY=1
+export JARVIS_AGENT_CPU_LIMIT=2
+export JARVIS_AGENT_MEMORY_LIMIT_MB=2048
 
 .venv/bin/jarvis-core serve --host 127.0.0.1 --port 8765
+# отдельный процесс/сервис:
+.venv/bin/jarvis-core supervisor --data-dir /var/lib/jarvis-core
+# отдельный executor-процесс/сервис:
+.venv/bin/jarvis-core agent-worker --worker-root /var/lib/jarvis-worker
 ```
 
 `JARVIS_OAUTH_PASSWORD_HASH` генерируется командой `jarvis-core hash-password`.
@@ -154,8 +195,13 @@ authorization response совпадает с этим значением.
 
 - [deploy/nginx/jarvis.beykus.fun.conf.example](deploy/nginx/jarvis.beykus.fun.conf.example)
 - [deploy/systemd/jarvis-core.service.example](deploy/systemd/jarvis-core.service.example)
+- [deploy/systemd/jarvis-core-supervisor.service.example](deploy/systemd/jarvis-core-supervisor.service.example)
+- [deploy/systemd/jarvis-core-worker.service.example](deploy/systemd/jarvis-core-worker.service.example)
+- [deploy/systemd/jarvisworkers.slice.example](deploy/systemd/jarvisworkers.slice.example)
 - [deploy/systemd/jarvis-core.env.example](deploy/systemd/jarvis-core.env.example)
+- [deploy/systemd/jarvis-worker.env.example](deploy/systemd/jarvis-worker.env.example)
 - [deploy/README.md](deploy/README.md) — пошаговое ручное развёртывание
+- [deploy/UPGRADE-0.2.md](deploy/UPGRADE-0.2.md) — backup/rollback и порядок обновления
 
 Агент **не устанавливает** эти файлы. Nginx, systemd, firewall и права
 пользователей меняются только вручную администратором.
@@ -280,7 +326,7 @@ HMAC-SHA256(
 Текущий результат (2026-12-04):
 
 ```text
-42 passed in 21s
+68 passed in 37s
 ruff: All checks passed!
 ```
 
@@ -316,15 +362,32 @@ OAuth-клиентом MCP SDK.
 
 - Один owner-аккаунт (`JARVIS_OAUTH_SUBJECT`). Multi-tenant OAuth появится
   позже; DCR открыт, но авторизация требует owner-пароль.
-- Нет разграничения задач по owner в таблице `tasks`; в текущем профиле
-  владелец один.
-- Только один процесс сервера на одну SQLite-базу.
+- Нет разграничения задач по owner в таблицах `tasks`/`agent_tasks`; в текущем
+  профиле владелец один.
+- Worktree и артефакты задач сохраняются для разбора; автоматическая очистка
+  старых worktree/логов — задача следующего этапа.
+- MCP и control supervisor используют одну SQLite-базу и один UID; worker —
+  отдельный UID с файловым spool. Несколько независимых control-реплик пока не
+  поддерживаются.
+- Worker и control используют system `jarvisworkers.slice`; нельзя добавлять
+  второй независимый бюджет 2 CPU / 2 GiB. Старый user-manager executor
+  останавливается до запуска system worker.
 - Webhook-доставка at-least-once: при аварии между отправкой и подтверждением
   возможна повторная отправка с тем же `eventId`; получатель дедуплицирует по
   `webhook-id`/`eventId`.
+- Supervisor не повторяет задачу автоматически, если исход неизвестен; такая
+  задача помечается `interrupted`.
+- Лимиты провайдеров не объединяются. OpenCode 2.4.4 отдаёт
+  `api --standalone GET /api/experimental/usage/limits`; worker сохраняет
+  raw-ответы до/после задачи, отсутствующие поля остаются unknown.
+- Cache read/write токены сохраняются раздельно; JSONL парсится потоково по
+  всему файлу, ограничивается только текст summary.
 - Нет replay/cursor-истории для подписок: `cursor` всегда `null`.
 - Нет polling/streaming режимов MCP Events — только webhook.
-- Нет реальных исполнителей ИИ. `register_test_task` ничего не запускает.
+- В 0.2 включён только OpenCode; Codex/Antigravity/Alibaba остаются будущими
+  адаптерами. `register_test_task` по-прежнему безопасная имитация.
+- Google Sheets/Google API не входят в Jarvis Core: журнал и аналитика
+  принадлежат оркестратору Джарвис (Dots).
 - Rate limiter логина хранится в памяти и сбрасывается при рестарте; Nginx
   rate limit остаётся вторым рубежом.
 - Legacy-сессии живут в памяти процесса; MCP 2.0 stateless, но SQLite-состояние
@@ -336,14 +399,14 @@ OAuth-клиентом MCP SDK.
 
 Кратко; подробно — [docs/roadmap.md](docs/roadmap.md).
 
-1. **0.2 — auth hardening.** Завершить OAuth production-профиль, добавить
-   аудит-лог, очистку старых клиентов, multi-tenant principals.
-2. **0.3 — адаптеры исполнителей.** Стабильный интерфейс `ExecutorAdapter`,
-   allowlist возможностей, отдельные процессы/пользователи, никакой подмены
-   провайдера. Кандидаты: OpenCode Free, OpenCode Go, официальный Antigravity
-   CLI, Alibaba — только при допустимых условиях использования.
-3. **0.4 — наблюдаемость и надёжность.** Метрики, structured logs, replay
-   курсоров, dead-letter, несколько воркеров с lease.
+1. **0.2 — выполнено.** OpenCode CLI, control supervisor + отдельный
+   executor worker под `jarvis-exec`, реальные MCP инструменты,
+   lifecycle-события, worktree-изоляция, общий ресурсный бюджет.
+2. **0.3 — дополнительные исполнители и операции.** Codex CLI, официальный
+   Antigravity interface, Alibaba Model Studio API; аудит, multi-tenant,
+   очистка старых worktree/артефактов.
+3. **0.4 — наблюдаемость и надёжность.** Prometheus/OTel, structured logs,
+   replay курсоров, dead-letter, несколько supervisor-реплик с lease.
 4. **0.5 — production-операции.** Бэкапы, ротация ключей, алерты, нагрузочные
    тесты, multi-replica.
 

@@ -1,0 +1,21 @@
+# Independent Jarvis Core auto-updater service (oneshot).
+# Runs as root from /opt/jarvis-core-updater/current, completely separate from
+# the application venv at /opt/jarvis-core-current.
+# Triggered by jarvis-core-updater.path when an owner-confirmed request appears
+# in /var/lib/jarvis-core/update-requests.
+
+[Unit]
+Description=Jarvis Core independent auto-updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/jarvis-core-updater/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/jarvis-core-updater/current/.venv/bin/python -m deploy.updater.auto_updater
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal

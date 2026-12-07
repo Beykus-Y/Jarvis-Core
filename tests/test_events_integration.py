@@ -80,6 +80,52 @@ async def test_task_completion_delivers_one_signed_event(server, callback_receiv
 
 
 @pytest.mark.asyncio
+async def test_terminal_delivery_recovers_after_transient_outbox_claim_failure(
+    server, callback_receiver: CallbackReceiver, monkeypatch
+):
+    async with httpx2.AsyncClient() as http:
+        response = await subscribe_event(http, server.url, callback_receiver.url, request_id=1)
+        assert response.status_code == 200
+
+    runtime = server.application.runtime
+    claim_next = runtime.events._claim_next_delivery
+    injected = False
+
+    def fail_once_with_due_terminal_delivery():
+        nonlocal injected
+        if not injected:
+            pending = runtime.db.fetchone(
+                "SELECT 1 FROM webhook_deliveries d "
+                "JOIN event_occurrences e ON e.event_id=d.event_id "
+                "WHERE d.status='pending' AND e.name='task.completed' LIMIT 1"
+            )
+            if pending is not None:
+                injected = True
+                raise RuntimeError("injected transient outbox claim failure")
+        return claim_next()
+
+    monkeypatch.setattr(runtime.events, "_claim_next_delivery", fail_once_with_due_terminal_delivery)
+    async with Client(server.url) as client:
+        task = (await client.call_tool("register_test_task", {"delay_seconds": 0.1})).structured_content
+
+    delivered = await wait_for(
+        lambda: [event for event in callback_receiver.events if event["payload"]["name"] == "task.completed"] or None,
+        timeout=10,
+    )
+    assert injected is True
+    assert len(delivered) == 1
+    assert delivered[0]["payload"]["data"]["task_id"] == task["task_id"]
+    delivery = runtime.db.fetchone(
+        "SELECT d.status, d.attempts FROM webhook_deliveries d "
+        "JOIN event_occurrences e ON e.event_id=d.event_id "
+        "WHERE e.name='task.completed' AND e.data_json LIKE ?",
+        (f"%{task['task_id']}%",),
+    )
+    assert delivery["status"] == "delivered"
+    assert delivery["attempts"] == 1
+
+
+@pytest.mark.asyncio
 async def test_unsubscribe_is_idempotent_and_stops_delivery(server, callback_receiver: CallbackReceiver):
     async with httpx2.AsyncClient() as http:
         subscribed = await subscribe_event(http, server.url, callback_receiver.url, request_id=1)
@@ -106,7 +152,7 @@ async def test_unsubscribe_is_idempotent_and_stops_delivery(server, callback_rec
 @pytest.mark.asyncio
 async def test_subscription_filter_limits_delivery(server, callback_receiver: CallbackReceiver):
     async with Client(server.url) as client:
-        task_a = (await client.call_tool("register_test_task", {"delay_seconds": 0.4})).structured_content
+        task_a = (await client.call_tool("register_test_task", {"delay_seconds": 1.5})).structured_content
         async with httpx2.AsyncClient() as http:
             response = await subscribe_event(
                 http,

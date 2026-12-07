@@ -63,7 +63,7 @@ async def test_sdk_oauth_client_completes_full_flow(settings, server_factory):
                 server.base_url + "/oauth/login",
                 data={"request_id": request_id, "password": OWNER_PASSWORD},
             )
-            assert submitted.status_code == 302, submitted.text
+            assert submitted.status_code == 303, submitted.text
             query = parse_qs(urlsplit(submitted.headers["location"]).query)
             captured["result"] = AuthorizationCodeResult(
                 code=query["code"][0],

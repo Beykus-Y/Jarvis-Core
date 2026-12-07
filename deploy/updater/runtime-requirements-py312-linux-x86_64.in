@@ -1,0 +1,4 @@
+# Runtime dependency constraints mirrored from [project].dependencies.
+# The generated lock freezes the fixture-target resolution and artifact hashes.
+mcp==2.3.0
+cryptography>=43,<47

@@ -2,7 +2,7 @@
 
 One process owns one connection. Writes are serialized with an in-process
 lock and a SQLite ``BEGIN IMMEDIATE`` transaction. This is intentional for the
-single-instance Stage 0.1 server; horizontal scaling will require a shared
+single-instance 0.2 server; horizontal scaling will require a shared
 database and a distributed delivery lease.
 """
 
@@ -17,7 +17,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -176,12 +176,70 @@ CREATE INDEX IF NOT EXISTS ix_oauth_refresh_grant ON oauth_refresh_tokens(grant_
 CREATE INDEX IF NOT EXISTS ix_oauth_refresh_expiry ON oauth_refresh_tokens(expires_at);
 """
 
+AGENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_tasks (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE,
+    request_hash TEXT NOT NULL,
+    project TEXT NOT NULL,
+    project_path TEXT NOT NULL,
+    executor TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    reasoning TEXT,
+    subscription TEXT,
+    prompt TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL,
+    branch TEXT,
+    base_ref TEXT,
+    base_sha TEXT,
+    worktree TEXT,
+    workdir TEXT,
+    status TEXT NOT NULL CHECK (
+        status IN ('queued','starting','running','completed','failed','cancelled','interrupted')
+    ),
+    created_at TEXT NOT NULL,
+    queued_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    pid INTEGER,
+    pgid INTEGER,
+    session_id TEXT,
+    exit_code INTEGER,
+    stop_reason TEXT,
+    result_available INTEGER NOT NULL DEFAULT 0 CHECK (result_available IN (0,1)),
+    result_summary TEXT,
+    artifact_dir TEXT,
+    stdout_path TEXT,
+    stderr_path TEXT,
+    session_export_path TEXT,
+    heartbeat_at TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0,1)),
+    started_event_emitted INTEGER NOT NULL DEFAULT 0 CHECK (started_event_emitted IN (0,1)),
+    terminal_event_emitted INTEGER NOT NULL DEFAULT 0 CHECK (terminal_event_emitted IN (0,1)),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    metrics_json TEXT,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_agent_tasks_status ON agent_tasks(status, queued_at);
+CREATE INDEX IF NOT EXISTS ix_agent_tasks_heartbeat ON agent_tasks(status, heartbeat_at);
+
+CREATE TABLE IF NOT EXISTS agent_executor_state (
+    name TEXT PRIMARY KEY,
+    version TEXT,
+    available INTEGER NOT NULL DEFAULT 0 CHECK (available IN (0,1)),
+    checked_at TEXT,
+    details_json TEXT
+);
+"""
+
 
 class Database:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._connection: sqlite3.Connection | None = None
+        self._read_only = False
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -189,37 +247,67 @@ class Database:
             raise RuntimeError("Database is not open")
         return self._connection
 
-    def open(self) -> None:
+    def open(self, *, read_only: bool = False, require_existing: bool = False) -> None:
         with self._lock:
             if self._connection is not None:
                 return
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with suppress(OSError):
-                os.chmod(self.path.parent, 0o700)
-            connection = sqlite3.connect(
-                self.path,
-                isolation_level=None,
-                check_same_thread=False,
-                timeout=10.0,
-            )
+            if read_only:
+                connection = sqlite3.connect(
+                    self.path.as_uri() + "?mode=ro",
+                    uri=True,
+                    isolation_level=None,
+                    check_same_thread=False,
+                    timeout=10.0,
+                )
+            elif require_existing:
+                connection = sqlite3.connect(
+                    self.path.as_uri() + "?mode=rw",
+                    uri=True,
+                    isolation_level=None,
+                    check_same_thread=False,
+                    timeout=10.0,
+                )
+            else:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with suppress(OSError):
+                    os.chmod(self.path.parent, 0o700)
+                connection = sqlite3.connect(
+                    self.path,
+                    isolation_level=None,
+                    check_same_thread=False,
+                    timeout=10.0,
+                )
             connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=10000")
+            if read_only:
+                connection.execute("PRAGMA query_only=ON")
+            else:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=NORMAL")
             self._connection = connection
-            self._migrate()
-            with suppress(OSError):
-                os.chmod(self.path, 0o600)
+            self._read_only = read_only
+            try:
+                if not read_only:
+                    self._migrate()
+                    with suppress(OSError):
+                        os.chmod(self.path, 0o600)
+            except BaseException:
+                self._connection = None
+                self._read_only = False
+                connection.close()
+                raise
 
     def _migrate(self) -> None:
         version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
         if version == 0:
             self.connection.executescript(SCHEMA)
             self.connection.executescript(AUTH_SCHEMA)
+            self.connection.executescript(AGENT_SCHEMA)
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 1:
             self.connection.executescript(AUTH_SCHEMA)
+            self.connection.executescript(AGENT_SCHEMA)
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif version == 2:
             self.connection.execute("ALTER TABLE oauth_access_tokens ADD COLUMN grant_id TEXT")
@@ -228,7 +316,28 @@ class Database:
             self.connection.execute(
                 "CREATE INDEX IF NOT EXISTS ix_oauth_refresh_grant ON oauth_refresh_tokens(grant_id)"
             )
+            self.connection.executescript(AGENT_SCHEMA)
             self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        elif version == 3:
+            self.connection.executescript(AGENT_SCHEMA)
+            self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        elif version == 4:
+            # Serialize first-start migrations and re-read after acquiring the
+            # write lock: another server process may have completed v5 while
+            # this connection was opening.
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+                if version == 4:
+                    self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_ref TEXT")
+                    self.connection.execute("ALTER TABLE agent_tasks ADD COLUMN base_sha TEXT")
+                    self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                elif version != SCHEMA_VERSION:
+                    raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
+                self.connection.commit()
+            except BaseException:
+                self.connection.rollback()
+                raise
         elif version != SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}")
 
@@ -237,6 +346,7 @@ class Database:
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
+                self._read_only = False
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

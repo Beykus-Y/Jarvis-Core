@@ -1,0 +1,192 @@
+name: Release (Ubuntu 22.04 / Python 3.10)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+          python -m pip install --require-hashes --only-binary=:all: -r .github/offline-bundle-build-py310.txt
+
+      - name: Run checks
+        run: |
+          ruff check src tests
+          ruff format --check src tests
+          pytest -q
+
+      - name: Build Ubuntu 22.04 / Python 3.10 offline app and updater bundles
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")"
+          RUNTIME_PYTHON="/usr/bin/python3.10"
+          test -x "$RUNTIME_PYTHON"
+
+          mkdir -p dist/wheel dist/offline dist/updater dist/release-assets
+          SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist/wheel .
+
+          BUNDLE_ROOT=dist/offline/release
+          WHEELHOUSE="$BUNDLE_ROOT/wheelhouse"
+          VENV="$BUNDLE_ROOT/.venv"
+          mkdir -p "$WHEELHOUSE" "$BUNDLE_ROOT/src"
+          cp deploy/updater/runtime-requirements-py310-linux-x86_64.txt "$WHEELHOUSE/runtime-requirements.txt"
+
+          python -m pip download --only-binary=:all: --require-hashes --no-deps \
+            --dest "$WHEELHOUSE" -r "$WHEELHOUSE/runtime-requirements.txt"
+          APP_WHEEL="$(find dist/wheel -maxdepth 1 -name '*.whl' -print -quit)"
+          cp "$APP_WHEEL" "$WHEELHOUSE/"
+          APP_VERSION="$(python -c 'import tomli; print(tomli.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          export APP_VERSION
+          APP_SHA256="$(sha256sum "$WHEELHOUSE/$(basename "$APP_WHEEL")" | cut -d' ' -f1)"
+          printf 'jarvis-core==%s --hash=sha256:%s\n' "$APP_VERSION" "$APP_SHA256" \
+            > "$WHEELHOUSE/app-wheel-requirements.txt"
+
+          "$RUNTIME_PYTHON" -m venv --copies "$VENV"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip install --no-index --no-compile \
+            --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$WHEELHOUSE/runtime-requirements.txt"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip install --no-index --no-compile \
+            --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$WHEELHOUSE/app-wheel-requirements.txt"
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -m pip check
+          python .github/scripts/write_installed_identity.py "$VENV" "$SOURCE_SHA"
+          cp -a src/jarvis_core "$BUNDLE_ROOT/src/"
+          find "$BUNDLE_ROOT/src" -type d -name __pycache__ -prune -exec rm -rf {} +
+          printf 'home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.10\n' > "$VENV/pyvenv.cfg"
+
+          "$RUNTIME_PYTHON" - "$VENV/bin/jarvis-core" <<'PY'
+          import shutil
+          import sys
+          from pathlib import Path
+
+          launcher = Path(sys.argv[1])
+          binary_dir = launcher.parent
+          python_wrapper = '''#!/bin/sh
+          set -eu
+          release_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+          python_bin=$(command -v python3.10) || { echo "CPython 3.10 is required" >&2; exit 127; }
+          export PYTHONPATH="$release_root/.venv/lib/python3.10/site-packages:$release_root/src"
+          export PYTHONNOUSERSITE=1
+          exec "$python_bin" -S "$@"
+          '''
+          cli_wrapper = '''#!/bin/sh
+          set -eu
+          bin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          exec "$bin_dir/python" -c 'import sys; from jarvis_core.cli import main; sys.exit(main())' "$@"
+          '''
+          launcher.write_text(cli_wrapper, encoding="utf-8")
+          launcher.chmod(0o755)
+          python = binary_dir / "python"
+          python.write_text(python_wrapper, encoding="utf-8")
+          python.chmod(0o755)
+          lib64 = binary_dir.parent / "lib64"
+          if lib64.is_symlink():
+              lib64.unlink()
+          for entry in binary_dir.iterdir():
+              if entry.name not in {"python", "jarvis-core"}:
+                  if entry.is_dir() and not entry.is_symlink():
+                      shutil.rmtree(entry)
+                  else:
+                      entry.unlink()
+          base = binary_dir.parent / "lib" / "python3.10" / "site-packages"
+          for pattern in ("pip", "pip-*.dist-info", "setuptools", "setuptools-*.dist-info", "_distutils_hack"):
+              for entry in base.glob(pattern):
+                  if entry.is_dir() and not entry.is_symlink():
+                      shutil.rmtree(entry)
+                  else:
+                      entry.unlink()
+          PY
+
+          PATH="$(dirname "$RUNTIME_PYTHON"):$PATH" PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" -c \
+            'import os, sys; from jarvis_core.installed_identity import get_installed_identity; identity=get_installed_identity()["core"]; assert identity["version"] == os.environ["APP_VERSION"] and identity["commit"] == sys.argv[1]' "$SOURCE_SHA"
+
+          PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" - <<'PY'
+          import json
+          import sysconfig
+          from pathlib import Path
+
+          target = {
+              "os": "Ubuntu 22.04",
+              "architecture": "x86_64",
+              "implementation": "CPython",
+              "python": "3.10",
+              "abi": "cp310",
+              "soabi": sysconfig.get_config_var("SOABI"),
+              "system_python": "python3.10",
+          }
+          Path("dist/offline/release/runtime-target.json").write_text(
+              json.dumps(target, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+          )
+          PY
+
+          APP_ARCHIVE="dist/offline/jarvis-core-offline-${SOURCE_SHA}.tar.zst"
+          UPDATER_ARCHIVE="dist/updater/jarvis-core-updater-runtime-${SOURCE_SHA}.tar.zst"
+          python .github/scripts/build_offline_bundle.py "$BUNDLE_ROOT" "$APP_ARCHIVE" --epoch "$SOURCE_DATE_EPOCH"
+          python .github/scripts/build_updater_runtime.py \
+            --release-root "$BUNDLE_ROOT" \
+            --source-root . \
+            --commit "$SOURCE_SHA" \
+            --epoch "$SOURCE_DATE_EPOCH" \
+            --output "$UPDATER_ARCHIVE" \
+            --candidate-bundle "$APP_ARCHIVE" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --evidence dist/updater/updater-evidence.json
+
+          cp "$APP_ARCHIVE" "$UPDATER_ARCHIVE" deploy/updater/bootstrap_install.py deploy/updater/bootstrap-install.sh dist/release-assets/
+          (
+            cd dist/release-assets
+            sha256sum \
+              "jarvis-core-offline-${SOURCE_SHA}.tar.zst" \
+              "jarvis-core-updater-runtime-${SOURCE_SHA}.tar.zst" \
+              bootstrap_install.py \
+              bootstrap-install.sh > SHA256SUMS
+          )
+          cat dist/release-assets/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          NOTES="Jarvis Core release \`${RELEASE_TAG}\` (commit \`${SOURCE_SHA}\`) for Ubuntu 22.04 / Python 3.10 x86_64.
+
+          ### Initial installation over legacy c00413a (private repository via gh CLI)
+          \`\`\`bash
+          gh release download ${RELEASE_TAG} --repo Beykus-Y/Jarvis-Core --pattern bootstrap-install.sh --dir /tmp --clobber
+          sudo bash /tmp/bootstrap-install.sh ${RELEASE_TAG}
+          \`\`\`"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/release-assets/* \
+              --title "Jarvis Core ${RELEASE_TAG}" \
+              --notes "$NOTES" \
+              --target "$SOURCE_SHA"
+          fi

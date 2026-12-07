@@ -13,6 +13,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
 from . import __version__
+from .agents.tools import register_agent_tools
 from .auth import ALLOWED_SCOPES, build_auth_settings, register_login_route
 from .capabilities import (
     AuthorizationResponseIssuerMiddleware,
@@ -20,18 +21,43 @@ from .capabilities import (
     OAuthDiscoveryMiddleware,
 )
 from .config import Settings
+from .maintenance import MaintenanceError, MaintenanceFenced
 from .runtime import JarvisRuntime
+from .self_update import register_update_confirm_route
 from .server import register_event_methods, register_tools
 
 logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
-    "Jarvis Core is an MCP server for safe agent orchestration. Use ping to verify availability and "
-    "get_server_info to inspect versions and capabilities. register_test_task creates only a safe "
-    "simulated task; it never runs AI models, shell commands, or file access. Poll get_task_status, "
-    "then read get_task_result when completed. Background updates are available as the "
-    "task.completed MCP event over signed webhooks. Authorization uses OAuth when enabled."
+    "Jarvis Core is the local execution layer; the external Jarvis orchestrator makes model/task decisions. "
+    "Use ping to verify availability and get_server_info to inspect versions and capabilities. "
+    "register_test_task creates only a safe simulated task; it never runs AI models, shell commands, or "
+    "file access. Poll get_task_status, then read get_task_result when completed. Background updates use "
+    "native MCP Events; task.completed is delivered over signed webhooks. Real OpenCode tasks run in a "
+    "separate supervisor process and are inspected with the agent task tools. Authorization uses OAuth "
+    "when enabled."
 )
+
+
+class OAuthMaintenanceFence:
+    """Serialize OAuth write endpoints with maintenance transitions."""
+
+    _WRITE_PATHS = {"/authorize", "/token", "/register", "/revoke", "/oauth/login", "/oauth/update-confirm"}
+
+    def __init__(self, app: Any, runtime: JarvisRuntime) -> None:
+        self.app = app
+        self.runtime = runtime
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("path") not in self._WRITE_PATHS:
+            await self.app(scope, receive, send)
+            return
+        try:
+            async with self.runtime.maintenance.async_admission():
+                await self.app(scope, receive, send)
+        except (MaintenanceFenced, MaintenanceError):
+            response = JSONResponse({"error": "maintenance_fenced"}, status_code=503)
+            await response(scope, receive, send)
 
 
 @dataclass
@@ -95,7 +121,7 @@ def create_application(settings: Settings) -> JarvisApplication:
         name="jarvis-core",
         title="Jarvis Core",
         version=__version__,
-        description="Local MCP server for safe agent orchestration and MCP Events.",
+        description="Local execution layer for allowed agents, with MCP Events and structured technical metrics.",
         instructions=INSTRUCTIONS,
         lifespan=lifespan,
         log_level=settings.log_level
@@ -105,7 +131,9 @@ def create_application(settings: Settings) -> JarvisApplication:
         auth_server_provider=runtime.oauth_provider,
     )
     register_tools(mcp, runtime)
+    register_agent_tools(mcp, runtime)
     register_event_methods(mcp, runtime)
+    register_update_confirm_route(mcp, runtime.self_update)
     if runtime.oauth_provider is not None:
         register_login_route(mcp, runtime.oauth_provider)
 
@@ -151,4 +179,5 @@ def create_application(settings: Settings) -> JarvisApplication:
             path="/authorize",
             issuer=settings.public_base_url.rstrip("/") + "/",
         )
+        app = OAuthMaintenanceFence(app, runtime)
     return JarvisApplication(settings=settings, runtime=runtime, mcp=mcp, app=app)

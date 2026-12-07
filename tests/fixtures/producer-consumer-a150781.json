@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "source": {
+    "run_url": "https://api.github.com/repos/Beykus-Y/Jarvis-Core/actions/runs/47512625271",
+    "jobs_url": "https://api.github.com/repos/Beykus-Y/Jarvis-Core/actions/runs/47512625271/jobs",
+    "artifacts_url": "https://api.github.com/repos/Beykus-Y/Jarvis-Core/actions/runs/47512625271/artifacts",
+    "read_method": "GitHub read-only connector",
+    "observed_at": "2026-12-05T11:11:51Z"
+  },
+  "producer": {
+    "id": 47512625271,
+    "attempt": 1,
+    "repository": "Beykus-Y/Jarvis-Core",
+    "sha": "a1507815c03b3a5ac230db2ec2959b11f70925e6",
+    "status": "completed",
+    "conclusion": "success"
+  },
+  "jobs": [
+    {"id": 145651121023, "run_id": 47512625271, "name": "test (3.12)", "status": "completed", "conclusion": "success"},
+    {"id": 145651121269, "run_id": 47512625271, "name": "test (3.10)", "status": "completed", "conclusion": "success"},
+    {"id": 145651527943, "run_id": 47512625271, "name": "package-candidate", "status": "completed", "conclusion": "success"},
+    {"id": 145652162108, "run_id": 47512625271, "name": "bundle-install-acceptance", "status": "completed", "conclusion": "success"},
+    {"id": 145652292332, "run_id": 47512625271, "name": "installed-runtime-systemd-acceptance", "status": "completed", "conclusion": "success"}
+  ],
+  "artifacts": {
+    "offline_bundle": {
+      "id": 15929418807,
+      "name": "jarvis-core-offline-candidate-a1507815c03b3a5ac230db2ec2959b11f70925e6",
+      "zip_sha256": "557b3232531bd5a56de012e0e6763fad03de45474948c15f6ff56e073624d9ff",
+      "size_bytes": 16750929,
+      "expired": false,
+      "expires_at": "2026-12-19T11:08:49Z",
+      "workflow_run": {"id": 47512625271, "head_sha": "a1507815c03b3a5ac230db2ec2959b11f70925e6"}
+    },
+    "updater_runtime": {
+      "id": 15929631651,
+      "name": "jarvis-core-updater-runtime-a1507815c03b3a5ac230db2ec2959b11f70925e6",
+      "zip_sha256": "0bf373ec8ebd0a08248b57123ee70ecb547d10b698dc7d4cb6efa57f90a79378",
+      "size_bytes": 9513264,
+      "expired": false,
+      "expires_at": "2026-12-19T11:08:46Z",
+      "workflow_run": {"id": 47512625271, "head_sha": "a1507815c03b3a5ac230db2ec2959b11f70925e6"}
+    },
+    "candidate_metadata": {
+      "id": 15930095699,
+      "name": "jarvis-core-candidate-a1507815c03b3a5ac230db2ec2959b11f70925e6",
+      "zip_sha256": "ca91841e676bb152d63a1410f1e09ebe225347d46b822549856964770b0eebb6",
+      "size_bytes": 127887,
+      "expired": false,
+      "expires_at": "2026-12-19T11:08:48Z",
+      "workflow_run": {"id": 47512625271, "head_sha": "a1507815c03b3a5ac230db2ec2959b11f70925e6"}
+    }
+  },
+  "scenario_stages": {
+    "success": "cli_a150_success_0001",
+    "forced_rollback": "cli_a150_rollback_0001"
+  }
+}

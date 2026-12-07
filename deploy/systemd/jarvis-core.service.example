@@ -3,7 +3,7 @@
 #
 # Prerequisites (manual):
 # - dedicated user/group: jarvis-core
-# - code and venv under /opt/jarvis-core
+# - code and venv under /opt/jarvis-core-current
 # - environment file under /etc/jarvis-core/jarvis.env, mode 0600
 # - state directory /var/lib/jarvis-core owned by jarvis-core
 #
@@ -18,10 +18,11 @@ Wants=network-online.target
 Type=simple
 User=jarvis-core
 Group=jarvis-core
-WorkingDirectory=/opt/jarvis-core
+SupplementaryGroups=jarvis-worker jarvis-control
+WorkingDirectory=/opt/jarvis-core-current
 EnvironmentFile=/etc/jarvis-core/jarvis.env
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/jarvis-core/.venv/bin/jarvis-core serve --host 127.0.0.1 --port 8765
+ExecStart=/opt/jarvis-core-current/.venv/bin/jarvis-core serve --host 127.0.0.1 --port 8765
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
@@ -61,6 +62,7 @@ AmbientCapabilities=
 StateDirectory=jarvis-core
 StateDirectoryMode=0700
 ReadWritePaths=/var/lib/jarvis-core
+ReadOnlyPaths=/var/lib/jarvis-worker
 
 StandardOutput=journal
 StandardError=journal
