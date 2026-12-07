@@ -71,6 +71,24 @@ def wait_for_file(path: Path, *, timeout: float = 5.0) -> None:
     assert path.exists(), f"Timed out waiting for {path.name}"
 
 
+def proc_state(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    return stat.rsplit(")", 1)[1].strip().split()[0]
+
+
+def wait_for_process_exit(pid: int, *, timeout: float = 5.0) -> str | None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = proc_state(pid)
+        if state is None or state == "Z":
+            return state
+        time.sleep(0.01)
+    raise AssertionError(f"Owned fixture descendant {pid} is still running (state={proc_state(pid)!r})")
+
+
 def test_owner_pipe_close_stops_child_and_preserves_normal_cleanup(tmp_path: Path) -> None:
     started = tmp_path / "child-started"
     stopped = tmp_path / "child-stopped"
@@ -112,6 +130,53 @@ def test_force_stop_is_sent_to_guard_without_parent_group_signal(tmp_path: Path,
     assert parent_group_signals == []
     state = wait_for_state(owner.state_path, "owner_closed")
     assert state["returncode"] == -signal.SIGKILL
+
+
+def test_guard_kills_same_session_descendant_before_reaping_leader(tmp_path: Path) -> None:
+    ready = tmp_path / "parent-ready"
+    child_pid_file = tmp_path / "same-session-child.pid"
+    child_ready = tmp_path / "same-session-child-ready"
+    code = """
+import signal, subprocess, sys, time
+from pathlib import Path
+child_code = "import signal,sys,time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); Path(sys.argv[1]).write_text('ready'); time.sleep(120)"
+child = subprocess.Popen([sys.executable, '-c', child_code, sys.argv[3]])
+Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')
+deadline = time.monotonic() + 5
+while not Path(sys.argv[3]).exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+assert Path(sys.argv[3]).exists()
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+Path(sys.argv[2]).write_text('ready', encoding='utf-8')
+while True:
+    time.sleep(0.05)
+"""
+    owner = OwnedSubprocess(
+        [sys.executable, "-c", code, str(child_pid_file), str(ready), str(child_ready)],
+        state_path=tmp_path / "guard-state.json",
+        log_path=tmp_path / "child.log",
+    )
+    owner.start()
+    try:
+        wait_for_file(ready)
+        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+        owner.stop()
+        state = wait_for_state(owner.state_path, "owner_closed")
+        assert state["returncode"] == 0
+        assert wait_for_process_exit(child_pid) in {None, "Z"}
+    finally:
+        owner.stop()
+
+
+def test_parent_command_wait_blocks_instead_of_spinning() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        started_at = time.monotonic()
+        assert owner_guard._read_parent_command(read_fd, timeout=0.05) is None
+        assert time.monotonic() - started_at >= 0.04
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 def test_reaped_guard_child_is_not_treated_as_owned_group(tmp_path: Path, monkeypatch) -> None:

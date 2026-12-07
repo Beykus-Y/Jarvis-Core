@@ -8,6 +8,7 @@ import select
 import signal
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -18,8 +19,8 @@ def _write_state(path: Path, value: dict[str, object]) -> None:
     temporary.replace(path)
 
 
-def _read_parent_command(fd: int) -> bytes | None:
-    readable, _, _ = select.select([fd], [], [], 0)
+def _read_parent_command(fd: int, *, timeout: float = 0.0) -> bytes | None:
+    readable, _, _ = select.select([fd], [], [], timeout)
     if not readable:
         return None
     return os.read(fd, 1)
@@ -65,11 +66,19 @@ def _stop_group(process: subprocess.Popen[bytes], *, force: bool = False) -> int
     _signal_group(process, signal.SIGKILL if force else signal.SIGTERM)
     if force:
         return process.wait(timeout=5)
-    try:
-        return process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        _signal_group(process, signal.SIGKILL)
-        return process.wait(timeout=5)
+    # Keep the Popen leader unreaped while TERM is handled and while giving its
+    # same-session children a short tail after leader exit. This lets the guard
+    # safely kill descendants which ignore TERM before the PGID can be reused.
+    # Fixture CLIs launch provider jobs in separate sessions; those sessions
+    # remain outside this guard's ownership boundary.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if _observe_exit(process) is not None:
+            time.sleep(0.2)
+            break
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    _signal_group(process, signal.SIGKILL)
+    return process.wait(timeout=5)
 
 
 def main() -> int:
@@ -98,7 +107,7 @@ def main() -> int:
                     state_path,
                     {"state": "child_exited", "pid": child.pid, "returncode": exit_status},
                 )
-            command = _read_parent_command(owner_fd)
+            command = _read_parent_command(owner_fd, timeout=0.05)
             if command == b"K":
                 _kill_leader(child)
             elif command == b"F":
