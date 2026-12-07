@@ -590,81 +590,86 @@ class SelfUpdateManager:
         bucket.append(now)
         return True
 
+    def _read_status_request(self, update_id: str, *, pending: bool) -> dict[str, str] | None:
+        directory = self.pending_dir if pending else self.requests_dir
+        timestamp = "expires_at" if pending else "approved_at"
+        try:
+            record = json.loads((directory / f"{update_id}.json").read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or record.get("update_id") != update_id:
+                return None
+            tag = record.get("release_tag")
+            commit = record.get("commit")
+            time_value = record.get(timestamp)
+            if (
+                not isinstance(tag, str)
+                or not TAG_RE.fullmatch(tag)
+                or not isinstance(commit, str)
+                or not COMMIT_RE.fullmatch(commit)
+                or not isinstance(time_value, str)
+            ):
+                return None
+            parsed = parse_iso(time_value)
+            if parsed.tzinfo is None or (pending and parsed <= utcnow()):
+                return None
+            return {"update_id": update_id, "release_tag": tag, "commit": commit, timestamp: time_value}
+        except (OSError, UnicodeError, ValueError, OverflowError):
+            return None
+
     def get_status(self, update_id: str | None = None) -> dict[str, Any]:
-        self._cleanup_expired_pending()
-        outcomes: list[dict[str, Any]] = []
+        """Report observed records without cleaning pending files or inferring an outcome."""
+        if update_id is not None and not UPDATE_ID_RE.fullmatch(update_id):
+            raise SelfUpdateError("Invalid update_id")
+
+        outbox_available = True
         try:
             outcomes = read_update_outbox()
         except (OSError, UpdateOutcomeError):
+            outbox_available = False
             outcomes = []
 
         if update_id is not None:
-            if not UPDATE_ID_RE.fullmatch(update_id):
-                raise SelfUpdateError("Invalid update_id")
+            recovery = {
+                "assessment": "indeterminate",
+                "terminal_evidence": "not_observed" if outbox_available else "unavailable",
+                "writer_exclusivity": "unverified",
+            }
             for outcome in outcomes:
-                if outcome.get("update_id") == update_id:
-                    return {"update_id": update_id, "status": outcome["status"], "outcome": outcome}
-            queued_path = self.requests_dir / f"{update_id}.json"
-            if queued_path.is_file():
-                queued = json.loads(queued_path.read_text(encoding="utf-8"))
-                return {
-                    "update_id": update_id,
-                    "status": "approved_queued",
-                    "release_tag": queued.get("release_tag"),
-                    "commit": queued.get("commit"),
-                    "approved_at": queued.get("approved_at"),
-                }
-            pending_path = self.pending_dir / f"{update_id}.json"
-            if pending_path.is_file():
-                pending = json.loads(pending_path.read_text(encoding="utf-8"))
-                return {
-                    "update_id": update_id,
-                    "status": "pending_owner_confirmation",
-                    "release_tag": pending.get("release_tag"),
-                    "commit": pending.get("commit"),
-                    "expires_at": pending.get("expires_at"),
-                }
-            return {"update_id": update_id, "status": "not_found"}
+                if outcome["update_id"] == update_id:
+                    return {
+                        "update_id": update_id,
+                        "status": outcome["status"],
+                        "outcome": outcome,
+                        "recovery": {**recovery, "assessment": "terminal_recorded", "terminal_evidence": "persisted"},
+                    }
+            for pending, status in ((False, "approved_queued"), (True, "pending_owner_confirmation")):
+                record = self._read_status_request(update_id, pending=pending)
+                if record is not None:
+                    return {
+                        **record,
+                        "status": status,
+                        "recovery": {**recovery, "assessment": "request_visible"},
+                    }
+            # The root updater consumes a request before applying it. No visible
+            # record therefore proves neither a nonexistent ID nor a stopped writer.
+            return {"update_id": update_id, "status": "not_found", "recovery": recovery}
 
-        pending_list = []
-        if self.pending_dir.is_dir():
-            for path in sorted(self.pending_dir.glob("*.json")):
-                try:
-                    item = json.loads(path.read_text(encoding="utf-8"))
-                    pending_list.append(
-                        {
-                            "update_id": item["update_id"],
-                            "release_tag": item["release_tag"],
-                            "commit": item["commit"],
-                            "expires_at": item["expires_at"],
-                        }
-                    )
-                except Exception:  # noqa: BLE001
-                    continue
-
-        queued_list = []
-        if self.requests_dir.is_dir():
-            for path in sorted(self.requests_dir.glob("*.json")):
-                try:
-                    item = json.loads(path.read_text(encoding="utf-8"))
-                    queued_list.append(
-                        {
-                            "update_id": item["update_id"],
-                            "release_tag": item["release_tag"],
-                            "commit": item["commit"],
-                            "approved_at": item["approved_at"],
-                        }
-                    )
-                except Exception:  # noqa: BLE001
-                    continue
+        def requests(pending: bool) -> list[dict[str, str]]:
+            directory = self.pending_dir if pending else self.requests_dir
+            return [
+                record
+                for path in sorted(directory.glob("*.json"))
+                if UPDATE_ID_RE.fullmatch(path.stem)
+                if (record := self._read_status_request(path.stem, pending=pending)) is not None
+            ]
 
         installed = get_installed_identity()
         return {
             "current_version": installed["core"]["version"],
             "installed": installed,
-            "pending": pending_list,
-            "queued": queued_list,
+            "pending": requests(True),
+            "queued": requests(False),
             "recent_outcomes": outcomes[-10:],
+            "outbox_read": "ok" if outbox_available else "unavailable",
         }
 
 
