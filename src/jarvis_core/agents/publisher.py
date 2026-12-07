@@ -12,7 +12,6 @@ from ..timeutil import isoformat, parse_iso, utcnow
 from .quota import (
     QUOTA_SCHEMA_VERSION,
     QUOTA_SCOPE,
-    QUOTA_SOURCE,
     normalize_snapshot,
     pair_attribution,
 )
@@ -178,7 +177,7 @@ class AgentEventPublisher:
         return {
             "schema_version": QUOTA_SCHEMA_VERSION,
             "scope": QUOTA_SCOPE,
-            "source": QUOTA_SOURCE,
+            "source": before["source"],
             "before": before,
             "after": after,
             "attribution": pair_attribution(before, after, local_overlap=self._local_overlap(row)),

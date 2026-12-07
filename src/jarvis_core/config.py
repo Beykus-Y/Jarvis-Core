@@ -81,6 +81,8 @@ class Settings:
     artifacts_root: Path | None = None
     opencode_binary: str = "opencode"
     opencode_allowed_models: tuple[str, ...] = ("opencode/deepseek-v4.1-flash-free",)
+    antigravity_binary: str | None = None
+    antigravity_allowed_models: tuple[str, ...] = ()
     agent_max_concurrency: int = 1
     agent_cpu_limit: int = 2
     agent_memory_limit_mb: int = 2048
@@ -140,6 +142,19 @@ class Settings:
         for model in self.opencode_allowed_models:
             if not model_pattern.fullmatch(model):
                 raise ConfigurationError(f"Invalid allowed OpenCode model: {model!r}")
+        if self.antigravity_binary or self.antigravity_allowed_models:
+            if not (
+                self.worker_isolated
+                and self.antigravity_binary
+                and Path(self.antigravity_binary).is_absolute()
+                and self.antigravity_allowed_models
+            ):
+                raise ConfigurationError("Antigravity requires isolation, an absolute binary and allowed models")
+            if any(
+                not re.fullmatch(r"antigravity/[a-z0-9][a-z0-9._-]{0,127}", model)
+                for model in self.antigravity_allowed_models
+            ):
+                raise ConfigurationError("Invalid allowed Antigravity model")
         if not 1 <= self.agent_max_concurrency <= 3:
             raise ConfigurationError("agent_max_concurrency must be between 1 and 3")
         if self.agent_cpu_limit < 1 or self.agent_memory_limit_mb < 128:
@@ -266,6 +281,10 @@ class Settings:
                     "JARVIS_OPENCODE_ALLOWED_MODELS", "opencode/deepseek-v4.1-flash-free"
                 ).split(",")
                 if model.strip()
+            ),
+            antigravity_binary=os.environ.get("JARVIS_AGY_BIN") or None,
+            antigravity_allowed_models=tuple(
+                model.strip() for model in os.environ.get("JARVIS_AGY_ALLOWED_MODELS", "").split(",") if model.strip()
             ),
             agent_max_concurrency=int(os.environ.get("JARVIS_AGENT_MAX_CONCURRENCY", 1)),
             agent_cpu_limit=int(os.environ.get("JARVIS_AGENT_CPU_LIMIT", 2)),

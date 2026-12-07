@@ -22,6 +22,7 @@ from ..errors import (
 from ..events import EventService
 from ..maintenance import MaintenanceFenced, MaintenanceGate
 from ..timeutil import parse_iso, utcnow
+from . import antigravity
 from .git_sync import project_sync_lock, validate_remote_branch
 from .git_sync_ipc import request_sync
 from .opencode import OpenCodeAdapter
@@ -102,7 +103,7 @@ class AgentControlService:
         health = freshness(checked, self.settings.agent_stale_after_seconds)
         stale = health["status"] != "fresh"
         worker_isolated = self.settings.worker_isolated
-        return {
+        result = {
             "executors": [
                 {
                     "name": "opencode",
@@ -120,6 +121,49 @@ class AgentControlService:
                 }
             ],
         }
+
+        if self.settings.antigravity_binary:
+            models, catalog_health, catalog_version = self._antigravity_catalog()
+            result["executors"].append(
+                {
+                    "name": antigravity.EXECUTOR,
+                    "kind": "local-cli",
+                    "available": None,
+                    "availability_status": "unknown",
+                    "observation_source": "isolated_worker_catalog" if models is not None else "configured",
+                    "worker_probe": catalog_health["status"],
+                    "freshness": catalog_health,
+                    "version": catalog_version,
+                    "checked_at": catalog_health["checked_at"],
+                    "supervisor_running": not stale,
+                    "isolation": self._isolation(),
+                    "capabilities": {"quota_source": None, "shell_permission_bypass": False},
+                }
+            )
+        return result
+
+    def _antigravity_catalog(self) -> tuple[list[str] | None, dict[str, Any], str | None]:
+        root = self.settings.worker_root
+        if root is None:
+            return None, freshness(None, 600), None
+        snapshot = secure_read_json(
+            root,
+            root / antigravity.CATALOG_FILENAME,
+            allowed_uids=self._artifact_uids,
+            max_bytes=64 * 1024,
+        )
+        checked = snapshot.get("checked_at") if snapshot else None
+        health = freshness(checked if isinstance(checked, str) else None, 600)
+        models = snapshot.get("models") if snapshot else None
+        version = snapshot.get("version") if snapshot else None
+        version = version if isinstance(version, str) and re.fullmatch(r"[0-9][a-zA-Z0-9+.-]{0,40}", version) else None
+        if health["status"] != "fresh" or not isinstance(models, list):
+            return None, health, version
+        return (
+            [model for model in models if isinstance(model, str) and antigravity.SLUG_RE.fullmatch(model)],
+            health,
+            version,
+        )
 
     def runtime_info(self) -> dict[str, Any]:
         """Safe advertised runtime details without host paths or account names."""
@@ -151,6 +195,32 @@ class AgentControlService:
         }
 
     def list_models(self, executor: str = "opencode") -> dict[str, Any]:
+        if executor == antigravity.EXECUTOR and self.settings.antigravity_binary:
+            catalog, health, _ = self._antigravity_catalog()
+            models = []
+            for model in self.settings.antigravity_allowed_models:
+                observed = model.split("/", 1)[1] in catalog if catalog is not None else None
+                models.append(
+                    {
+                        "id": model,
+                        "provider": antigravity.EXECUTOR,
+                        "subscription": None,
+                        "executor": antigravity.EXECUTOR,
+                        "reasoning_parameter": "catalog_model_slug",
+                        "cli_available": observed,
+                        "cli_availability": {
+                            "status": "unknown" if observed is None else ("available" if observed else "unavailable"),
+                            "source": "isolated_worker_catalog" if observed is not None else "not_observed",
+                            "checked_at": health["checked_at"],
+                        },
+                    }
+                )
+            return {
+                "executor": antigravity.EXECUTOR,
+                "models": models,
+                "observed_catalog_slugs": catalog,
+                "cli_models_checked_at": health["checked_at"],
+            }
         if executor != "opencode":
             raise ExecutorUnavailable(f"Unknown executor: {executor}")
         states = self.repository.get_executor_states()
@@ -191,7 +261,7 @@ class AgentControlService:
         freshness_info = freshness(checked, self.settings.agent_stale_after_seconds)
         stale = freshness_info["status"] != "fresh"
         providers: dict[str, dict[str, Any]] = {}
-        for model in self.settings.opencode_allowed_models:
+        for model in self.settings.opencode_allowed_models + self.settings.antigravity_allowed_models:
             provider = provider_for_model(model)
             entry = providers.setdefault(
                 provider,
@@ -424,9 +494,20 @@ class AgentControlService:
         health = freshness(checked, self.settings.agent_stale_after_seconds)
         details = executor_state.get("details") or {}
         models = details.get("available_models")
-        allowed = model in self.settings.opencode_allowed_models if executor == "opencode" else False
+        is_agy = executor == antigravity.EXECUTOR and bool(self.settings.antigravity_binary)
+        allowed = (
+            model in self.settings.antigravity_allowed_models
+            if is_agy
+            else (executor == "opencode" and model in self.settings.opencode_allowed_models)
+        )
         worker_isolated = self.settings.worker_isolated
         routed = (model in models) if isinstance(models, list) and not worker_isolated else None
+        catalog_health = None
+        catalog_version = None
+        if is_agy:
+            models, catalog_health, catalog_version = self._antigravity_catalog()
+            routed = model.removeprefix("antigravity/") in models if models is not None else None
+
         try:
             project_path = resolve_project(self.settings, project)
             project_ok: bool | None = project_path.is_dir()
@@ -446,6 +527,7 @@ class AgentControlService:
             or not allowed
             or self.settings.agent_max_concurrency <= active
             or supervisor_dead
+            or (is_agy and routed is False)
             or (not worker_isolated and (running is False or routed is False))
         )
         readiness_status = (
@@ -466,11 +548,13 @@ class AgentControlService:
             "readiness": readiness_status,
             "executor": {
                 "available": running if not worker_isolated and health["status"] != "unknown" else None,
-                "declared": executor in {"opencode"},
-                "health": health,
-                "observation_source": "control_process",
-                "worker_probe": "not_available" if worker_isolated else "same_process",
-                "version": executor_state.get("version"),
+                "declared": executor == "opencode" or is_agy,
+                "health": catalog_health if is_agy else health,
+                "observation_source": "isolated_worker_catalog" if is_agy else "control_process",
+                "worker_probe": catalog_health["status"]
+                if catalog_health
+                else ("not_available" if worker_isolated else "same_process"),
+                "version": catalog_version if is_agy else executor_state.get("version"),
                 "runtime_kind": "isolated_worker" if worker_isolated else "local_cli",
             },
             "project": {
@@ -482,7 +566,9 @@ class AgentControlService:
                 "catalog_available": routed,
                 "status": "unknown" if routed is None else ("available" if routed else "unavailable"),
                 "scope": "worker" if worker_isolated else "control_process_cli_catalog",
-                "catalog_source": "worker_not_probed" if worker_isolated else "control_process",
+                "catalog_source": ("isolated_worker_catalog" if routed is not None else "not_observed")
+                if is_agy
+                else ("worker_not_probed" if worker_isolated else "control_process"),
             },
             "slot": {
                 "active": active,
@@ -550,9 +636,14 @@ class AgentControlService:
         expected_base_sha: str | None = None,
         remote_branch: str | None = None,
     ) -> dict[str, Any]:
-        if executor != "opencode":
-            raise ExecutorUnavailable(f"Unknown executor: {executor}")
-        if model not in self.settings.opencode_allowed_models:
+        if executor == antigravity.EXECUTOR and self.settings.antigravity_binary:
+            if model not in self.settings.antigravity_allowed_models:
+                raise AgentValidationError("model is not in JARVIS_AGY_ALLOWED_MODELS")
+            if reasoning and (reasoning not in antigravity.EFFORTS or model.rsplit("-", 1)[-1] != reasoning):
+                raise AgentValidationError("select an exact Antigravity catalog slug with the requested effort")
+        elif executor != "opencode":
+            raise ExecutorUnavailable(f"Unknown or disabled executor: {executor}")
+        elif model not in self.settings.opencode_allowed_models:
             raise AgentValidationError("model is not in JARVIS_OPENCODE_ALLOWED_MODELS")
         if not prompt or not prompt.strip():
             raise AgentValidationError("prompt must not be empty")
@@ -748,7 +839,7 @@ class AgentControlService:
         max_chars = max(256, min(max_chars, 64 * 1024))
         summary = row.get("result_summary") or ""
         root = self.settings.resolved_artifacts_root
-        if not summary and row.get("stdout_path"):
+        if not summary and row.get("stdout_path") and row.get("executor") != antigravity.EXECUTOR:
             summary = secure_read_tail(
                 root,
                 Path(row["stdout_path"]),
@@ -767,7 +858,8 @@ class AgentControlService:
             "result_available": bool(row["result_available"]),
             "result": summary[:max_chars] if summary else None,
             "artifacts": artifacts,
-            "log_available": bool(row.get("stdout_path") or row.get("stderr_path")),
+            "log_available": row.get("executor") != antigravity.EXECUTOR
+            and bool(row.get("stdout_path") or row.get("stderr_path")),
             "session_export_available": bool(row.get("session_export_path")),
         }
 
@@ -782,6 +874,15 @@ class AgentControlService:
         row = self.repository.get(task_id)
         if stream not in {"stdout", "stderr"}:
             raise AgentValidationError("stream must be stdout or stderr")
+        if row.get("executor") == antigravity.EXECUTOR:
+            return {
+                "task_id": task_id,
+                "stream": stream,
+                "text": "",
+                "next_offset": 0,
+                "has_more": False,
+                "reason": "raw_antigravity_logs_local_only",
+            }
         path_value = row.get(f"{stream}_path")
         if not path_value:
             return {"task_id": task_id, "stream": stream, "text": "", "next_offset": 0, "has_more": False}
