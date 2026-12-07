@@ -26,6 +26,7 @@ from .git_sync import project_sync_lock, validate_remote_branch
 from .git_sync_ipc import request_sync
 from .opencode import OpenCodeAdapter
 from .publisher import AgentEventPublisher
+from .quota import normalize_snapshot
 from .readiness import freshness, resource_evidence
 from .repository import AgentRepository
 from .util import (
@@ -200,10 +201,16 @@ class AgentControlService:
             entry["models"].append(model)
         latest_limits = self._latest_provider_limits()
         for provider, entry in providers.items():
-            entry["latest_observed"] = latest_limits.get(provider)
-            entry["evidence"] = "observed" if provider in latest_limits else "unknown"
-            entry["measured_at"] = None
-            entry["freshness"] = "unknown"
+            latest = latest_limits.get(provider)
+            entry["latest_observed"] = latest["limits"] if latest is not None else None
+            entry["evidence"] = "observed" if latest is not None else "unknown"
+            entry["measured_at"] = latest["measured_at"] if latest is not None else None
+            entry["source"] = latest["source"] if latest is not None else None
+            entry["freshness"] = (
+                freshness(entry["measured_at"], self.settings.agent_stale_after_seconds)["status"]
+                if entry["measured_at"] is not None
+                else "unknown"
+            )
             entry["verified_billing"] = False
             entry["reset_at"] = None
         projects = self._project_names()
@@ -714,20 +721,46 @@ class AgentControlService:
 
     def _latest_provider_limits(self) -> dict[str, dict[str, Any]]:
         rows = self.db.fetchall(
-            "SELECT provider, metrics_json FROM agent_tasks WHERE metrics_json IS NOT NULL "
+            "SELECT provider, subscription, metrics_json FROM agent_tasks WHERE metrics_json IS NOT NULL "
             "ORDER BY COALESCE(finished_at, created_at) DESC LIMIT 200"
         )
         result: dict[str, dict[str, Any]] = {}
         for row in rows:
-            if row["provider"] in result:
+            provider = row["provider"]
+            if provider in result:
                 continue
             try:
                 metrics = json.loads(row["metrics_json"])
             except ValueError:
                 continue
-            limits = metrics.get("limits_after") or metrics.get("limits_before")
-            if limits is not None:
-                result[row["provider"]] = limits
+            if not isinstance(metrics, dict):
+                continue
+            # Keep the raw worker observation shape, but reuse the matching
+            # in-worker snapshot for its measurement timestamp and source.
+            if metrics.get("limits_after"):
+                limits = metrics["limits_after"]
+                snapshot = metrics.get("quota_after")
+            elif metrics.get("limits_before"):
+                limits = metrics["limits_before"]
+                snapshot = metrics.get("quota_before")
+            else:
+                continue
+            measured_at = None
+            source = None
+            if isinstance(snapshot, dict):
+                normalized = normalize_snapshot(
+                    snapshot,
+                    provider=provider,
+                    subscription=row["subscription"],
+                )
+                measured_at = normalized["measured_at"]
+                if measured_at is not None:
+                    source = normalized["source"]
+            result[provider] = {
+                "limits": limits,
+                "measured_at": measured_at,
+                "source": source,
+            }
         return result
 
     def _project_names(self) -> list[str]:

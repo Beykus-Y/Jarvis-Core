@@ -792,6 +792,143 @@ async def test_start_idempotency_and_separate_provider_limits(agent_cfg):
 
 
 @pytest.mark.asyncio
+async def test_agent_limits_reuses_worker_quota_timestamp_and_source(agent_cfg):
+    from jarvis_core.agents.quota import snapshot_from_limits
+
+    cfg = replace(agent_cfg, opencode_allowed_models=("opencode-go/test-model",))
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    try:
+        task = runtime.agents.start(
+            project="demo",
+            model="opencode-go/test-model",
+            prompt="Expose the worker quota timestamp in the read-only limits summary.",
+            timeout_seconds=5,
+        )
+        claimed = runtime.agents.repository.claim_next()
+        assert claimed is not None
+        raw_before = {"go": {"rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000}}}
+        raw_after = {"go": {"rolling": {"percent": 15, "limited": False, "resetsAt": 1796398614000}}}
+        before_at = "2026-12-04T12:00:00.000Z"
+        after_at = isoformat(utcnow())
+        runtime.agents.repository.finish(
+            task["task_id"],
+            status="completed",
+            started_at=before_at,
+            finished_at=after_at,
+            exit_code=0,
+            stop_reason="exit_0",
+            result_available=True,
+            result_summary="done",
+            metrics={
+                "limits_before": raw_before,
+                "limits_after": raw_after,
+                "quota_before": snapshot_from_limits(
+                    raw_before,
+                    provider="opencode-go",
+                    subscription="OpenCode Go",
+                    measured_at=before_at,
+                ),
+                "quota_after": snapshot_from_limits(
+                    raw_after,
+                    provider="opencode-go",
+                    subscription="OpenCode Go",
+                    measured_at=after_at,
+                ),
+            },
+        )
+
+        limits = runtime.agents.limits()
+        provider = next(entry for entry in limits["providers"] if entry["provider"] == "opencode-go")
+        assert provider["latest_observed"] == raw_after
+        assert provider["measured_at"] == after_at
+        assert provider["source"] == "opencode_usage_limits"
+        assert provider["freshness"] == "fresh"
+
+        result = runtime.agents.result(task["task_id"])
+        assert result["metrics"]["limits_after"] == raw_after
+        assert result["metrics"]["quota_after"]["measured_at"] == after_at
+        assert result["metrics"]["quota_after"]["source"] == "opencode_usage_limits"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_agent_limits_marks_historical_quota_stale_or_unknown(agent_cfg):
+    from jarvis_core.agents.quota import snapshot_from_limits
+
+    cfg = replace(agent_cfg, opencode_allowed_models=("opencode-go/test-model",))
+    runtime = JarvisRuntime(cfg)
+    await runtime.start()
+    try:
+        historical = runtime.agents.start(
+            project="demo",
+            model="opencode-go/test-model",
+            prompt="Read an older quota observation.",
+            timeout_seconds=5,
+        )
+        assert runtime.agents.repository.claim_next() is not None
+        raw = {"go": {"rolling": {"percent": 10, "limited": False, "resetsAt": 1796398614000}}}
+        historical_at = "2026-12-04T12:00:00.000Z"
+        runtime.agents.repository.finish(
+            historical["task_id"],
+            status="completed",
+            started_at=historical_at,
+            finished_at=historical_at,
+            exit_code=0,
+            stop_reason="exit_0",
+            result_available=True,
+            result_summary="old",
+            metrics={
+                "limits_after": raw,
+                "quota_after": snapshot_from_limits(
+                    raw,
+                    provider="opencode-go",
+                    subscription="OpenCode Go",
+                    measured_at=historical_at,
+                ),
+            },
+        )
+
+        provider = next(entry for entry in runtime.agents.limits()["providers"] if entry["provider"] == "opencode-go")
+        assert provider["latest_observed"] == raw
+        assert provider["measured_at"] == historical_at
+        assert provider["source"] == "opencode_usage_limits"
+        assert provider["freshness"] == "stale"
+
+        latest = runtime.agents.start(
+            project="demo",
+            model="opencode-go/test-model",
+            prompt="Read the newest raw quota observation without a worker timestamp.",
+            timeout_seconds=5,
+        )
+        assert runtime.agents.repository.claim_next() is not None
+        raw_latest = {"go": {"rolling": {"percent": 25, "limited": False, "resetsAt": 1796398614000}}}
+        runtime.agents.repository.finish(
+            latest["task_id"],
+            status="completed",
+            started_at="2026-12-05T12:00:00.000Z",
+            finished_at="2026-12-05T12:00:00.000Z",
+            exit_code=0,
+            stop_reason="exit_0",
+            result_available=True,
+            result_summary="latest",
+            metrics={"limits_after": raw_latest},
+        )
+
+        provider = next(entry for entry in runtime.agents.limits()["providers"] if entry["provider"] == "opencode-go")
+        assert provider["latest_observed"] == raw_latest
+        assert provider["measured_at"] is None
+        assert provider["source"] is None
+        assert provider["freshness"] == "unknown"
+        result = runtime.agents.result(latest["task_id"])
+        assert result["metrics"]["limits_after"] == raw_latest
+        assert result["metrics"].get("quota_after") is None
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_parallel_tasks_complete_without_event_loss(
     agent_cfg, fake_opencode: FakeOpenCode, tmp_path, monkeypatch
 ):
