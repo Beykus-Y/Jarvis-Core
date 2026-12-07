@@ -59,7 +59,7 @@ def _bounded_cgroup_integer(value: Any, *, minimum: int) -> bool:
 def _worker_usage_is_bounded(usage: WorkerSliceUsage) -> bool:
     cpu = usage.cpu
     memory = usage.memory
-    if (
+    return not (
         (cpu.configured_quota_usec is not None and not _bounded_cgroup_integer(cpu.configured_quota_usec, minimum=1))
         or not _bounded_cgroup_integer(cpu.period_usec, minimum=1)
         or not _bounded_cgroup_integer(cpu.observed_usage_usec, minimum=0)
@@ -82,9 +82,7 @@ def _worker_usage_is_bounded(usage: WorkerSliceUsage) -> bool:
                 or any(not _bounded_cgroup_integer(value, minimum=0) for value in memory.events.values())
             )
         )
-    ):
-        return False
-    return True
+    )
 
 
 def snapshot_from_worker_usage(
