@@ -799,7 +799,13 @@ class EventService:
 
     async def _worker_loop(self) -> None:
         while not self._stopping.is_set():
-            processed = await self.dispatch_once()
+            try:
+                processed = await self.dispatch_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - transient outbox/database failures must not kill delivery
+                logger.exception("Event delivery iteration failed; the worker will retry")
+                processed = False
             if processed:
                 continue
             with suppress(asyncio.TimeoutError):
