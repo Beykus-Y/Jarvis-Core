@@ -275,3 +275,48 @@ def test_tool_diagnostics_require_an_error_field_or_narrow_runtime_envelope(tmp_
         step = {"step_type": "tool", "state": "DONE", "tool_info": tool}
         output.write_text(json.dumps({"event": "step_update", "step_update": step}))
         assert parse_output(output).diagnostic == expected
+
+
+def test_antigravity_profile_failure_codes_use_secure_read(tmp_path):
+    from jarvis_core.agents.antigravity import subscription_profile_error
+
+    home = tmp_path / "home"
+    cli = home / ".gemini" / "antigravity-cli" / "settings.json"
+    cli.parent.mkdir(parents=True)
+    assert subscription_profile_error(home) == "antigravity_profile_cli_settings_unreadable"
+
+    profile = tmp_path / "outside.json"
+    profile.write_text('{"useG1Credits":false}')
+    cli.symlink_to(profile)
+    assert subscription_profile_error(home) == "antigravity_profile_cli_settings_unreadable"
+    cli.unlink()
+    cli.write_text('{"useG1Credits":"false"}')
+    assert subscription_profile_error(home) == "antigravity_profile_credits_not_disabled"
+    cli.write_text('{"useG1Credits":false,"modelProvider":"canary-not-for-events"}')
+    assert subscription_profile_error(home) == "antigravity_profile_cli_provider_unverified"
+    cli.write_text('{"useG1Credits":false}')
+    assert subscription_profile_error(home) is None
+
+    shared = home / ".gemini" / "config" / "config.json"
+    shared.parent.mkdir()
+    shared.write_text('{"userSettings":{"enableAdc":true}}')
+    assert subscription_profile_error(home) == "antigravity_profile_shared_provider_unverified"
+    shared.write_text("malformed")
+    assert subscription_profile_error(home) == "antigravity_profile_shared_settings_unreadable"
+
+
+def test_antigravity_worker_separates_binary_home_and_profile(tmp_path):
+    from jarvis_core.agents.worker import AgentWorker, WorkerConfig
+
+    base = dict(worker_root=tmp_path, home=str(tmp_path / "opencode-home"))
+    spec = {"argv": ["/opt/agy"]}
+    worker = AgentWorker(WorkerConfig(**base))
+    assert worker._prepare_antigravity(spec, {}, tmp_path) == "antigravity_worker_binary_unconfigured"
+    worker = AgentWorker(WorkerConfig(**base, antigravity_binary="/opt/other"))
+    assert worker._prepare_antigravity(spec, {}, tmp_path) == "antigravity_worker_binary_mismatch"
+    worker = AgentWorker(
+        WorkerConfig(**base, antigravity_binary="/opt/agy", antigravity_home=tmp_path / "opencode-home")
+    )
+    assert worker._prepare_antigravity(spec, {}, tmp_path) == "antigravity_worker_home_unverified"
+    worker = AgentWorker(WorkerConfig(**base, antigravity_binary="/opt/agy", antigravity_home=tmp_path / "agy-home"))
+    assert worker._prepare_antigravity(spec, {}, tmp_path) == "antigravity_profile_cli_settings_unreadable"
