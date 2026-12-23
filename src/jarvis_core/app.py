@@ -22,6 +22,7 @@ from .capabilities import (
 )
 from .config import Settings
 from .maintenance import MaintenanceError, MaintenanceFenced
+from .panel import OwnerPanel
 from .runtime import JarvisRuntime
 from .self_update import register_update_confirm_route
 from .server import register_event_methods, register_tools
@@ -107,13 +108,16 @@ def _transport_security(settings: Settings) -> TransportSecuritySettings:
 
 def create_application(settings: Settings) -> JarvisApplication:
     runtime = JarvisRuntime(settings)
+    panel = OwnerPanel(runtime)
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer):
         await runtime.start()
+        await panel.start()
         try:
             yield runtime
         finally:
+            await panel.stop()
             await runtime.stop()
 
     auth_settings = build_auth_settings(settings) if settings.auth_mode == "oauth" else None
@@ -130,6 +134,7 @@ def create_application(settings: Settings) -> JarvisApplication:
         auth=auth_settings,
         auth_server_provider=runtime.oauth_provider,
     )
+    panel.register(mcp)
     register_tools(mcp, runtime)
     register_agent_tools(mcp, runtime)
     register_event_methods(mcp, runtime)
